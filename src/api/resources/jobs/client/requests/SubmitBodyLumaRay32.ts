@@ -7,7 +7,7 @@ import type * as Hedra from "../../../../index.js";
  *     {
  *         input: {
  *             prompt: "prompt",
- *             aspect_ratio: "3:4",
+ *             aspect_ratio: "16:9",
  *             resolution: "540p",
  *             duration_ms: 1
  *         }
