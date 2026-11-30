@@ -59,7 +59,7 @@ export class ModelsClient {
         };
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -147,7 +147,7 @@ export class ModelsClient {
     ): Promise<core.WithRawResponse<Hedra.ModelDetail>> {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -201,8 +201,9 @@ export class ModelsClient {
     }
 
     /**
-     * Your jobs for this model, or with `members=true` every job for it in
-     * your workspace, each with its `created_by`, newest first.
+     * Every job for this model in your workspace, whoever submitted it, or
+     * with `members=false` only yours, each with its `created_by`, newest
+     * first.
      *
      * @param {string} model - The model's public id (`GET /v3/models`).
      * @param {Hedra.ModelsListModelJobsRequest} request
@@ -237,7 +238,7 @@ export class ModelsClient {
                 const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
                     _authRequest.headers,
                     this._options?.headers,
-                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
                     requestOptions?.headers,
                 );
                 const _response = await core.fetcher({
@@ -356,7 +357,7 @@ export class ModelsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -459,7 +460,7 @@ export class ModelsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -554,7 +555,7 @@ export class ModelsClient {
     ): Promise<core.WithRawResponse<Record<string, unknown>>> {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -650,7 +651,7 @@ export class ModelsClient {
             _authRequest.headers,
             this._options?.headers,
             getIdempotencyHeaders(),
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.25.4" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
