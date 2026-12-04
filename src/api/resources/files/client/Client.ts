@@ -73,7 +73,7 @@ export class FilesClient {
             this._options?.headers,
             getIdempotencyHeaders(),
             mergeOnlyDefinedHeaders({
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
                 ..._maybeEncodedRequest.headers,
             }),
             requestOptions?.headers,

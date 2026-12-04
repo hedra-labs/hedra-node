@@ -68,7 +68,7 @@ export class JobsClient {
                 const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
                     _authRequest.headers,
                     this._options?.headers,
-                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
+                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
                     requestOptions?.headers,
                 );
                 const _response = await core.fetcher({
@@ -185,7 +185,7 @@ export class JobsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -293,7 +293,7 @@ export class JobsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -396,7 +396,7 @@ export class JobsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -491,7 +491,7 @@ export class JobsClient {
                 const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
                     _authRequest.headers,
                     this._options?.headers,
-                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6" }),
+                    mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
                     requestOptions?.headers,
                 );
                 const _response = await core.fetcher({
@@ -594,7 +594,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Last-Event-Id": lastEventId ?? undefined,
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -749,7 +749,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -867,7 +867,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -989,7 +989,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1112,7 +1112,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1233,7 +1233,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1350,7 +1350,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1471,7 +1471,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1592,7 +1592,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1708,7 +1708,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1829,7 +1829,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -1948,7 +1948,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2070,7 +2070,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2186,7 +2186,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2304,7 +2304,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2421,7 +2421,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2538,7 +2538,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2657,7 +2657,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2781,7 +2781,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -2903,7 +2903,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3018,7 +3018,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3134,7 +3134,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3250,7 +3250,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3366,7 +3366,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3483,7 +3483,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3600,7 +3600,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3716,7 +3716,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3833,7 +3833,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -3950,7 +3950,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4067,7 +4067,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4187,7 +4187,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4304,7 +4304,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4422,7 +4422,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4547,7 +4547,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4672,7 +4672,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4796,7 +4796,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -4917,7 +4917,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5034,7 +5034,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5149,7 +5149,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5262,7 +5262,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5379,7 +5379,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5496,7 +5496,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5619,7 +5619,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5741,7 +5741,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5864,7 +5864,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -5981,7 +5981,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6097,7 +6097,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6217,7 +6217,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6337,7 +6337,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6453,7 +6453,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6576,7 +6576,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6698,7 +6698,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6818,7 +6818,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -6934,7 +6934,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7053,7 +7053,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7169,7 +7169,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7285,7 +7285,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7403,7 +7403,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7520,7 +7520,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7638,7 +7638,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7755,7 +7755,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7871,7 +7871,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -7988,7 +7988,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8105,7 +8105,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8232,7 +8232,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8354,7 +8354,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8470,7 +8470,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8586,7 +8586,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8702,7 +8702,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8818,7 +8818,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -8939,7 +8939,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9060,7 +9060,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9177,7 +9177,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9294,7 +9294,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9411,7 +9411,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9528,7 +9528,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9651,7 +9651,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9773,7 +9773,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -9890,7 +9890,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10007,7 +10007,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10124,7 +10124,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10241,7 +10241,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10358,7 +10358,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10476,7 +10476,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10594,7 +10594,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10711,7 +10711,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10828,7 +10828,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -10945,7 +10945,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11062,7 +11062,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11179,7 +11179,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11298,7 +11298,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11418,7 +11418,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11542,7 +11542,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11666,7 +11666,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11784,7 +11784,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -11910,7 +11910,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12036,7 +12036,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12162,7 +12162,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12292,7 +12292,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12365,6 +12365,128 @@ export class JobsClient {
     }
 
     /**
+     * Lip-synced talking video from an image and up to 14 seconds of speech, with a prompt that directs emotion, gestures and the camera.
+     *
+     * Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+     *
+     * @param {Hedra.SubmitBodyVeedFabricH3} request
+     * @param {JobsClient.IdempotentRequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Hedra.BadRequestError}
+     * @throws {@link Hedra.UnauthorizedError}
+     * @throws {@link Hedra.PaymentRequiredError}
+     * @throws {@link Hedra.ForbiddenError}
+     * @throws {@link Hedra.NotFoundError}
+     * @throws {@link Hedra.UnprocessableEntityError}
+     * @throws {@link Hedra.TooManyRequestsError}
+     * @throws {@link Hedra.InternalServerError}
+     * @throws {@link errors.HedraError}
+     * @throws {@link errors.HedraTimeoutError}
+     *
+     * @example
+     *     await client.jobs.submitVeedFabricH3({
+     *         input: {
+     *             start_image: {
+     *                 source: "url",
+     *                 url: "url"
+     *             },
+     *             audio: {
+     *                 source: "url",
+     *                 url: "url"
+     *             }
+     *         }
+     *     })
+     */
+    public submitVeedFabricH3(
+        request: Hedra.SubmitBodyVeedFabricH3,
+        requestOptions?: JobsClient.IdempotentRequestOptions,
+    ): core.HttpResponsePromise<Hedra.SubmitResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__submitVeedFabricH3(request, requestOptions));
+    }
+
+    private async __submitVeedFabricH3(
+        request: Hedra.SubmitBodyVeedFabricH3,
+        requestOptions?: JobsClient.IdempotentRequestOptions,
+    ): Promise<core.WithRawResponse<Hedra.SubmitResponse>> {
+        const _authRequest: core.AuthRequest = await this._options.authProvider.getAuthRequest();
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            _authRequest.headers,
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({
+                "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
+            }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.HedraEnvironment.Production,
+                "models/veed-fabric-h3",
+            ),
+            method: "POST",
+            headers: _headers,
+            contentType: "application/json",
+            queryString: core.url.queryBuilder().mergeAdditional(requestOptions?.queryParams).build(),
+            requestType: "json",
+            body: mergeAdditionalBodyParameters(request, requestOptions?.additionalBodyParameters),
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+            fetchFn: this._options?.fetch,
+            logging: this._options.logging,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Hedra.SubmitResponse, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 400:
+                    throw new Hedra.BadRequestError(_response.error.body as Hedra.ErrorResponse, _response.rawResponse);
+                case 401:
+                    throw new Hedra.UnauthorizedError(
+                        _response.error.body as Hedra.ErrorResponse,
+                        _response.rawResponse,
+                    );
+                case 402:
+                    throw new Hedra.PaymentRequiredError(
+                        _response.error.body as Hedra.ErrorResponse,
+                        _response.rawResponse,
+                    );
+                case 403:
+                    throw new Hedra.ForbiddenError(_response.error.body as Hedra.ErrorResponse, _response.rawResponse);
+                case 404:
+                    throw new Hedra.NotFoundError(_response.error.body as Hedra.ErrorResponse, _response.rawResponse);
+                case 422:
+                    throw new Hedra.UnprocessableEntityError(
+                        _response.error.body as Hedra.ErrorResponse,
+                        _response.rawResponse,
+                    );
+                case 429:
+                    throw new Hedra.TooManyRequestsError(
+                        _response.error.body as Hedra.ErrorResponse,
+                        _response.rawResponse,
+                    );
+                case 500:
+                    throw new Hedra.InternalServerError(
+                        _response.error.body as Hedra.ErrorResponse,
+                        _response.rawResponse,
+                    );
+                default:
+                    throw new errors.HedraError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        return handleNonStatusCodeError(_response.error, _response.rawResponse, "POST", "/models/veed-fabric-h3");
+    }
+
+    /**
      * Remove a video's background and return transparent WebM.
      *
      * Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
@@ -12410,7 +12532,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12533,7 +12655,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12650,7 +12772,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12767,7 +12889,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -12889,7 +13011,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13006,7 +13128,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13124,7 +13246,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13243,7 +13365,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13362,7 +13484,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13482,7 +13604,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13602,7 +13724,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13722,7 +13844,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13844,7 +13966,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
@@ -13964,7 +14086,7 @@ export class JobsClient {
             this._options?.headers,
             mergeOnlyDefinedHeaders({
                 "Idempotency-Key": requestOptions?.idempotencyKey ?? generateIdempotencyKey(),
-                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.6",
+                "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9",
             }),
             requestOptions?.headers,
         );
