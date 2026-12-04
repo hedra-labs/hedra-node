@@ -444,7 +444,13 @@ generations:
     cli_version: unknown
     generator_versions:
       fernapi/fern-typescript-sdk: 3.96.3
-current_generation: a8c94ee2bcb08dfcf423ce7a99fa38e67bd504a7
+  - commit_sha: e404fe9060278c51a23ae9cc1b77b1aeba454cea
+    tree_hash: 85a80efe3e4472e6b07d635fb31cc1ce61b88c2a
+    timestamp: 2026-12-04T22:22:21.078Z
+    cli_version: unknown
+    generator_versions:
+      fernapi/fern-typescript-sdk: 3.96.3
+current_generation: e404fe9060278c51a23ae9cc1b77b1aeba454cea
 patches:
   - id: patch-9801bb25
     content_hash: sha256:21baec3972afba59a30bd04069b78028389944f961bae1441d6c834865df1537
@@ -673,7 +679,7 @@ patches:
     original_commit: 6170698baf8c39ec78a09cf0dea43c9136dfe250
     original_message: Update .gitignore (#42)
     original_author: Mihai Claudiu Toader <mihai@hedra.com>
-    base_generation: a8c94ee2bcb08dfcf423ce7a99fa38e67bd504a7
+    base_generation: e404fe9060278c51a23ae9cc1b77b1aeba454cea
     files:
       - .gitignore
     patch_content: |
