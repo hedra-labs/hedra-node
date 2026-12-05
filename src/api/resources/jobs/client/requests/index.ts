@@ -109,6 +109,7 @@ export type { SubmitBodyTopazVideoUpscalerStarlightFast } from "./SubmitBodyTopa
 export type { SubmitBodyTopazVideoUpscalerStarlightHq } from "./SubmitBodyTopazVideoUpscalerStarlightHq.js";
 export type { SubmitBodyTopazVideoUpscalerStarlightPrecise } from "./SubmitBodyTopazVideoUpscalerStarlightPrecise.js";
 export type { SubmitBodyVeedFabric10 } from "./SubmitBodyVeedFabric10.js";
+export type { SubmitBodyVeedFabricH3 } from "./SubmitBodyVeedFabricH3.js";
 export type { SubmitBodyVeedVideoBackgroundRemoval } from "./SubmitBodyVeedVideoBackgroundRemoval.js";
 export type { SubmitBodyVeo3 } from "./SubmitBodyVeo3.js";
 export type { SubmitBodyVeo31 } from "./SubmitBodyVeo31.js";
