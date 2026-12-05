@@ -15,9 +15,9 @@
         }
     },
     "originGitCommit": "963ab7728814f008c74b7dff88d419ac477e2b64",
-    "originGitCommitIsDirty": false,
+    "originGitCommitIsDirty": true,
     "invokedBy": "ci",
-    "requestedVersion": "10.0.0-dev",
+    "requestedVersion": "10.0.0",
     "ciProvider": "github",
-    "sdkVersion": "10.0.0-dev"
+    "sdkVersion": "10.0.0"
 }
