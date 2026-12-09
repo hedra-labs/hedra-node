@@ -798,7 +798,16 @@ class MockControlPlane {
     public builds = new Map<string, { polls: number; record: Record<string, unknown> }>();
     public envVars = new Map<string, Record<string, unknown>>();
     public volumes = new Map<string, Record<string, unknown>>();
+    public volumeFiles = new Map<
+        string,
+        Map<string, { path: string; sha256: string; size_bytes: number; mode: number }>
+    >();
+    public volumeCommits = new Map<string, Array<Record<string, unknown>>>();
+    public volumePutAuthHeaders: Array<string | undefined> = [];
     public volumesEnabled = true;
+    public metricsEnabled = true;
+    public failNextVolumeCommitWith409 = false;
+    public corruptNextVolumeDownload = false;
     public sessionMintCount = 0;
     public nextSessionToken = "tok-valid";
     public transfersEnabled = true;
@@ -820,7 +829,13 @@ class MockControlPlane {
         this.builds.clear();
         this.envVars.clear();
         this.volumes.clear();
+        this.volumeFiles.clear();
+        this.volumeCommits.clear();
+        this.volumePutAuthHeaders = [];
         this.volumesEnabled = true;
+        this.metricsEnabled = true;
+        this.failNextVolumeCommitWith409 = false;
+        this.corruptNextVolumeDownload = false;
         this.sessionMintCount = 0;
         this.nextSessionToken = "tok-valid";
         this.transfersEnabled = true;
@@ -845,6 +860,9 @@ class MockControlPlane {
         if (url.pathname.startsWith("/blobs/") || url.pathname.startsWith("/v3/blobs/")) {
             const key = url.pathname.replace(/^\/(?:v3\/)?blobs\//, "");
             if (req.method === "PUT") {
+                this.volumePutAuthHeaders.push(
+                    typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+                );
                 this.uploadedBlobs.set(key, rawBody);
                 res.statusCode = 200;
                 res.end();
@@ -858,6 +876,11 @@ class MockControlPlane {
                     return;
                 }
                 res.statusCode = 200;
+                if (this.corruptNextVolumeDownload) {
+                    this.corruptNextVolumeDownload = false;
+                    res.end(Buffer.from("corrupted-bytes!"));
+                    return;
+                }
                 res.end(blob);
                 return;
             }
@@ -956,6 +979,18 @@ class MockControlPlane {
             this.sendJson(res, 200, { rotated_at: new Date().toISOString(), key_id: "kid_2" });
             return;
         }
+        if (record.method === "GET" && p === "/sandboxes/metrics") {
+            if (!this.metricsEnabled) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "metrics not enabled" } });
+                return;
+            }
+            this.sendJson(res, 200, {
+                window: url.searchParams.get("window") ?? "1h",
+                active_sandboxes: this.sandboxes.size,
+                gpu_utilization_pct: 74.5,
+            });
+            return;
+        }
 
         // Workspace environment variables (secrets & configs)
         if (p === "/sandboxes/environment-variables") {
@@ -1021,20 +1056,30 @@ class MockControlPlane {
                 if (record.method === "POST") {
                     const body = (parsedBody ?? {}) as Record<string, unknown>;
                     const name = String(body.name);
-                    if (this.volumes.has(name)) {
+                    const existing = this.volumes.get(name);
+                    if (existing) {
+                        if (body.create_if_missing === true) {
+                            this.sendJson(res, 200, existing);
+                            return;
+                        }
                         this.sendJson(res, 409, { error: { code: "ALREADY_EXISTS", message: "volume exists" } });
                         return;
                     }
-                    const vol = {
+                    const vol: Record<string, unknown> = {
                         id: `vol_${name}`,
                         name,
+                        generation: 0,
+                        file_count: 0,
+                        total_bytes: 0,
+                        storage_class: String(body.storage_class ?? "STANDARD"),
                         region: body.region ?? "us-east-1",
-                        size_bytes: 0,
                         status: "ready",
                         created_at: new Date().toISOString(),
                         updated_at: new Date().toISOString(),
                     };
                     this.volumes.set(name, vol);
+                    this.volumeFiles.set(name, new Map());
+                    this.volumeCommits.set(name, []);
                     this.sendJson(res, 201, vol);
                     return;
                 }
@@ -1042,6 +1087,132 @@ class MockControlPlane {
                     this.sendJson(res, 200, { data: Array.from(this.volumes.values()), next_cursor: null });
                     return;
                 }
+            }
+            const volUploadUrlMatch = /^\/sandboxes\/volumes\/([^/]+)\/files\/upload-url$/.exec(p);
+            if (record.method === "POST" && volUploadUrlMatch) {
+                const name = decodeURIComponent(volUploadUrlMatch[1]);
+                if (!this.volumes.has(name)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                const sha = String(body.sha256);
+                const blobKey = `volblob_${sha}`;
+                const exists = this.uploadedBlobs.has(blobKey);
+                this.sendJson(res, 200, {
+                    exists,
+                    upload: exists
+                        ? null
+                        : {
+                              url: `${this.baseUrl}/blobs/${blobKey}`,
+                              headers: { "x-amz-checksum-sha256": sha },
+                          },
+                });
+                return;
+            }
+            const volVerifyMatch = /^\/sandboxes\/volumes\/([^/]+)\/files\/verify$/.exec(p);
+            if (record.method === "POST" && volVerifyMatch) {
+                const name = decodeURIComponent(volVerifyMatch[1]);
+                if (!this.volumes.has(name)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                this.sendJson(res, 200, { verified: true });
+                return;
+            }
+            const volDownloadUrlMatch = /^\/sandboxes\/volumes\/([^/]+)\/files\/download-url$/.exec(p);
+            if (record.method === "GET" && volDownloadUrlMatch) {
+                const name = decodeURIComponent(volDownloadUrlMatch[1]);
+                const fileMap = this.volumeFiles.get(name);
+                const filePath = url.searchParams.get("path") ?? "";
+                const entry = fileMap?.get(filePath);
+                if (!entry) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "file not found in volume" } });
+                    return;
+                }
+                this.sendJson(res, 200, {
+                    sha256: entry.sha256,
+                    size_bytes: entry.size_bytes,
+                    url: {
+                        url: `${this.baseUrl}/blobs/volblob_${entry.sha256}`,
+                        headers: { "x-dl-token": "ok" },
+                    },
+                });
+                return;
+            }
+            const volCommitMatch = /^\/sandboxes\/volumes\/([^/]+)\/commit$/.exec(p);
+            if (record.method === "POST" && volCommitMatch) {
+                const name = decodeURIComponent(volCommitMatch[1]);
+                const vol = this.volumes.get(name);
+                const fileMap = this.volumeFiles.get(name);
+                const commitList = this.volumeCommits.get(name);
+                if (!vol || !fileMap || !commitList) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                const currentGen = Number(vol.generation ?? 0);
+                if (this.failNextVolumeCommitWith409) {
+                    this.failNextVolumeCommitWith409 = false;
+                    vol.generation = currentGen + 1;
+                    this.sendJson(res, 409, { error: { code: "CONFLICT", message: "generation mismatch" } });
+                    return;
+                }
+                if (Number(body.expected_generation) !== currentGen) {
+                    this.sendJson(res, 409, { error: { code: "CONFLICT", message: "generation mismatch" } });
+                    return;
+                }
+                const puts = Array.isArray(body.puts) ? (body.puts as Array<Record<string, unknown>>) : [];
+                const deletes = Array.isArray(body.deletes) ? (body.deletes as string[]) : [];
+                for (const put of puts) {
+                    const fp = String(put.path);
+                    fileMap.set(fp, {
+                        path: fp,
+                        sha256: String(put.sha256),
+                        size_bytes: Number(put.size_bytes),
+                        mode: put.mode != null ? Number(put.mode) : 0o644,
+                    });
+                }
+                for (const del of deletes) {
+                    fileMap.delete(del);
+                }
+                let totalBytes = 0;
+                for (const f of fileMap.values()) {
+                    totalBytes += f.size_bytes;
+                }
+                const nextGen = currentGen + 1;
+                vol.generation = nextGen;
+                vol.file_count = fileMap.size;
+                vol.total_bytes = totalBytes;
+                vol.updated_at = new Date().toISOString();
+                const commit = {
+                    id: `cmt_${name}_${nextGen}`,
+                    volume_id: vol.id,
+                    generation: nextGen,
+                    parent_generation: currentGen,
+                    manifest_key: `manifests/${name}/${nextGen}.json`,
+                    manifest_sha256: `msha_${nextGen}`,
+                    total_bytes: totalBytes,
+                    file_count: fileMap.size,
+                    committed_by: "user_1",
+                    created_at: new Date().toISOString(),
+                };
+                commitList.unshift(commit);
+                this.sendJson(res, 200, commit);
+                return;
+            }
+            const volCommitsMatch = /^\/sandboxes\/volumes\/([^/]+)\/commits$/.exec(p);
+            if (record.method === "GET" && volCommitsMatch) {
+                const name = decodeURIComponent(volCommitsMatch[1]);
+                const commitList = this.volumeCommits.get(name);
+                if (!commitList) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                const lim = url.searchParams.get("limit");
+                const sliced = lim ? commitList.slice(0, Number(lim)) : commitList;
+                this.sendJson(res, 200, { data: sliced });
+                return;
             }
             const volForkMatch = /^\/sandboxes\/volumes\/([^/]+)\/fork$/.exec(p);
             if (record.method === "POST" && volForkMatch) {
@@ -1055,10 +1226,16 @@ class MockControlPlane {
                 const forked = {
                     id: `vol_${target}`,
                     name: target,
+                    generation: 0,
+                    file_count: 0,
+                    total_bytes: 0,
+                    storage_class: "STANDARD",
                     status: "ready",
                     created_at: new Date().toISOString(),
                 };
                 this.volumes.set(target, forked);
+                this.volumeFiles.set(target, new Map());
+                this.volumeCommits.set(target, []);
                 this.sendJson(res, 201, forked);
                 return;
             }
@@ -1067,6 +1244,14 @@ class MockControlPlane {
                 const name = decodeURIComponent(volFilesMatch[1]);
                 if (!this.volumes.has(name)) {
                     this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                const fileMap = this.volumeFiles.get(name);
+                if (fileMap && fileMap.size > 0) {
+                    this.sendJson(res, 200, {
+                        files: Array.from(fileMap.values()),
+                        next: null,
+                    });
                     return;
                 }
                 this.sendJson(res, 200, {
@@ -2474,6 +2659,109 @@ describe("sandbox_stream SDK", () => {
             await expect(Volume.list(client)).rejects.toMatchObject({
                 name: "SandboxStreamError",
                 code: "unimplemented",
+            });
+        });
+
+        it("supports out-of-band Volume file I/O (putBytes, dedup, CAS 409 retry, >8MiB verify, putFile, readFile SHA-256 check, downloadFile, removeFile, commits, reload) and client.sandboxes.metrics()", async () => {
+            const vol = await Volume.ensure(client, "weights-vol");
+            const ensureReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes/volumes");
+            expect(ensureReq?.body).toMatchObject({
+                name: "weights-vol",
+                create_if_missing: true,
+                storage_class: "STANDARD",
+            });
+            expect(vol.generation).toBe(0);
+            expect(vol.storageClass).toBe("STANDARD");
+
+            // 1. Fresh putBytes -> presigned PUT without Hedra auth header + commit
+            const c1 = await vol.putBytes("/models/config.json", '{"layers":32}', { mode: 0o644, client });
+            expect(c1.generation).toBe(1);
+            expect(c1.fileCount).toBe(1);
+            expect(vol.generation).toBe(1);
+            expect(vol.fileCount).toBe(1);
+            expect(api.volumePutAuthHeaders[0]).toBeUndefined(); // no Hedra auth header leaked to presigned URL!
+
+            // 2. Dedup putBytes with identical content -> exists: true skips presigned PUT
+            const putsBefore = api.volumePutAuthHeaders.length;
+            const c2 = await vol.putBytes("models/config-copy.json", '{"layers":32}', { client });
+            expect(api.volumePutAuthHeaders.length).toBe(putsBefore);
+            expect(c2.generation).toBe(2);
+            expect(c2.fileCount).toBe(2);
+
+            // 3. CAS 409 conflict retry reloads generation and succeeds
+            api.failNextVolumeCommitWith409 = true;
+            const c3 = await vol.putBytes("models/notes.txt", "hello cas", { client });
+            expect(c3.generation).toBe(4); // 2 -> server bumped to 3 on 409 -> reloaded -> committed 4
+            expect(vol.generation).toBe(4);
+
+            // 4. > 8 MiB payload triggers POST /files/verify
+            const largeBuf = new Uint8Array(8 * 1024 * 1024 + 16);
+            largeBuf.fill(0x5a);
+            const cLarge = await vol.putBytes("models/big.bin", largeBuf, { client });
+            expect(cLarge.generation).toBe(5);
+            expect(
+                api.requests.some(
+                    (r) => r.method === "POST" && r.path === "/v3/sandboxes/volumes/weights-vol/files/verify",
+                ),
+            ).toBe(true);
+
+            // 5. listFiles handles { files, next } format
+            const listedFiles = await vol.listFiles({ client });
+            expect(listedFiles.map((f) => f.path).sort()).toEqual([
+                "models/big.bin",
+                "models/config-copy.json",
+                "models/config.json",
+                "models/notes.txt",
+            ]);
+
+            // 6. readFile verifies SHA-256 and rejects corruption
+            const readBack = await vol.readFile("models/notes.txt", { client });
+            expect(textDecoder.decode(readBack)).toBe("hello cas");
+
+            api.corruptNextVolumeDownload = true;
+            await expect(vol.readFile("models/notes.txt", { client })).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "internal",
+            });
+
+            // 7. putFile & downloadFile atomic local FS round-trip
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-vol-io-"));
+            try {
+                const localSrc = path.join(tmp, "upload.txt");
+                const localDst = path.join(tmp, "nested", "download.txt");
+                await fs.writeFile(localSrc, "from-disk-payload");
+                const cFile = await vol.putFile(localSrc, "/uploads/from-disk.txt", { client });
+                expect(cFile.generation).toBe(6);
+
+                await vol.downloadFile("uploads/from-disk.txt", localDst, { client });
+                expect(await fs.readFile(localDst, "utf-8")).toBe("from-disk-payload");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+
+            // 8. removeFile + commits + reload
+            const cDel = await vol.removeFile("models/big.bin", { client });
+            expect(cDel.generation).toBe(7);
+
+            const history = await vol.commits({ limit: 3, client });
+            expect(history).toHaveLength(3);
+            expect(history[0].generation).toBe(7);
+
+            const freshHandle = Volume.fromName("weights-vol");
+            expect(freshHandle.generation).toBeUndefined();
+            await freshHandle.reload(client);
+            expect(freshHandle.generation).toBe(7);
+            expect(freshHandle.fileCount).toBe(4);
+
+            // 9. client.sandboxes.metrics() happy path + 404 unimplemented
+            const metrics = await client.sandboxes.metrics({ window: "24h" });
+            expect(metrics).toMatchObject({ window: "24h", gpu_utilization_pct: 74.5 });
+
+            api.metricsEnabled = false;
+            await expect(client.sandboxes.metrics()).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "unimplemented",
+                message: expect.stringContaining("sandbox metrics are not enabled on this server"),
             });
         });
     });

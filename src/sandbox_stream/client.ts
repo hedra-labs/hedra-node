@@ -1,5 +1,6 @@
 import type { BaseClientOptions, BaseRequestOptions } from "../BaseClient.js";
 import { HedraClient as GeneratedHedraClient } from "../Client.js";
+import { SandboxStreamError } from "./errors.js";
 import { apiRequest, asRecord, type SandboxHttpClient } from "./http.js";
 import {
     Sandbox,
@@ -22,6 +23,10 @@ export interface ClientSandboxStreamOptions extends SandboxSessionManagerOptions
 
 export interface ListEnvVarsOptions {
     type?: "config" | "secret";
+}
+
+export interface SandboxMetricsOptions {
+    window?: "1h" | "24h" | "7d";
 }
 
 /**
@@ -174,6 +179,26 @@ export class SandboxesClient {
     public async rotateSigningKey(): Promise<Record<string, unknown>> {
         const { data } = await apiRequest(this._client, "POST", "sandboxes/signing-key/rotate");
         return asRecord(data);
+    }
+
+    public async metrics(options?: SandboxMetricsOptions): Promise<Record<string, unknown>> {
+        const params = options?.window !== undefined ? { window: options.window } : undefined;
+        try {
+            const { data } = await apiRequest(this._client, "GET", "sandboxes/metrics", { params });
+            return asRecord(data);
+        } catch (err) {
+            if (err instanceof SandboxStreamError) {
+                const status = err.details.http_status;
+                if (status === 404 || status === 405 || status === 501 || err.code === "unimplemented") {
+                    throw new SandboxStreamError(
+                        "unimplemented",
+                        "sandbox metrics are not enabled on this server",
+                        err.details,
+                    );
+                }
+            }
+            throw err;
+        }
     }
 }
 

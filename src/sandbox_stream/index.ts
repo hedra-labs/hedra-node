@@ -3,6 +3,7 @@ export {
     HedraClient,
     type ListEnvVarsOptions,
     SandboxesClient,
+    type SandboxMetricsOptions,
 } from "./client.js";
 export {
     fromGrpcError,
@@ -208,10 +209,16 @@ export {
     TTYSession,
 } from "./stream.js";
 export {
+    normalizeVolumeFilePath,
     validateVolumeName,
     Volume,
+    type VolumeCommit,
+    type VolumeCommitsOptions,
     type VolumeCreateOptions,
     type VolumeFileEntry,
     type VolumeInfo,
     type VolumeListFilesOptions,
+    type VolumePutOptions,
+    type VolumeReadFileOptions,
+    type VolumeRemoveFileOptions,
 } from "./volume.js";
