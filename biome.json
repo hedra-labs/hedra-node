@@ -23,7 +23,12 @@
             "!!**/.DS_Store",
             "!!**/Thumbs.db",
             "!!tests/setup.ts",
-            "!!src",
+            "!!src/api",
+            "!!src/auth",
+            "!!src/core",
+            "!!src/errors",
+            "!!src/serialization",
+            "!!src/*.ts",
             "!!tests/unit",
             "!!tests/mock-server",
             "!!scripts"

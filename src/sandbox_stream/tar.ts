@@ -116,9 +116,8 @@ function splitUstarName(name: string): { name: string; prefix: string; needsPax:
 
 export function encodeTarEntryBlocks(entry: TarEntryInput): Uint8Array[] {
     const blocks: Uint8Array[] = [];
-    const normalizedName = entry.type === "dir" && entry.name !== "." && !entry.name.endsWith("/")
-        ? `${entry.name}/`
-        : entry.name;
+    const normalizedName =
+        entry.type === "dir" && entry.name !== "." && !entry.name.endsWith("/") ? `${entry.name}/` : entry.name;
     const data = entry.type === "file" ? (entry.data ?? new Uint8Array(0)) : new Uint8Array(0);
     const size = entry.type === "file" ? (entry.size ?? data.length) : 0;
     const linkname = entry.linkname ?? "";
@@ -157,13 +156,7 @@ export function encodeTarEntryBlocks(entry: TarEntryInput): Uint8Array[] {
     }
 
     const typeflag =
-        entry.type === "dir"
-            ? "5"
-            : entry.type === "symlink"
-              ? "2"
-              : entry.type === "hardlink"
-                ? "1"
-                : "0";
+        entry.type === "dir" ? "5" : entry.type === "symlink" ? "2" : entry.type === "hardlink" ? "1" : "0";
 
     const header = buildHeaderBlock({
         name: split.name,
@@ -415,7 +408,7 @@ export function decodeTarArchive(raw: Uint8Array): DecodedTarEntry[] {
 // ------------------------------------------------------------------ Node Local FS + Gzip Helpers (Lazy-Loaded)
 
 export async function gzipBuffer(data: Uint8Array, level = 1): Promise<Uint8Array> {
-    const zlib = await import("node:zlib");
+    const zlib = await import("zlib");
     const compressed = zlib.gzipSync(data, { level });
     return new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength);
 }
@@ -433,11 +426,9 @@ export async function gzipBufferDeterministic(data: Uint8Array, level = 1): Prom
     return gz;
 }
 
-export async function maybeGunzipBuffer(
-    data: Uint8Array,
-): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
+export async function maybeGunzipBuffer(data: Uint8Array): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
-        const zlib = await import("node:zlib");
+        const zlib = await import("zlib");
         const inflated = zlib.gunzipSync(data);
         return {
             tarBytes: new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength),
@@ -448,7 +439,7 @@ export async function maybeGunzipBuffer(
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
-    const crypto = await import("node:crypto");
+    const crypto = await import("crypto");
     return crypto.createHash("sha256").update(data).digest("hex");
 }
 
@@ -457,8 +448,8 @@ export async function packLocalPathToTar(
     arcname: string,
     options?: { deterministic?: boolean },
 ): Promise<Uint8Array> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const path = await import("path");
     const deterministic = options?.deterministic ?? false;
     const entries: TarEntryInput[] = [];
 
@@ -531,7 +522,7 @@ export function normalizePosixPath(p: string): string {
 }
 
 export function validateRemotePath(remote: string): string {
-    if (!remote || !remote.startsWith("/")) {
+    if (!remote?.startsWith("/")) {
         throw new Error("remote path must be absolute");
     }
     if (remote.split("/").includes("..")) {
@@ -575,8 +566,8 @@ export async function resolveLocalCopyTarget(
     localPath: string,
     base: string,
 ): Promise<{ destDir: string; targetName: string }> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const path = await import("path");
     const sep = path.sep;
     try {
         const st = await fs.stat(localPath);
@@ -613,9 +604,9 @@ export async function extractTarToLocal(
     targetName: string,
     onMember?: (relPath: string) => void,
 ): Promise<void> {
-    const fs = await import("node:fs/promises");
-    const fsSync = await import("node:fs");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const fsSync = await import("fs");
+    const path = await import("path");
 
     const destRoot = path.resolve(destDir);
     const entries = decodeTarArchive(tarBytes);
@@ -623,8 +614,7 @@ export async function extractTarToLocal(
     const pendingSymlinks: Array<{ target: string; linkname: string }> = [];
 
     const oNoFollow = fsSync.constants.O_NOFOLLOW ?? 0;
-    const openFlags =
-        fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | oNoFollow;
+    const openFlags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | oNoFollow;
 
     async function replaceNonDir(targetPath: string): Promise<void> {
         try {
@@ -650,10 +640,7 @@ export async function extractTarToLocal(
             }
             const st = await fs.lstat(targetPath);
             if (!st.isDirectory()) {
-                throw new SandboxStreamError(
-                    "invalid_argument",
-                    `${targetPath} exists and is not a directory`,
-                );
+                throw new SandboxStreamError("invalid_argument", `${targetPath} exists and is not a directory`);
             }
         }
     }
@@ -666,9 +653,20 @@ export async function extractTarToLocal(
         if (parts.includes("..")) {
             throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
         }
+        if (path.sep === "\\") {
+            for (const part of parts) {
+                if (part.includes("\\") || part.includes(":")) {
+                    throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
+                }
+            }
+        }
         let cur = root;
         for (let i = 0; i < parts.length; i++) {
             cur = path.join(cur, parts[i]);
+            const rel = path.relative(root, cur);
+            if (rel.startsWith("..") || path.isAbsolute(rel)) {
+                throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
+            }
             if (i < parts.length - 1) {
                 try {
                     const st = await fs.lstat(cur);
@@ -690,6 +688,8 @@ export async function extractTarToLocal(
         return cur;
     }
 
+    // Pre-validate all member names, types, and hardlink targets before writing anything.
+    const validated: Array<{ member: (typeof entries)[number]; local: string; linkLocal?: string }> = [];
     for (const member of entries) {
         const local = localTarMemberName(member.name, base, targetName);
         if (local === targetName && member.type !== "file" && member.type !== "dir") {
@@ -698,6 +698,20 @@ export async function extractTarToLocal(
                 `refused ${JSON.stringify(member.name)}: the copy's top is not a file or a directory`,
             );
         }
+        let linkLocal: string | undefined;
+        if (member.type === "hardlink") {
+            linkLocal = localTarMemberName(member.linkname, base, targetName);
+            if (targetName !== "." && linkLocal === targetName) {
+                throw new SandboxStreamError(
+                    "invalid_argument",
+                    `refused ${JSON.stringify(member.name)}: a hard link to the copy's top`,
+                );
+            }
+        }
+        validated.push({ member, local, linkLocal });
+    }
+
+    for (const { member, local, linkLocal } of validated) {
         if (onMember) {
             onMember(local);
         }
@@ -729,14 +743,14 @@ export async function extractTarToLocal(
         } else if (member.type === "symlink") {
             pendingSymlinks.push({ target, linkname: member.linkname });
         } else if (member.type === "hardlink") {
-            const linkLocal = localTarMemberName(member.linkname, base, targetName);
-            if (targetName !== "." && linkLocal === targetName) {
+            const linkSrc = await safeJoin(destRoot, linkLocal as string);
+            const srcSt = await fs.lstat(linkSrc);
+            if (!srcSt.isFile()) {
                 throw new SandboxStreamError(
                     "invalid_argument",
-                    `refused ${JSON.stringify(member.name)}: a hard link to the copy's top`,
+                    `refused ${JSON.stringify(member.name)}: a hard link to a non-regular file`,
                 );
             }
-            const linkSrc = await safeJoin(destRoot, linkLocal);
             await replaceNonDir(target);
             await fs.link(linkSrc, target);
         }
@@ -747,9 +761,10 @@ export async function extractTarToLocal(
         await fs.symlink(linkname, target);
     }
 
+    const mask = typeof process !== "undefined" && typeof process.umask === "function" ? process.umask() : 0o022;
     for (let i = pendingDirs.length - 1; i >= 0; i--) {
         const { dirPath, mode, mtime } = pendingDirs[i];
-        await fs.chmod(dirPath, mode || 0o755).catch(() => {});
+        await fs.chmod(dirPath, (mode || 0o755) & ~mask).catch(() => {});
         if (mtime > 0) {
             await fs.utimes(dirPath, mtime, mtime).catch(() => {});
         }

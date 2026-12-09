@@ -30,10 +30,7 @@ export class SandboxStreamError extends Error {
 }
 
 export class SandboxDisconnectedError extends SandboxStreamError {
-    constructor(
-        message = "the sandbox disconnected during the call",
-        details?: Record<string, unknown>,
-    ) {
+    constructor(message = "the sandbox disconnected during the call", details?: Record<string, unknown>) {
         super("sandbox_disconnected", message, details);
         this.name = "SandboxDisconnectedError";
         Object.setPrototypeOf(this, new.target.prototype);
@@ -159,10 +156,7 @@ export function fromGrpcError(err: unknown): SandboxStreamError {
     }
 
     if (reason === "sandbox_disconnected") {
-        return new SandboxDisconnectedError(
-            message || "the sandbox disconnected during the call",
-            metadata,
-        );
+        return new SandboxDisconnectedError(message || "the sandbox disconnected during the call", metadata);
     }
     if (reason) {
         return new SandboxStreamError(reason, message, metadata);
@@ -174,10 +168,7 @@ export function fromGrpcError(err: unknown): SandboxStreamError {
                 message ? `the broker is unreachable: ${message}` : "the broker is unreachable",
             );
         case GRPC_STATUS_DEADLINE_EXCEEDED:
-            return new SandboxStreamError(
-                "timeout",
-                message || "the sandbox did not answer within the deadline",
-            );
+            return new SandboxStreamError("timeout", message || "the sandbox did not answer within the deadline");
         case GRPC_STATUS_CANCELLED:
             return new SandboxStreamError("cancelled", message || "the operation was cancelled");
         case GRPC_STATUS_UNAUTHENTICATED:
@@ -197,8 +188,7 @@ export function fromGrpcError(err: unknown): SandboxStreamError {
         case GRPC_STATUS_UNIMPLEMENTED:
             return new SandboxStreamError("unimplemented", message || "method not implemented");
         default: {
-            const label =
-                grpcErr.code !== undefined ? `gRPC status ${grpcErr.code}` : "unknown error";
+            const label = grpcErr.code !== undefined ? `gRPC status ${grpcErr.code}` : "unknown error";
             return new SandboxStreamError("internal", message ? `${label}: ${message}` : label);
         }
     }

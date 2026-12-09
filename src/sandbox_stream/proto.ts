@@ -150,10 +150,7 @@ export type PortClientFrame =
     | { frame: "eof"; eof: boolean }
     | { frame: "none" };
 
-export type PortServerFrame =
-    | { frame: "data"; data: Uint8Array }
-    | { frame: "eof"; eof: boolean }
-    | { frame: "none" };
+export type PortServerFrame = { frame: "data"; data: Uint8Array } | { frame: "eof"; eof: boolean } | { frame: "none" };
 
 export interface FsFileInfoProto {
     path: string;
@@ -1670,6 +1667,7 @@ export interface GrpcMethodDef<Req, Res> {
 }
 
 export interface SessionServiceDefinition {
+    // biome-ignore lint/suspicious/noExplicitAny: heterogeneous gRPC service method map
     [methodName: string]: GrpcMethodDef<any, any>;
     Exec: GrpcMethodDef<ExecClientFrame, ExecServerFrame>;
     Logs: GrpcMethodDef<LogsRequest, LogChunk>;
@@ -1719,15 +1717,7 @@ export function createSessionServiceDefinition(): SessionServiceDefinition {
             encodeExecServerFrame,
             decodeExecServerFrame,
         ),
-        Logs: makeMethod(
-            "Logs",
-            false,
-            true,
-            encodeLogsRequest,
-            decodeLogsRequest,
-            encodeLogChunk,
-            decodeLogChunk,
-        ),
+        Logs: makeMethod("Logs", false, true, encodeLogsRequest, decodeLogsRequest, encodeLogChunk, decodeLogChunk),
         PortForward: makeMethod(
             "PortForward",
             true,

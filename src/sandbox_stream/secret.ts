@@ -140,10 +140,7 @@ export class Secret {
      */
     public static fromName(name: string, options?: SecretFromNameOptions): Secret {
         const cleanName = validateEnvName(name, "secret name");
-        const envVar =
-            options?.envVar !== undefined
-                ? validateEnvName(options.envVar, "envVar")
-                : cleanName;
+        const envVar = options?.envVar !== undefined ? validateEnvName(options.envVar, "envVar") : cleanName;
         return new Secret({ kind: "ref", refType: "secret", name: cleanName, envVar });
     }
 
@@ -154,10 +151,7 @@ export class Secret {
      */
     public static fromConfig(name: string, options?: SecretFromNameOptions): Secret {
         const cleanName = validateEnvName(name, "config name");
-        const envVar =
-            options?.envVar !== undefined
-                ? validateEnvName(options.envVar, "envVar")
-                : cleanName;
+        const envVar = options?.envVar !== undefined ? validateEnvName(options.envVar, "envVar") : cleanName;
         return new Secret({ kind: "ref", refType: "config", name: cleanName, envVar });
     }
 
@@ -179,10 +173,7 @@ export class Secret {
     /**
      * Capture one or more variables from the local process environment (`process.env`).
      */
-    public static fromLocalEnviron(
-        names: readonly string[],
-        options?: SecretFromLocalEnvironOptions,
-    ): Secret {
+    public static fromLocalEnviron(names: readonly string[], options?: SecretFromLocalEnvironOptions): Secret {
         const allowMissing = options?.allowMissing ?? false;
         const envSource: Record<string, string | undefined> =
             typeof process !== "undefined" && process.env ? process.env : {};
@@ -213,7 +204,7 @@ export class Secret {
         if (typeof filePath !== "string" || !filePath.trim()) {
             throw new Error("dotenv path must be a non-empty string");
         }
-        const fs = await import("node:fs/promises");
+        const fs = await import("fs/promises");
         const content = await fs.readFile(filePath, "utf-8");
         return Secret.fromDict(parseDotenvContent(content));
     }
@@ -221,11 +212,7 @@ export class Secret {
     // ------------------------------------------------------------ Workspace CRUD
 
     public static set(name: string, value: string): Promise<SecretEnvVarInfo>;
-    public static set(
-        client: SandboxHttpClient,
-        name: string,
-        value: string,
-    ): Promise<SecretEnvVarInfo>;
+    public static set(client: SandboxHttpClient, name: string, value: string): Promise<SecretEnvVarInfo>;
     public static async set(
         clientOrName: SandboxHttpClient | string,
         nameOrValue: string,
@@ -247,25 +234,15 @@ export class Secret {
 
     public static delete(name: string): Promise<void>;
     public static delete(client: SandboxHttpClient, name: string): Promise<void>;
-    public static async delete(
-        clientOrName: SandboxHttpClient | string,
-        maybeName?: string,
-    ): Promise<void> {
+    public static async delete(clientOrName: SandboxHttpClient | string, maybeName?: string): Promise<void> {
         const hasClient = isSandboxHttpClient(clientOrName);
         const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
         const name = validateEnvName(hasClient ? (maybeName as string) : clientOrName, "secret name");
 
         try {
-            await apiRequest(
-                client,
-                "DELETE",
-                `sandboxes/environment-variables/${encodeURIComponent(name)}`,
-            );
+            await apiRequest(client, "DELETE", `sandboxes/environment-variables/${encodeURIComponent(name)}`);
         } catch (err) {
-            if (
-                err instanceof SandboxStreamError &&
-                (err.code === "not_found" || err.details.http_status === 404)
-            ) {
+            if (err instanceof SandboxStreamError && (err.code === "not_found" || err.details.http_status === 404)) {
                 return;
             }
             throw err;
@@ -353,10 +330,7 @@ export class Secret {
 
     public toString(): string {
         if (this._kind === "ref") {
-            const extra =
-                this._envVar && this._envVar !== this._name
-                    ? `, envVar=${JSON.stringify(this._envVar)}`
-                    : "";
+            const extra = this._envVar && this._envVar !== this._name ? `, envVar=${JSON.stringify(this._envVar)}` : "";
             return `Secret(ref=${JSON.stringify(this._name)}${extra})`;
         }
         return `Secret(keys=[${Object.keys(this._values).sort().join(", ")}])`;

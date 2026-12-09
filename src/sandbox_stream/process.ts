@@ -19,13 +19,19 @@ export function normalizeInputBytes(data: Uint8Array | string): Uint8Array {
 export function writeGrpcFrame<T>(
     call: {
         write(chunk: T): boolean;
-        once(event: string, listener: (...args: any[]) => void): unknown;
-        off?(event: string, listener: (...args: any[]) => void): unknown;
-        removeListener?(event: string, listener: (...args: any[]) => void): unknown;
+        once(event: string, listener: (...args: unknown[]) => void): unknown;
+        off?(event: string, listener: (...args: unknown[]) => void): unknown;
+        removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+        destroyed?: boolean;
+        writableEnded?: boolean;
     },
     frame: T,
 ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+        if (call.destroyed || call.writableEnded) {
+            reject(new SandboxStreamError("cancelled", "gRPC stream is already closed"));
+            return;
+        }
         let ok: boolean;
         try {
             ok = call.write(frame);
@@ -37,7 +43,7 @@ export function writeGrpcFrame<T>(
             resolve();
             return;
         }
-        const remove = (ev: string, fn: (...args: any[]) => void): void => {
+        const remove = (ev: string, fn: (...args: unknown[]) => void): void => {
             if (typeof call.off === "function") {
                 call.off(ev, fn);
             } else if (typeof call.removeListener === "function") {
@@ -52,18 +58,22 @@ export function writeGrpcFrame<T>(
             cleanup();
             reject(fromGrpcError(err));
         };
-        const onClose = (): void => {
+        const onClosed = (): void => {
             cleanup();
-            resolve();
+            reject(new SandboxStreamError("cancelled", "gRPC stream closed before write drained"));
         };
         const cleanup = (): void => {
             remove("drain", onDrain);
             remove("error", onError);
-            remove("close", onClose);
+            remove("close", onClosed);
+            remove("end", onClosed);
+            remove("status", onClosed);
         };
         call.once("drain", onDrain);
         call.once("error", onError);
-        call.once("close", onClose);
+        call.once("close", onClosed);
+        call.once("end", onClosed);
+        call.once("status", onClosed);
     });
 }
 
@@ -175,9 +185,7 @@ export class ProcessStream implements AsyncIterable<Uint8Array> {
                 if (keepEnds) {
                     yield rawLine;
                 } else {
-                    const stripped = rawLine.endsWith("\r\n")
-                        ? rawLine.slice(0, -2)
-                        : rawLine.slice(0, -1);
+                    const stripped = rawLine.endsWith("\r\n") ? rawLine.slice(0, -2) : rawLine.slice(0, -1);
                     yield stripped;
                 }
             }
@@ -194,9 +202,7 @@ export class ProcessStream implements AsyncIterable<Uint8Array> {
             if (keepEnds) {
                 yield rawLine;
             } else {
-                const stripped = rawLine.endsWith("\r\n")
-                    ? rawLine.slice(0, -2)
-                    : rawLine.slice(0, -1);
+                const stripped = rawLine.endsWith("\r\n") ? rawLine.slice(0, -2) : rawLine.slice(0, -1);
                 yield stripped;
             }
         }
@@ -259,6 +265,12 @@ export function resolveExecSecretsAndEnv(options?: {
     return { env: mergedEnv, secretNames: secretList };
 }
 
+export function computeClientExecDeadlineMs(timeoutSeconds: number): number {
+    const timeoutMs = timeoutSeconds * 1000;
+    const graceMs = Math.min(2000, Math.max(200, Math.round(timeoutMs * 0.1)));
+    return timeoutMs + graceMs;
+}
+
 export function resolveExecWorkdirAndTimeout(options?: {
     workdir?: string;
     cwd?: string;
@@ -271,9 +283,13 @@ export function resolveExecWorkdirAndTimeout(options?: {
     if (options?.timeoutSeconds !== undefined && options?.timeout !== undefined) {
         throw new Error("cannot specify both 'timeoutSeconds' and 'timeout'");
     }
+    const timeoutSeconds = options?.timeoutSeconds ?? options?.timeout;
+    if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)) {
+        throw new Error("timeoutSeconds must be a positive number");
+    }
     return {
         workdir: options?.workdir ?? options?.cwd,
-        timeoutSeconds: options?.timeoutSeconds ?? options?.timeout,
+        timeoutSeconds,
     };
 }
 
@@ -292,8 +308,13 @@ export class SandboxProcess {
     private readonly donePromise: Promise<void>;
     private resolveDone!: () => void;
     private writeTail: Promise<void> = Promise.resolve();
+    private timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    private streamClosed = false;
 
-    constructor(call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>) {
+    constructor(
+        call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
+        internalOptions?: { timeoutSeconds?: number; onAuthError?: () => void },
+    ) {
         this.call = call;
         this._stdout = new ProcessStream(() => (this.killed ? undefined : this._error));
         this._stderr = new ProcessStream(() => (this.killed ? undefined : this._error));
@@ -307,13 +328,38 @@ export class SandboxProcess {
                 return;
             }
             finalized = true;
-            if (this._returncode === null && (this.killed || !this._error)) {
-                this._returncode = this.killed ? -9 : -1;
+            this.streamClosed = true;
+            this.stdinClosed = true;
+            if (this.timeoutTimer !== undefined) {
+                clearTimeout(this.timeoutTimer);
+                this.timeoutTimer = undefined;
+            }
+            if (this._returncode === null) {
+                this._returncode = this._timedOut ? 124 : this.killed ? -9 : -1;
             }
             this._stdout.finish();
             this._stderr.finish();
             this.resolveDone();
         };
+
+        if (internalOptions?.timeoutSeconds !== undefined && internalOptions.timeoutSeconds > 0) {
+            const deadlineMs = computeClientExecDeadlineMs(internalOptions.timeoutSeconds);
+            this.timeoutTimer = setTimeout(() => {
+                this.timeoutTimer = undefined;
+                if (finalized) {
+                    return;
+                }
+                this._timedOut = true;
+                this.killed = true;
+                this._returncode = 124;
+                try {
+                    this.call.cancel();
+                } catch {
+                    // ignore
+                }
+                finalize();
+            }, deadlineMs);
+        }
 
         this.call.on("data", (frame: ExecServerFrame) => {
             if (frame.frame === "data") {
@@ -332,7 +378,22 @@ export class SandboxProcess {
         });
 
         this.call.on("error", (err: unknown) => {
-            if (!this.killed) {
+            if (isGrpcAuthError(err)) {
+                internalOptions?.onAuthError?.();
+            }
+            const isDeadlineExceeded =
+                internalOptions?.timeoutSeconds !== undefined &&
+                internalOptions.timeoutSeconds > 0 &&
+                typeof err === "object" &&
+                err !== null &&
+                (err as { code?: number }).code === 4;
+            if (isDeadlineExceeded) {
+                this._timedOut = true;
+                this.killed = true;
+                if (this._returncode === null) {
+                    this._returncode = 124;
+                }
+            } else if (!this.killed) {
                 this._error = fromGrpcError(err);
             }
             finalize();
@@ -361,7 +422,7 @@ export class SandboxProcess {
             start.workdir = workdir;
         }
         if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
-            start.timeoutSeconds = timeoutSeconds;
+            start.timeoutSeconds = Math.ceil(timeoutSeconds);
         }
         if (secretNames.length > 0) {
             start.secretNames = secretNames;
@@ -374,7 +435,11 @@ export class SandboxProcess {
                 forceRefresh: attempt > 0,
                 staleToken,
             });
-            const call = session.client.Exec(session.metadata);
+            const callOptions: grpc.CallOptions | undefined =
+                timeoutSeconds !== undefined && timeoutSeconds > 0
+                    ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 1000) }
+                    : undefined;
+            const call = session.client.Exec(session.metadata, callOptions);
             let earlyError: unknown;
             const onEarlyErr = (err: unknown): void => {
                 earlyError = err;
@@ -386,7 +451,13 @@ export class SandboxProcess {
                     throw earlyError;
                 }
                 call.removeListener("error", onEarlyErr);
-                return new SandboxProcess(call);
+                const tokenForInvalidation = session.credentials.token;
+                return new SandboxProcess(call, {
+                    timeoutSeconds,
+                    onAuthError: () => {
+                        manager.invalidate(sandboxId, replica, tokenForInvalidation);
+                    },
+                });
             } catch (err) {
                 call.removeListener("error", onEarlyErr);
                 try {
@@ -435,10 +506,13 @@ export class SandboxProcess {
             return;
         }
         const run = async (): Promise<void> => {
-            if (this.stdinClosed) {
+            if (this.stdinClosed || this.streamClosed) {
                 throw new SandboxStreamError("failed_precondition", "process stdin is already closed");
             }
             for (let offset = 0; offset < raw.length; offset += STDIN_CHUNK_SIZE) {
+                if (this.streamClosed) {
+                    throw new SandboxStreamError("cancelled", "process stream has already ended");
+                }
                 const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
                 await writeGrpcFrame(this.call, { frame: "stdin", stdin: slice });
             }
@@ -450,7 +524,8 @@ export class SandboxProcess {
 
     public async closeStdin(): Promise<void> {
         const run = async (): Promise<void> => {
-            if (this.stdinClosed) {
+            if (this.stdinClosed || this.streamClosed) {
+                this.stdinClosed = true;
                 return;
             }
             this.stdinClosed = true;
@@ -496,6 +571,11 @@ export class SandboxProcess {
     public async kill(): Promise<void> {
         this.killed = true;
         this.stdinClosed = true;
+        this.streamClosed = true;
+        if (this.timeoutTimer !== undefined) {
+            clearTimeout(this.timeoutTimer);
+            this.timeoutTimer = undefined;
+        }
         try {
             this.call.cancel();
         } catch {

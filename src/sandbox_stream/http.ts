@@ -1,5 +1,6 @@
 import { HedraClient as GeneratedHedraClient } from "../Client.js";
 import { HedraEnvironment } from "../environments.js";
+import { HedraError } from "../errors/HedraError.js";
 import { SandboxStreamError, SandboxUnreachableError } from "./errors.js";
 
 export interface SandboxPassthroughRequestOptions {
@@ -21,26 +22,19 @@ export interface SandboxHttpClient {
 }
 
 export function isSandboxHttpClient(value: unknown): value is SandboxHttpClient {
-    return (
-        typeof value === "object" &&
-        value !== null &&
-        typeof (value as SandboxHttpClient).fetch === "function"
-    );
+    return typeof value === "object" && value !== null && typeof (value as SandboxHttpClient).fetch === "function";
 }
 
 const defaultClientsByBaseUrl = new Map<string, SandboxHttpClient>();
 
 export function getDefaultSandboxClient(): SandboxHttpClient {
-    const envBaseUrl =
-        typeof process !== "undefined" && process.env?.HEDRA_BASE_URL
-            ? process.env.HEDRA_BASE_URL
-            : "";
+    const envBaseUrl = typeof process !== "undefined" && process.env?.HEDRA_BASE_URL ? process.env.HEDRA_BASE_URL : "";
     const existing = defaultClientsByBaseUrl.get(envBaseUrl);
     if (existing) {
         return existing;
     }
     const created: SandboxHttpClient = new GeneratedHedraClient(
-        envBaseUrl ? { baseUrl: envBaseUrl } : {},
+        envBaseUrl ? { baseUrl: envBaseUrl } : { environment: HedraEnvironment.Production },
     );
     defaultClientsByBaseUrl.set(envBaseUrl, created);
     return created;
@@ -144,6 +138,27 @@ async function raiseForHttpError(method: string, path: string, response: Respons
     });
 }
 
+const DEFAULT_API_TIMEOUT_SECONDS = 60;
+
+interface InternalClientOptions {
+    baseUrl?: unknown;
+    environment?: unknown;
+    timeoutInSeconds?: number;
+    fetch?: typeof fetch;
+    authProvider?: {
+        getAuthRequest?: () => Promise<{ headers?: Record<string, string> }>;
+    };
+}
+
+function getInternalClientOptions(client: SandboxHttpClient): InternalClientOptions | undefined {
+    const opts = (client as { _options?: InternalClientOptions })._options;
+    return opts && typeof opts === "object" ? opts : undefined;
+}
+
+export function getClientFetch(client: SandboxHttpClient): typeof fetch {
+    return getInternalClientOptions(client)?.fetch ?? fetch;
+}
+
 async function resolveSupplier(value: unknown): Promise<string | undefined> {
     if (typeof value === "string") {
         return value;
@@ -155,22 +170,6 @@ async function resolveSupplier(value: unknown): Promise<string | undefined> {
     return undefined;
 }
 
-async function resolveClientBaseUrl(client: SandboxHttpClient): Promise<string | undefined> {
-    const opts = (client as { _options?: { baseUrl?: unknown; environment?: unknown } })._options;
-    if (!opts) {
-        return undefined;
-    }
-    const baseUrl = await resolveSupplier(opts.baseUrl);
-    if (baseUrl) {
-        return baseUrl;
-    }
-    const env = await resolveSupplier(opts.environment);
-    if (env) {
-        return env;
-    }
-    return HedraEnvironment.Production;
-}
-
 export async function apiRequest(
     client: SandboxHttpClient,
     method: string,
@@ -178,14 +177,41 @@ export async function apiRequest(
     options?: ApiRequestOptions,
 ): Promise<{ status: number; data: unknown }> {
     const relativeWithParams = buildPathWithParams(path, options?.params);
-    const baseUrl = await resolveClientBaseUrl(client);
-    const fullPath = baseUrl
-        ? `${baseUrl.replace(/\/+$/, "")}/${relativeWithParams.replace(/^\/+/, "")}`
-        : relativeWithParams;
+    const clientOpts = getInternalClientOptions(client);
     const headers: Record<string, string> = {
         Accept: "application/json",
         ...(options?.headers ?? {}),
     };
+
+    // Resolve against the client's baseUrl/environment so query strings are
+    // preserved verbatim (Fern's passthrough join() places relative segments into
+    // URL.pathname, which percent-encodes '?' to '%3F'). When the client has an
+    // environment or baseUrl (true by default for HedraClient and
+    // getDefaultSandboxClient()), makePassthroughRequest sees a same-origin URL
+    // and attaches Authorization headers natively. For a raw GeneratedHedraClient
+    // constructed with neither baseUrl nor environment, attach auth headers from
+    // authProvider as a fallback.
+    let requestInput = relativeWithParams;
+    if (clientOpts) {
+        const configuredBaseUrl =
+            (await resolveSupplier(clientOpts.baseUrl)) ?? (await resolveSupplier(clientOpts.environment));
+        const effectiveBaseUrl = configuredBaseUrl ?? HedraEnvironment.Production;
+        requestInput = `${effectiveBaseUrl.replace(/\/+$/, "")}/${relativeWithParams.replace(/^\/+/, "")}`;
+        if (!configuredBaseUrl) {
+            const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+            if (!hasAuthHeader && typeof clientOpts.authProvider?.getAuthRequest === "function") {
+                const authReq = await clientOpts.authProvider.getAuthRequest();
+                if (authReq?.headers) {
+                    for (const [k, v] of Object.entries(authReq.headers)) {
+                        if (headers[k] === undefined) {
+                            headers[k] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const init: RequestInit = {
         method,
         headers,
@@ -195,16 +221,31 @@ export async function apiRequest(
         init.body = JSON.stringify(options.json);
     }
 
+    const timeoutInSeconds = options?.timeoutInSeconds ?? clientOpts?.timeoutInSeconds ?? DEFAULT_API_TIMEOUT_SECONDS;
+
+    if (options?.abortSignal?.aborted) {
+        throw new SandboxStreamError("cancelled", `${method} /${path} aborted`);
+    }
+
     let response: Response;
     try {
-        response = await client.fetch(fullPath, init, {
-            timeoutInSeconds: options?.timeoutInSeconds,
+        response = await client.fetch(requestInput, init, {
+            timeoutInSeconds,
             maxRetries: options?.maxRetries,
             abortSignal: options?.abortSignal,
         });
     } catch (err) {
-        if (err instanceof SandboxStreamError) {
+        if (err instanceof SandboxStreamError || err instanceof HedraError) {
             throw err;
+        }
+        if (options?.abortSignal?.aborted) {
+            throw new SandboxStreamError("cancelled", `${method} /${path} aborted`);
+        }
+        if (err === "timeout" || (err instanceof Error && err.name === "TimeoutError")) {
+            throw new SandboxStreamError("timeout", `${method} /${path} timed out after ${timeoutInSeconds}s`);
+        }
+        if (err instanceof Error && err.name === "AbortError") {
+            throw new SandboxStreamError("cancelled", `${method} /${path} aborted`);
         }
         const msg = err instanceof Error ? err.message : String(err);
         throw new SandboxUnreachableError(`${method} /${path} failed: ${msg}`);

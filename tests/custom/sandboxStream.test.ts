@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as net from "node:net";
@@ -13,8 +14,27 @@ import {
     CommandResult,
     closeSandboxStreams,
     createSandboxStream,
-    createSessionServiceDefinition,
     DEFAULT_SANDBOX_IMAGE,
+    DEFAULT_STOP_AFTER_INACTIVE_SECONDS,
+    ExecResult,
+    fromGrpcError,
+    HedraClient,
+    HedraError,
+    Image,
+    normalizeGpuShape,
+    normalizeVolumes,
+    Sandbox,
+    SandboxDisconnectedError,
+    SandboxesClient,
+    SandboxSessionManager,
+    type SandboxStream,
+    SandboxStreamError,
+    SandboxUnreachableError,
+    Secret,
+    Volume,
+} from "../../src/index.js";
+import {
+    createSessionServiceDefinition,
     decodeExecClientFrame,
     decodeExecServerFrame,
     decodeFsFileInfo,
@@ -32,7 +52,6 @@ import {
     decodeRpcErrorInfo,
     decodeRpcStatus,
     type ExecClientFrame,
-    ExecResult,
     type ExecServerFrame,
     encodeExecClientFrame,
     encodeExecServerFrame,
@@ -68,25 +87,14 @@ import {
     type FsWatchRequest,
     type FsWriteChunk,
     type FsWriteResponse,
-    fromGrpcError,
-    HedraClient,
-    Image,
     type LogChunk,
     type LogsRequest,
-    normalizeGpuShape,
-    normalizeVolumes,
     type PortClientFrame,
     type PortServerFrame,
-    Sandbox,
-    SandboxDisconnectedError,
-    SandboxesClient,
-    SandboxSessionManager,
-    type SandboxStream,
-    Secret,
     Stream,
-    Volume,
-} from "../../src/index.js";
-import { decodeTarArchive, encodeTarArchive } from "../../src/sandbox_stream/tar.js";
+} from "../../src/sandbox_stream/proto.js";
+import { createSessionMinter } from "../../src/sandbox_stream/session.js";
+import { decodeTarArchive, encodeTarArchive, extractTarToLocal } from "../../src/sandbox_stream/tar.js";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -448,6 +456,12 @@ class MockSessionBroker {
                             call.end();
                             return;
                         }
+                        if (started.argv[0] === "fast-exit") {
+                            finished = true;
+                            call.write({ frame: "exitCode", exitCode: 3, exitTimedOut: false });
+                            call.end();
+                            return;
+                        }
                         if (started.argv[0] === "hang-forever") {
                             call.write({
                                 frame: "data",
@@ -456,6 +470,13 @@ class MockSessionBroker {
                             return;
                         }
                     } else if (frame.frame === "stdin") {
+                        if (started?.argv[0] === "fail-auth-after-stdin") {
+                            call.emit("error", {
+                                code: grpc.status.UNAUTHENTICATED,
+                                message: "auth expired mid-stdin",
+                            });
+                            return;
+                        }
                         if (liveChild) {
                             liveChild.stdin?.write(frame.stdin);
                         } else if (started?.argv[0] === "interactive-echo") {
@@ -486,7 +507,7 @@ class MockSessionBroker {
                         } else if (started?.argv[0] === "interactive-echo") {
                             call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
                             call.end();
-                        } else {
+                        } else if (started?.argv[0] !== "hang-forever") {
                             void runCommand();
                         }
                     }
@@ -542,6 +563,19 @@ class MockSessionBroker {
                 call.on("data", (frame: PortClientFrame) => {
                     if (frame.frame === "open") {
                         openedPort = frame.open;
+                        if (openedPort === 9999) {
+                            // Stream 4 MiB deterministic payload in 64 KiB chunks then eof + end
+                            const totalBytes = 4 * 1024 * 1024;
+                            const chunkSize = 64 * 1024;
+                            for (let offset = 0; offset < totalBytes; offset += chunkSize) {
+                                const buf = new Uint8Array(chunkSize);
+                                const fillByte = (offset / chunkSize) & 0xff;
+                                buf.fill(fillByte);
+                                call.write({ frame: "data", data: buf });
+                            }
+                            call.write({ frame: "eof", eof: true });
+                            call.end();
+                        }
                     } else if (frame.frame === "data") {
                         const text = textDecoder.decode(frame.data);
                         call.write({
@@ -3211,5 +3245,586 @@ describe("sandbox_stream SDK", () => {
             expect(listed[8000]?.customDomain).toBe("app.example.com");
             expect(listed[8001]?.customDomain).toBeUndefined();
         });
+    });
+
+    // -------------------------------------------------------------- PR #160 Review & D5 Regressions
+
+    describe("PR #160 blocking & D5 regressions", () => {
+        it("default HedraClient({ apiKey }) without environment/baseUrl sends Authorization header on REST calls and session mint (K1, S13, S16, S6)", async () => {
+            const seen: Array<{ url: string; method: string; auth: string | null }> = [];
+            const customFetch: typeof fetch = async (input, init) => {
+                const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                const hdrs = new Headers(init?.headers);
+                seen.push({
+                    url,
+                    method: init?.method ?? "GET",
+                    auth: hdrs.get("authorization"),
+                });
+                if (url.endsWith("/sandboxes/sb_auth/session?replica=0")) {
+                    return new Response(
+                        JSON.stringify({
+                            token: "jwt_test",
+                            broker_url: "127.0.0.1:50051",
+                            expires_at: new Date(Date.now() + 600_000).toISOString(),
+                        }),
+                        { status: 200, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                if (url.includes("/sandboxes/quota")) {
+                    return new Response(JSON.stringify({ active: 0, max: 10 }), {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" },
+                    });
+                }
+                if ((init?.method ?? "GET") === "POST" && url.endsWith("/sandboxes")) {
+                    return new Response(JSON.stringify({ id: "sb_auth", status: "active" }), {
+                        status: 201,
+                        headers: { "Content-Type": "application/json" },
+                    });
+                }
+                return new Response(JSON.stringify({ data: [] }), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            };
+
+            // Default HedraClient({ apiKey }) — NO environment, NO baseUrl
+            const defaultClient = new HedraClient({ apiKey: "test-key", fetch: customFetch, maxRetries: 0 });
+            // S13: assignable to GeneratedHedraClient and preserves protected _options
+            const asGenerated: GeneratedHedraClient = defaultClient;
+            expect(asGenerated).toBe(defaultClient);
+            class CustomSubclass extends HedraClient {
+                public hasOptions(): boolean {
+                    return this._options != null;
+                }
+            }
+            expect(new CustomSubclass({ apiKey: "test-key" }).hasOptions()).toBe(true);
+
+            await defaultClient.sandboxes.getQuota();
+            await Sandbox.list(defaultClient);
+            const sb = await Sandbox.create(defaultClient, { wait: false });
+            const minted = await createSessionMinter(defaultClient)("sb_auth", 0);
+            expect(minted.token).toBe("jwt_test");
+
+            expect(seen).toHaveLength(4);
+            for (const req of seen) {
+                expect(req.url.startsWith("https://api.hedra.com/v3/")).toBe(true);
+                expect(req.auth).toBe("Bearer test-key");
+            }
+
+            // Raw GeneratedHedraClient({ apiKey }) without environment/baseUrl also sends Authorization
+            seen.length = 0;
+            const rawClient = new GeneratedHedraClient({ apiKey: "raw-key", fetch: customFetch, maxRetries: 0 });
+            await Sandbox.list(rawClient);
+            expect(seen).toHaveLength(1);
+            expect(seen[0].auth).toBe("Bearer raw-key");
+
+            // S6: JSON.stringify and util.inspect never leak apiKey
+            expect(JSON.stringify(sb)).not.toContain("test-key");
+            expect(util.inspect(sb)).not.toContain("test-key");
+            expect(JSON.stringify(defaultClient.sandboxes)).not.toContain("test-key");
+            expect(util.inspect(defaultClient.sandboxes)).not.toContain("test-key");
+
+            // S16: missing apiKey propagates HedraError (not SandboxUnreachableError)
+            const prevKey = process.env.HEDRA_API_KEY;
+            delete process.env.HEDRA_API_KEY;
+            try {
+                const noKeyClient = new HedraClient({ fetch: customFetch, maxRetries: 0 });
+                await expect(noKeyClient.sandboxes.getQuota()).rejects.toBeInstanceOf(HedraError);
+            } finally {
+                if (prevKey !== undefined) {
+                    process.env.HEDRA_API_KEY = prevKey;
+                }
+            }
+
+            // S16: caller AbortSignal maps to cancelled (not SandboxUnreachableError)
+            const ac = new AbortController();
+            ac.abort();
+            await expect(Sandbox.create(defaultClient, { wait: false, signal: ac.signal })).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "cancelled",
+            });
+        });
+
+        it("auto-generates UUID Idempotency-Key (reused across retries) and defaults stopAfterInactiveSeconds=3600 with null opt-out (D5, S21)", async () => {
+            expect(DEFAULT_STOP_AFTER_INACTIVE_SECONDS).toBe(3600);
+
+            // 1. Default stop_after_inactive_seconds = 3600 & auto UUID Idempotency-Key
+            await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const req1 = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect(req1?.body).toMatchObject({ stop_after_inactive_seconds: 3600 });
+            expect(req1?.headers["idempotency-key"]).toMatch(
+                /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+            );
+
+            // 2. Explicit idempotencyKey + custom idleTimeout
+            await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                idempotencyKey: "caller-idem-123",
+                idleTimeout: 900,
+                wait: false,
+            });
+            const req2 = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect(req2?.headers["idempotency-key"]).toBe("caller-idem-123");
+            expect(req2?.body).toMatchObject({ stop_after_inactive_seconds: 900 });
+
+            // 3. Explicit null opt-out via idleTimeout: null or stopAfterInactiveSeconds: null
+            await Sandbox.create(client, { image: "ubuntu:24.04", idleTimeout: null, wait: false });
+            const req3 = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect("stop_after_inactive_seconds" in ((req3?.body as Record<string, unknown>) ?? {})).toBe(false);
+
+            await Sandbox.create(client, { image: "ubuntu:24.04", stopAfterInactiveSeconds: null, wait: false });
+            const req4 = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect("stop_after_inactive_seconds" in ((req4?.body as Record<string, unknown>) ?? {})).toBe(false);
+
+            // 4. Retries reuse the exact same auto-generated Idempotency-Key
+            const retryKeys: string[] = [];
+            let attempts = 0;
+            const retryFetch: typeof fetch = async (_url, init) => {
+                attempts++;
+                const hdrs = new Headers(init?.headers);
+                retryKeys.push(hdrs.get("idempotency-key") ?? "");
+                if (attempts === 1) {
+                    return new Response("bad gateway", { status: 502 });
+                }
+                return new Response(JSON.stringify({ id: "sb_retried", status: "active" }), {
+                    status: 201,
+                    headers: { "Content-Type": "application/json" },
+                });
+            };
+            const retryClient = new HedraClient({ apiKey: "test-key", fetch: retryFetch, maxRetries: 2 });
+            const retriedSb = await Sandbox.create(retryClient, { wait: false });
+            expect(retriedSb.id).toBe("sb_retried");
+            expect(retryKeys).toHaveLength(2);
+            expect(retryKeys[0]).toBeTruthy();
+            expect(retryKeys[0]).toBe(retryKeys[1]);
+        });
+
+        it("locally filters Sandbox.list({ labels }) when server ignores ?label= and enforces client-side exec/spawn timeout (D5, K4, D3)", async () => {
+            // Server ignores ?label= and returns sandboxes with different labels
+            api.customHandlers.set("GET /v3/sandboxes", (_req, res) => {
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        data: [
+                            { id: "sb_a", name: "a", status: "active", labels: { team: "ml", env: "prod" } },
+                            { id: "sb_b", name: "b", status: "active", labels: { team: "web", env: "prod" } },
+                            { id: "sb_c", name: "c", status: "active" },
+                        ],
+                    }),
+                );
+                return true;
+            });
+            const filtered = await Sandbox.list(client, { labels: { team: "ml" } });
+            expect(filtered.map((s) => s.id)).toEqual(["sb_a"]);
+            api.customHandlers.delete("GET /v3/sandboxes");
+
+            // Client-side timeout enforcement against a broker that ignores timeout_seconds ("hang-forever")
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const startMs = Date.now();
+            const execRes = await sb.exec(["hang-forever"], { timeout: 0.15 });
+            const elapsedMs = Date.now() - startMs;
+            expect(execRes.timedOut).toBe(true);
+            expect(execRes.ok).toBe(false);
+            expect(execRes.stdout).toContain("started");
+            expect(elapsedMs).toBeLessThan(3000);
+
+            // Spawn client-side timeout enforcement
+            const proc = await sb.spawn(["hang-forever"], { timeout: 0.15 });
+            const rc = await proc.wait();
+            expect(proc.timedOut).toBe(true);
+            expect(rc).toBe(124);
+        });
+
+        it("does not deadlock in cpTo (missing dir / immediate UNAVAILABLE) or exec (never-ending stdin / large stdin on fast exit) (K3, S7)", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-deadlock-"));
+            try {
+                const localFile = path.join(tmp, "f.txt");
+                await fs.writeFile(localFile, "hello");
+                broker.realFsRoot = path.join(tmp, "remote");
+                await fs.mkdir(broker.realFsRoot, { recursive: true });
+
+                const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+                // 1. cpTo to missing destination + missing parent fails fast with not_found
+                await expect(sb.cpTo(localFile, "/sandbox/missing/dir/f.txt")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "not_found",
+                });
+
+                // 2. cpTo when Exec immediately errors with UNAVAILABLE fails fast with SandboxUnreachableError
+                broker.failNextExecWith = {
+                    code: grpc.status.UNAVAILABLE,
+                    message: "broker unavailable",
+                } as grpc.ServiceError;
+                await expect(sb.cpTo(localFile, "/sandbox/f.txt")).rejects.toBeInstanceOf(SandboxUnreachableError);
+
+                // 3. exec with never-ending AsyncIterable stdin resolves promptly once exit code arrives
+                async function* neverEndingStdin(): AsyncGenerator<Uint8Array> {
+                    yield textEncoder.encode("chunk");
+                    await new Promise<void>(() => {
+                        // intentionally never resolves
+                    });
+                }
+                const fastRes = await sb.exec(["fast-exit"], { stdin: neverEndingStdin() });
+                expect(fastRes.exitCode).toBe(3);
+
+                // 4. exec with 4 MiB stdin against a process that exits immediately does not hang
+                const bigStdin = new Uint8Array(4 * 1024 * 1024);
+                bigStdin.fill(0x61);
+                const bigRes = await sb.exec(["fast-exit"], { stdin: bigStdin });
+                expect(bigRes.exitCode).toBe(3);
+            } finally {
+                broker.realFsRoot = null;
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("PortForward transfers 4 MiB to a slow reader with zero truncation (K5)", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const pf = await sb.portForward(9999);
+            try {
+                const expectedTotal = 4 * 1024 * 1024;
+                const expectedHash = crypto.createHash("sha256");
+                for (let offset = 0; offset < expectedTotal; offset += 64 * 1024) {
+                    const buf = new Uint8Array(64 * 1024);
+                    buf.fill((offset / (64 * 1024)) & 0xff);
+                    expectedHash.update(buf);
+                }
+                const expectedDigest = expectedHash.digest("hex");
+
+                const actualHash = crypto.createHash("sha256");
+                let totalReceived = 0;
+                await new Promise<void>((resolve, reject) => {
+                    const sock = net.createConnection({ host: pf.localHost, port: pf.localPort });
+                    let chunksSeen = 0;
+                    sock.on("data", (chunk: Buffer) => {
+                        totalReceived += chunk.length;
+                        actualHash.update(chunk);
+                        chunksSeen++;
+                        // Artificially throttle reader to exercise backpressure and clean socket.end() draining
+                        if (chunksSeen % 8 === 0) {
+                            sock.pause();
+                            setTimeout(() => {
+                                if (!sock.destroyed) {
+                                    sock.resume();
+                                }
+                            }, 5);
+                        }
+                    });
+                    sock.on("end", () => resolve());
+                    sock.on("error", reject);
+                });
+
+                expect(totalReceived).toBe(expectedTotal);
+                expect(actualHash.digest("hex")).toBe(expectedDigest);
+            } finally {
+                await pf.close();
+            }
+        });
+
+        it("refuses unsafe tar extraction archives without writing outside dest (T2, S1, S3)", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-tar-sec-"));
+            try {
+                const outsideDir = path.join(tmp, "outside");
+                const destDir = path.join(tmp, "dest");
+                await fs.mkdir(outsideDir, { recursive: true });
+                await fs.mkdir(path.join(destDir, "work"), { recursive: true });
+                const secretFile = path.join(outsideDir, "secret.txt");
+                await fs.writeFile(secretFile, "TOP_SECRET");
+                await fs.symlink(outsideDir, path.join(destDir, "work", "alias"));
+                await fs.symlink(secretFile, path.join(destDir, "work", "leaf_sym"));
+
+                // 1. '..' traversal
+                const dotdotTar = encodeTarArchive([
+                    { name: "work/../evil.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("pwn") },
+                ]);
+                await expect(extractTarToLocal(dotdotTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+
+                // 2. Absolute member path
+                const absTar = encodeTarArchive([
+                    { name: "/etc/evil.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("pwn") },
+                ]);
+                await expect(extractTarToLocal(absTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+
+                // 3. Member outside requested base
+                const outsideBaseTar = encodeTarArchive([
+                    { name: "other/file.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("pwn") },
+                ]);
+                await expect(extractTarToLocal(outsideBaseTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+
+                // 4. Symlinked parent directory escape
+                const symParentTar = encodeTarArchive([
+                    {
+                        name: "work/alias/pwn.txt",
+                        type: "file",
+                        mode: 0o644,
+                        mtime: 0,
+                        data: textEncoder.encode("pwn"),
+                    },
+                ]);
+                await expect(extractTarToLocal(symParentTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+                await expect(fs.stat(path.join(outsideDir, "pwn.txt"))).rejects.toThrow();
+
+                // 5. Hard link to existing leaf symlink (macOS link(2) escape vector, S1)
+                const hardlinkSymTar = encodeTarArchive([
+                    { name: "work/hard_pwn", type: "hardlink", mode: 0o644, mtime: 0, linkname: "work/leaf_sym" },
+                ]);
+                await expect(extractTarToLocal(hardlinkSymTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+
+                // 6. Hard link to copy's top
+                const hardlinkTopTar = encodeTarArchive([
+                    { name: "work/h", type: "hardlink", mode: 0o644, mtime: 0, linkname: "work" },
+                ]);
+                await expect(extractTarToLocal(hardlinkTopTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                });
+
+                // 7. Corrupt header checksum
+                const corruptTar = encodeTarArchive([
+                    { name: "work/ok.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("ok") },
+                ]);
+                corruptTar[0] ^= 0x01;
+                await expect(extractTarToLocal(corruptTar, destDir, "work", "work")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "internal",
+                });
+
+                // Confirm secret file untouched
+                expect(await fs.readFile(secretFile, "utf-8")).toBe("TOP_SECRET");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("covers SandboxSessionManager staleToken singleflight, failed-mint mutex release, invalidate token check, and exec retry guards (T4)", async () => {
+            let mintCount = 0;
+            let shouldFailNextMint = false;
+            const mgr = new SandboxSessionManager(
+                async () => {
+                    mintCount++;
+                    await new Promise((r) => setTimeout(r, 15));
+                    if (shouldFailNextMint) {
+                        shouldFailNextMint = false;
+                        throw new SandboxStreamError("unavailable", "transient mint failure");
+                    }
+                    return {
+                        token: `tok_${mintCount}`,
+                        brokerUrl: api.brokerUrl,
+                        expiresAt: new Date(Date.now() + 600_000),
+                    };
+                },
+                { insecure: true },
+            );
+
+            try {
+                // Initial mint -> tok_1
+                const s1 = await mgr.getSession("sb_t4", 0);
+                expect(s1.credentials.token).toBe("tok_1");
+                expect(mintCount).toBe(1);
+
+                // 3 concurrent forced refreshes with staleToken="tok_1" mint ONCE, not 3 times
+                const [r1, r2, r3] = await Promise.all([
+                    mgr.getSession("sb_t4", 0, { forceRefresh: true, staleToken: "tok_1" }),
+                    mgr.getSession("sb_t4", 0, { forceRefresh: true, staleToken: "tok_1" }),
+                    mgr.getSession("sb_t4", 0, { forceRefresh: true, staleToken: "tok_1" }),
+                ]);
+                expect(mintCount).toBe(2);
+                expect(r1.credentials.token).toBe("tok_2");
+                expect(r2.credentials.token).toBe("tok_2");
+                expect(r3.credentials.token).toBe("tok_2");
+
+                // invalidate with stale token does NOT evict fresher tok_2
+                mgr.invalidate("sb_t4", 0, "tok_1");
+                const stillFresh = await mgr.getSession("sb_t4", 0);
+                expect(stillFresh.credentials.token).toBe("tok_2");
+                expect(mintCount).toBe(2);
+
+                // Failed mint releases mutex so next getSession succeeds instead of deadlocking
+                mgr.invalidate("sb_t4", 0, "tok_2");
+                shouldFailNextMint = true;
+                await expect(mgr.getSession("sb_t4", 0)).rejects.toMatchObject({ code: "unavailable" });
+                const recovered = await mgr.getSession("sb_t4", 0);
+                expect(recovered.credentials.token).toBe("tok_4");
+            } finally {
+                mgr.close();
+            }
+
+            // Non-auth Exec error is NOT retried
+            const countSessionMints = (): number =>
+                api.requests.filter((r) => r.method === "POST" && r.path.endsWith("/session")).length;
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            await sb.exec(["true"]); // warm session cache
+            let mintsBefore = countSessionMints();
+            broker.failNextExecWith = {
+                code: grpc.status.FAILED_PRECONDITION,
+                message: "not ready",
+            } as grpc.ServiceError;
+            await expect(sb.exec(["echo", "hi"])).rejects.toMatchObject({ code: "failed_precondition" });
+            expect(countSessionMints()).toBe(mintsBefore);
+
+            // Auth error after streamed stdin was partly consumed is NOT retried
+            mintsBefore = countSessionMints();
+            async function* streamingStdin(): AsyncGenerator<Uint8Array> {
+                yield textEncoder.encode("part1");
+                await new Promise((r) => setTimeout(r, 10));
+                yield textEncoder.encode("part2");
+            }
+            await expect(sb.exec(["fail-auth-after-stdin"], { stdin: streamingStdin() })).rejects.toMatchObject({
+                code: "unauthenticated",
+            });
+            expect(countSessionMints()).toBe(mintsBefore);
+        });
+
+        it("matches golden protobuf wire bytes and skips unknown fields of every wire type (T1)", () => {
+            const clientBytes = encodeExecClientFrame({
+                frame: "start",
+                start: {
+                    argv: ["sh"],
+                    tty: false,
+                    env: {},
+                    workdir: "/w",
+                    timeoutSeconds: 5,
+                    secretNames: ["K"],
+                },
+            });
+            expect(Buffer.from(clientBytes).toString("hex")).toBe("0a0d0a02736832022f77380542014b");
+
+            const serverBytes = encodeExecServerFrame({
+                frame: "exitCode",
+                exitCode: -9,
+                exitTimedOut: true,
+            });
+            expect(Buffer.from(serverBytes).toString("hex")).toBe("10f7ffffffffffffffff015001");
+
+            // Append unknown fields (1-byte tags for fields 12..15) of wire types 0, 1, 2, 5
+            const unknownFields = new Uint8Array([
+                (12 << 3) | 0,
+                0x2a, // field 12 varint = 42
+                (13 << 3) | 1,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8, // field 13 fixed64
+                (14 << 3) | 2,
+                3,
+                0x61,
+                0x62,
+                0x63, // field 14 bytes "abc"
+                (15 << 3) | 5,
+                1,
+                2,
+                3,
+                4, // field 15 fixed32
+            ]);
+            const combined = new Uint8Array(serverBytes.length + unknownFields.length);
+            combined.set(serverBytes, 0);
+            combined.set(unknownFields, serverBytes.length);
+            expect(decodeExecServerFrame(combined)).toEqual({
+                frame: "exitCode",
+                exitCode: -9,
+                exitTimedOut: true,
+            });
+        });
+
+        it("bundles root HedraClient for browser via webpack target:'web' and keeps @grpc/grpc-js unloaded on REST-only import (T3, K2)", async () => {
+            const repoRoot = path.resolve(__dirname, "../..");
+            const distCjs = path.join(repoRoot, "dist/cjs/index.js");
+            const distEsm = path.join(repoRoot, "dist/esm/index.mjs");
+
+            // Ensure dist/ exists (CI test job runs without prior build step)
+            const hasDist = await fs
+                .stat(distEsm)
+                .then(() => true)
+                .catch(() => false);
+            if (!hasDist) {
+                const execFileAsync = util.promisify(execFile);
+                await execFileAsync("pnpm", ["build"], { cwd: repoRoot });
+            }
+
+            // 1. Child-process check of require.cache after REST-only CJS import
+            const execFileAsync = util.promisify(execFile);
+            const cjsCheck = await execFileAsync(
+                process.execPath,
+                [
+                    "-e",
+                    `const sdk = require(${JSON.stringify(distCjs)}); ` +
+                        `new sdk.HedraClient({ apiKey: "k" }); ` +
+                        `const loaded = Object.keys(require.cache).filter(k => k.includes("@grpc/grpc-js")); ` +
+                        `if (loaded.length > 0) { console.error("LOADED:", loaded); process.exit(1); }`,
+                ],
+                { cwd: repoRoot },
+            );
+            expect(cjsCheck.stderr).toBe("");
+
+            // 2. Child-process check of ESM import
+            const esmCheck = await execFileAsync(
+                process.execPath,
+                [
+                    "--input-type=module",
+                    "-e",
+                    `import { HedraClient } from ${JSON.stringify(distEsm)}; ` +
+                        `const c = new HedraClient({ apiKey: "k" }); ` +
+                        `if (typeof c.sandboxes?.create !== "function") process.exit(1);`,
+                ],
+                { cwd: repoRoot },
+            );
+            expect(esmCheck.stderr).toBe("");
+
+            // 3. Real webpack 5 (target: "web") browser bundle check on BOTH ESM and CJS entries
+            const webpackMod = await import("webpack");
+            const webpack = webpackMod.default ?? webpackMod;
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-wp-test-"));
+            try {
+                for (const [ext, code] of [
+                    ["mjs", `import { HedraClient } from ${JSON.stringify(distEsm)}; console.log(HedraClient);\n`],
+                    ["cjs", `const { HedraClient } = require(${JSON.stringify(distCjs)}); console.log(HedraClient);\n`],
+                ] as const) {
+                    const entry = path.join(tmp, `entry.${ext}`);
+                    await fs.writeFile(entry, code);
+                    const stats = await new Promise<import("webpack").Stats>((resolve, reject) => {
+                        webpack(
+                            {
+                                mode: "development",
+                                devtool: false,
+                                target: "web",
+                                entry,
+                                output: { path: path.join(tmp, `out-${ext}`), filename: "bundle.js" },
+                            },
+                            (err, s) => {
+                                if (err) reject(err);
+                                else if (!s) reject(new Error("missing webpack stats"));
+                                else resolve(s);
+                            },
+                        );
+                    });
+                    const json = stats.toJson({ errors: true });
+                    expect(json.errors ?? [], `webpack target:web (${ext}) errors`).toEqual([]);
+                }
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        }, 60_000);
     });
 });

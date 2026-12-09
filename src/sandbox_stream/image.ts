@@ -8,17 +8,12 @@ import { SandboxBuildError, SandboxUnreachableError } from "./errors.js";
 import {
     apiRequest,
     asRecord,
+    getClientFetch,
     getDefaultSandboxClient,
     isSandboxHttpClient,
     type SandboxHttpClient,
 } from "./http.js";
-import {
-    encodeTarArchive,
-    gzipBufferDeterministic,
-    normalizePosixPath,
-    sha256Hex,
-    type TarEntryInput,
-} from "./tar.js";
+import { encodeTarArchive, gzipBufferDeterministic, normalizePosixPath, sha256Hex, type TarEntryInput } from "./tar.js";
 
 const PYTHON_VERSION_RE = /^\d+\.\d+(?:\.\d+)?$/;
 const APT_PKG_RE = /^[A-Za-z0-9][A-Za-z0-9.+:~=_-]*$/;
@@ -29,7 +24,15 @@ const BUILD_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SECRET_MOUNT_RE = /--mount\s*=\s*[^\s]*type=(?:secret|ssh)\b/i;
 const RUN_FLAG_RE = /^--?(?:mount|network|security|chmod|chown|link)(?:$|=)/i;
 const URL_CREDENTIAL_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@\s]*:[^/@\s]*@/;
-const CONTROL_OR_LINE_BREAK_RE = /[\x00-\x1f\x7f\u0085\u2028\u2029]/;
+function hasControlOrLineBreak(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) {
+            return true;
+        }
+    }
+    return false;
+}
 const SUPPORTED_PLATFORMS = new Set<string>(["linux/amd64", "linux/arm64"]);
 const STAGING_ROOT = ".hedra_ctx";
 
@@ -45,7 +48,7 @@ function checkText(value: unknown, what: string, allowEmpty = false): string {
     if (typeof value !== "string" || (!allowEmpty && !value)) {
         throw new Error(`${what} must be a ${allowEmpty ? "string" : "non-empty string"}`);
     }
-    if (CONTROL_OR_LINE_BREAK_RE.test(value)) {
+    if (hasControlOrLineBreak(value)) {
         throw new Error(`${what} cannot contain control or newline characters`);
     }
     return value;
@@ -71,7 +74,7 @@ function checkCommand(value: unknown): string {
     if (typeof value !== "string" || !value.trim()) {
         throw new Error("each command must be a non-empty string");
     }
-    if (CONTROL_OR_LINE_BREAK_RE.test(value)) {
+    if (hasControlOrLineBreak(value)) {
         throw new Error("command cannot contain control or newline characters");
     }
     const stripped = value.trimStart();
@@ -251,7 +254,7 @@ function extractBasename(filePath: string): string {
 function tryReadTextSyncInNode(filePath: string): string | undefined {
     try {
         const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
-        const fsSync = proc?.getBuiltinModule?.("node:fs") as
+        const fsSync = proc?.getBuiltinModule?.("fs") as
             | { readFileSync?: (p: string, enc: string) => string }
             | undefined;
         if (fsSync && typeof fsSync.readFileSync === "function") {
@@ -333,29 +336,24 @@ function globToRegex(pattern: string): RegExp {
 }
 
 function patternMatches(relPosix: string, pattern: string): boolean {
-    const parts = relPosix.split("/");
-    const fullRe = globToRegex(pattern);
-    if (fullRe.test(relPosix)) {
+    const normalizedPattern = pattern.replace(/^\*\*\//, "(?:.*/)?");
+    const anchoredRe = normalizedPattern.startsWith("(?:.*/)?")
+        ? new RegExp(`^(?:.*/)?${globToRegex(pattern.slice(3)).source.slice(1)}`)
+        : globToRegex(pattern);
+    if (anchoredRe.test(relPosix)) {
         return true;
     }
-    if (!pattern.includes("/")) {
-        for (const part of parts) {
-            if (fullRe.test(part)) {
-                return true;
-            }
+    if (pattern.endsWith("/**")) {
+        const base = pattern.slice(0, -3).replace(/\/+$/, "");
+        if (base && (relPosix === base || relPosix.startsWith(`${base}/`))) {
+            return true;
         }
-    } else {
-        if (pattern.endsWith("/**")) {
-            const base = pattern.slice(0, -3).replace(/\/+$/, "");
-            if (relPosix === base || relPosix.startsWith(`${base}/`)) {
-                return true;
-            }
-        }
-        for (let idx = 1; idx < parts.length; idx++) {
-            const prefix = parts.slice(0, idx).join("/");
-            if (fullRe.test(prefix)) {
-                return true;
-            }
+    }
+    const parts = relPosix.split("/");
+    for (let idx = 1; idx < parts.length; idx++) {
+        const prefix = parts.slice(0, idx).join("/");
+        if (anchoredRe.test(prefix)) {
+            return true;
         }
     }
     return false;
@@ -387,8 +385,8 @@ async function walkDirectoryEntries(
     hasRules: boolean,
     arcPrefix = "",
 ): Promise<Array<{ arcname: string; fullPath: string }>> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const path = await import("path");
     const entries: Array<{ arcname: string; fullPath: string }> = [];
     const hasNegation = rules.some((r) => r.negated);
 
@@ -440,15 +438,15 @@ async function packBuildContext(
     contextDir: string | undefined,
     stagedSources: readonly StagedSource[],
 ): Promise<{ tarBytes: Uint8Array; sha256: string }> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const path = await import("path");
 
     const rawEntries: Array<{ arcname: string; fullPath: string | null }> = [];
 
     if (contextDir !== undefined) {
         const root = path.resolve(contextDir);
         const st = await fs.stat(root).catch(() => undefined);
-        if (!st || !st.isDirectory()) {
+        if (!st?.isDirectory()) {
             throw new Error(`contextDir ${JSON.stringify(contextDir)} is not an existing directory`);
         }
         const dockerignorePath = path.join(root, ".dockerignore");
@@ -494,10 +492,7 @@ async function packBuildContext(
             }
             const prefixClean = staged.stagePrefix.replace(/\/+$/, "");
             rawEntries.push({ arcname: prefixClean, fullPath: null });
-            const dirRules: IgnoreRule[] = [
-                { negated: false, pattern: ".git" },
-                ...parseIgnorePatterns(staged.ignore),
-            ];
+            const dirRules: IgnoreRule[] = [{ negated: false, pattern: ".git" }, ...parseIgnorePatterns(staged.ignore)];
             const dirEntries = await walkDirectoryEntries(src, dirRules, true, prefixClean);
             rawEntries.push(...dirEntries);
         }
@@ -974,7 +969,7 @@ export class Image {
                     break;
                 case "env": {
                     const assignments = step.pairs
-                        .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+                        .map(([k, v]) => `${k}=${JSON.stringify(v).replace(/\$/g, "\\$")}`)
                         .join(" ");
                     lines.push(`ENV ${assignments}`);
                     break;
@@ -1033,7 +1028,7 @@ export class Image {
 
         let dockerfileSource = this._dockerfile;
         if (dockerfileSource === undefined && this._dockerfilePath !== undefined) {
-            const fs = await import("node:fs/promises");
+            const fs = await import("fs/promises");
             dockerfileSource = await fs.readFile(this._dockerfilePath, "utf-8");
             if (!dockerfileSource.trim()) {
                 throw new Error("dockerfile must be a non-empty string");
@@ -1072,7 +1067,8 @@ export class Image {
                         tarBytes.byteOffset,
                         tarBytes.byteOffset + tarBytes.byteLength,
                     ) as ArrayBuffer;
-                    putResp = await fetch(uploadUrl, {
+                    const fetchFn = getClientFetch(client);
+                    putResp = await fetchFn(uploadUrl, {
                         method: "PUT",
                         headers: uploadHeaders,
                         body: bodyBuf,
@@ -1141,9 +1137,7 @@ export class Image {
                         typeof failureRaw === "object" && failureRaw !== null && !Array.isArray(failureRaw)
                             ? (failureRaw as Record<string, unknown>)
                             : {};
-                    const errCode = String(
-                        failure.code || (status === "cancelled" ? "cancelled" : "build_failed"),
-                    );
+                    const errCode = String(failure.code || (status === "cancelled" ? "cancelled" : "build_failed"));
                     const errMessage = String(failure.message || `image build ${buildId} ${status}`);
                     const logTail =
                         failure.log_tail !== undefined && failure.log_tail !== null
@@ -1164,11 +1158,9 @@ export class Image {
                     await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`).catch(
                         () => {},
                     );
-                    throw new SandboxBuildError(
-                        "timeout",
-                        `image build ${buildId} timed out after ${timeout}s`,
-                        { buildId },
-                    );
+                    throw new SandboxBuildError("timeout", `image build ${buildId} timed out after ${timeout}s`, {
+                        buildId,
+                    });
                 }
 
                 const remainingMs = deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : pollInterval * 1000;

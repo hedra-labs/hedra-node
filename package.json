@@ -158,6 +158,7 @@
     },
     "browser": {
         "fs": false,
+        "fs/promises": false,
         "os": false,
         "path": false,
         "stream": false,

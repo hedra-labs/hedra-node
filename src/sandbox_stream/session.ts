@@ -51,7 +51,10 @@ export interface SandboxSessionManagerOptions {
 }
 
 export interface SessionServiceGrpcClient {
-    Exec(metadata: grpc.Metadata, options?: grpc.CallOptions): grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
+    Exec(
+        metadata: grpc.Metadata,
+        options?: grpc.CallOptions,
+    ): grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
     Logs(
         request: LogsRequest,
         metadata: grpc.Metadata,
@@ -229,6 +232,7 @@ export class SandboxSessionManager {
     private readonly clients: Map<string, SessionServiceGrpcClient> = new Map();
     private readonly credentials: Map<string, SessionCredentials> = new Map();
     private readonly keyLocks: Map<string, AsyncMutex> = new Map();
+    private closed = false;
 
     constructor(mintSession: SessionMinter, options?: SandboxSessionManagerOptions) {
         this.mintSession = mintSession;
@@ -236,9 +240,7 @@ export class SandboxSessionManager {
         this.rootCertificates = options?.rootCertificates;
         this.refreshMarginMs = options?.refreshMarginMs ?? DEFAULT_REFRESH_MARGIN_MS;
         this.clock = options?.clock ?? (() => new Date());
-        this.grpcOptions = options?.grpcOptions
-            ? { ...options.grpcOptions }
-            : { ...DEFAULT_GRPC_OPTIONS };
+        this.grpcOptions = options?.grpcOptions ? { ...options.grpcOptions } : { ...DEFAULT_GRPC_OPTIONS };
     }
 
     private keyFor(sandboxId: string, replica: number): string {
@@ -259,7 +261,7 @@ export class SandboxSessionManager {
     }
 
     private async getOrCreateClient(brokerUrl: string): Promise<SessionServiceGrpcClient> {
-        if (!brokerUrl || !brokerUrl.trim()) {
+        if (!brokerUrl?.trim()) {
             throw new SandboxStreamError("internal", "the api named no broker for this session");
         }
         const existing = this.clients.get(brokerUrl);
@@ -278,19 +280,21 @@ export class SandboxSessionManager {
         }
         const channelCreds = insecure
             ? g.credentials.createInsecure()
-            : g.credentials.createSsl(
-                  this.rootCertificates ? Buffer.from(this.rootCertificates) : undefined,
-              );
+            : g.credentials.createSsl(this.rootCertificates ? Buffer.from(this.rootCertificates) : undefined);
         const grpcClient = new ClientCtor(target, channelCreds, this.grpcOptions);
+        if (this.closed) {
+            try {
+                grpcClient.close();
+            } catch {
+                // ignore
+            }
+            throw new SandboxStreamError("cancelled", "session manager has been closed");
+        }
         this.clients.set(brokerUrl, grpcClient);
         return grpcClient;
     }
 
-    public async getSession(
-        sandboxId: string,
-        replica = 0,
-        options?: GetSessionOptions,
-    ): Promise<ActiveSession> {
+    public async getSession(sandboxId: string, replica = 0, options?: GetSessionOptions): Promise<ActiveSession> {
         const forceRefresh = options?.forceRefresh ?? false;
         const staleToken = options?.staleToken;
         const key = this.keyFor(sandboxId, replica);
@@ -339,6 +343,7 @@ export class SandboxSessionManager {
     }
 
     public close(): void {
+        this.closed = true;
         const clients = Array.from(this.clients.values());
         this.clients.clear();
         this.credentials.clear();
@@ -359,7 +364,14 @@ export function getSessionManagerForClient(
     client: SandboxHttpClient,
     options?: SandboxSessionManagerOptions,
 ): SandboxSessionManager {
-    if (options && (options.insecure !== undefined || options.rootCertificates !== undefined || options.grpcOptions !== undefined || options.refreshMarginMs !== undefined || options.clock !== undefined)) {
+    if (
+        options &&
+        (options.insecure !== undefined ||
+            options.rootCertificates !== undefined ||
+            options.grpcOptions !== undefined ||
+            options.refreshMarginMs !== undefined ||
+            options.clock !== undefined)
+    ) {
         return new SandboxSessionManager(createSessionMinter(client), options);
     }
     const existing = clientSessionManagers.get(client);

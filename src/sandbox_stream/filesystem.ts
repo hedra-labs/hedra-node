@@ -1,8 +1,8 @@
 import { fromGrpcError, isGrpcAuthError, isGrpcUnimplementedError, SandboxStreamError } from "./errors.js";
 import { writeGrpcFrame } from "./process.js";
 import {
-    FsFileType,
     type FsFileInfoProto,
+    FsFileType,
     type FsListChunk,
     type FsListRequest,
     type FsMkdirRequest,
@@ -178,12 +178,7 @@ export class SandboxFile {
     private writeChunks: Uint8Array[] = [];
     private flushedOnce = false;
 
-    constructor(
-        fs: SandboxFilesystem,
-        path: string,
-        mode: FileOpenMode = "r",
-        options?: FileOpenOptions,
-    ) {
+    constructor(fs: SandboxFilesystem, path: string, mode: FileOpenMode = "r", options?: FileOpenOptions) {
         if (!VALID_OPEN_MODES.has(mode)) {
             throw new Error(
                 `unsupported file mode ${JSON.stringify(mode)}; expected one of ${Array.from(VALID_OPEN_MODES).sort().join(", ")}`,
@@ -277,13 +272,14 @@ export class SandboxFile {
         if (this.writeChunks.length === 0 && (this.flushedOnce || this.appendMode)) {
             return;
         }
+        const pendingCount = this.writeChunks.length;
         const payload = concatUint8Arrays(this.writeChunks);
-        this.writeChunks = [];
         const useAppend = this.appendMode || this.flushedOnce;
         await this.fs.write(this._path, payload, {
             createParents: this.createParents,
             append: useAppend,
         });
+        this.writeChunks.splice(0, pendingCount);
         this.flushedOnce = true;
     }
 
@@ -291,13 +287,10 @@ export class SandboxFile {
         if (this._closed) {
             return;
         }
-        try {
-            if (this.writable) {
-                await this.flush();
-            }
-        } finally {
-            this._closed = true;
+        if (this.writable) {
+            await this.flush();
         }
+        this._closed = true;
     }
 
     public async [Symbol.asyncDispose](): Promise<void> {
@@ -316,12 +309,7 @@ export class SandboxFilesystem {
     private readonly replica: number;
     private readonly execFallback: ExecFallbackFn | undefined;
 
-    constructor(
-        manager: SandboxSessionManager,
-        sandboxId: string,
-        replica = 0,
-        execFallback?: ExecFallbackFn,
-    ) {
+    constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0, execFallback?: ExecFallbackFn) {
         this.manager = manager;
         this.sandboxId = sandboxId;
         this.replica = replica;
@@ -794,11 +782,7 @@ export class SandboxFilesystem {
         }
     }
 
-    public async open(
-        path: string,
-        mode: FileOpenMode = "r",
-        options?: FileOpenOptions,
-    ): Promise<SandboxFile> {
+    public async open(path: string, mode: FileOpenMode = "r", options?: FileOpenOptions): Promise<SandboxFile> {
         return new SandboxFile(this, path, mode, options);
     }
 }

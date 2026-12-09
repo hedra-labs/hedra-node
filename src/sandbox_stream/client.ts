@@ -1,5 +1,6 @@
 import type { BaseClientOptions, BaseRequestOptions } from "../BaseClient.js";
 import { HedraClient as GeneratedHedraClient } from "../Client.js";
+import { HedraEnvironment } from "../environments.js";
 import { SandboxStreamError } from "./errors.js";
 import { apiRequest, asRecord, type SandboxHttpClient } from "./http.js";
 import {
@@ -9,11 +10,7 @@ import {
     type SandboxListOptions,
     type SandboxSnapshot,
 } from "./sandbox.js";
-import {
-    closeSandboxStreams,
-    type SandboxSessionManager,
-    type SandboxSessionManagerOptions,
-} from "./session.js";
+import { closeSandboxStreams, type SandboxSessionManager, type SandboxSessionManagerOptions } from "./session.js";
 import { createSandboxStream, type SandboxStream } from "./stream.js";
 
 export interface ClientSandboxStreamOptions extends SandboxSessionManagerOptions {
@@ -37,37 +34,39 @@ export class SandboxesClient {
 
     constructor(client: SandboxHttpClient) {
         this._client = client;
+        Object.defineProperty(this, "_client", {
+            value: client,
+            enumerable: false,
+            writable: false,
+            configurable: false,
+        });
+    }
+
+    public toJSON(): Record<string, never> {
+        return {};
+    }
+
+    public toString(): string {
+        return "SandboxesClient {}";
     }
 
     public async create(options?: SandboxCreateOptions): Promise<Sandbox> {
         return Sandbox.create(this._client, options);
     }
 
-    public async createIfNotExists(
-        name: string,
-        options?: Omit<SandboxCreateOptions, "name">,
-    ): Promise<Sandbox> {
+    public async createIfNotExists(name: string, options?: Omit<SandboxCreateOptions, "name">): Promise<Sandbox> {
         return Sandbox.createIfNotExists(this._client, name, options);
     }
 
-    public async get(
-        sandboxIdOrName: string,
-        options?: SandboxHandleOptions,
-    ): Promise<Sandbox> {
+    public async get(sandboxIdOrName: string, options?: SandboxHandleOptions): Promise<Sandbox> {
         return Sandbox.fromId(this._client, sandboxIdOrName, options);
     }
 
-    public async fromId(
-        sandboxId: string,
-        options?: SandboxHandleOptions,
-    ): Promise<Sandbox> {
+    public async fromId(sandboxId: string, options?: SandboxHandleOptions): Promise<Sandbox> {
         return Sandbox.fromId(this._client, sandboxId, options);
     }
 
-    public async fromName(
-        name: string,
-        options?: SandboxHandleOptions,
-    ): Promise<Sandbox> {
+    public async fromName(name: string, options?: SandboxHandleOptions): Promise<Sandbox> {
         return Sandbox.fromName(this._client, name, options);
     }
 
@@ -98,11 +97,7 @@ export class SandboxesClient {
             return data.map((item) => asRecord(item));
         }
         const rec = asRecord(data);
-        const items = Array.isArray(rec.data)
-            ? rec.data
-            : Array.isArray(rec.gpus)
-              ? rec.gpus
-              : [];
+        const items = Array.isArray(rec.data) ? rec.data : Array.isArray(rec.gpus) ? rec.gpus : [];
         return items.map((item) => asRecord(item));
     }
 
@@ -202,36 +197,45 @@ export class SandboxesClient {
     }
 }
 
+Object.defineProperty(SandboxesClient.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: SandboxesClient): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
+
 export declare namespace HedraClient {
     export type Options = BaseClientOptions;
 
     export interface RequestOptions extends BaseRequestOptions {}
 }
 
-/** @internal */
-export type GeneratedHedraClientWithoutSandboxes = Omit<GeneratedHedraClient, "sandboxes">;
-
-/** @internal */
-export const GeneratedHedraClientBase: new (
-    options?: HedraClient.Options,
-) => GeneratedHedraClientWithoutSandboxes = GeneratedHedraClient as unknown as new (
-    options?: HedraClient.Options,
-) => GeneratedHedraClientWithoutSandboxes;
-
 /**
  * Hand-maintained subclass of the Fern-generated `HedraClient` exposing the
  * unified `client.sandboxes` namespace and streaming helpers without modifying
- * `src/Client.ts` or colliding with future Fern-generated `sandboxes` getters.
+ * `src/Client.ts`.
  */
-export class HedraClient extends GeneratedHedraClientBase {
-    private _sandboxes: SandboxesClient | undefined;
+export class HedraClient extends GeneratedHedraClient {
+    private _sandboxFacade: SandboxesClient | undefined;
+
+    constructor(options: HedraClient.Options = {}) {
+        super(
+            options.baseUrl === undefined && options.environment === undefined
+                ? { ...options, environment: HedraEnvironment.Production }
+                : options,
+        );
+    }
 
     /**
      * High-level sandbox lifecycle client (`create`, `createIfNotExists`, `get`,
      * `fromId`, `fromName`, `list`, `resume`, `listSnapshots`, `deleteSnapshot`).
      */
     public get sandboxes(): SandboxesClient {
-        return (this._sandboxes ??= new SandboxesClient(this));
+        if (!this._sandboxFacade) {
+            this._sandboxFacade = new SandboxesClient(this);
+        }
+        return this._sandboxFacade;
     }
 
     /**
@@ -245,10 +249,7 @@ export class HedraClient extends GeneratedHedraClientBase {
      * Return a gRPC `SandboxStream` bound to `(sandboxId, replica)` sharing this
      * client's pooled broker channels and cached session JWTs.
      */
-    public sandboxStream(
-        sandboxId: string,
-        options?: ClientSandboxStreamOptions,
-    ): SandboxStream {
+    public sandboxStream(sandboxId: string, options?: ClientSandboxStreamOptions): SandboxStream {
         return createSandboxStream(this, sandboxId, options);
     }
 

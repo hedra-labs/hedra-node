@@ -1,12 +1,13 @@
 /**
  * Modal-style `Volume` handle with out-of-band content-addressed file I/O
- * aligned with `hedra-compute#1314` + `diffusion#9539` (`/v3/sandboxes/volumes*`).
+ * over the `/v3/sandboxes/volumes*` endpoints.
  */
 
 import { SandboxStreamError, SandboxUnreachableError } from "./errors.js";
 import {
     apiRequest,
     asRecord,
+    getClientFetch,
     getDefaultSandboxClient,
     isSandboxHttpClient,
     parseOptionalDate,
@@ -14,7 +15,15 @@ import {
 } from "./http.js";
 
 const VOLUME_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+function hasControlChar(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
 const VERIFY_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const MAX_COMMIT_RETRIES = 3;
 const textEncoder = new TextEncoder();
@@ -96,18 +105,14 @@ export interface VolumeCommitsOptions {
 
 export function validateVolumeName(name: string): string {
     if (typeof name !== "string" || !VOLUME_NAME_RE.test(name)) {
-        throw new Error(
-            `invalid volume name ${JSON.stringify(name)}; must match ${VOLUME_NAME_RE.source}`,
-        );
+        throw new Error(`invalid volume name ${JSON.stringify(name)}; must match ${VOLUME_NAME_RE.source}`);
     }
     return name;
 }
 
 function validateMountPath(mountPath: string): string {
     if (typeof mountPath !== "string" || !mountPath.startsWith("/") || mountPath === "/") {
-        throw new Error(
-            `volume mount path must be an absolute non-root path, got ${JSON.stringify(mountPath)}`,
-        );
+        throw new Error(`volume mount path must be an absolute non-root path, got ${JSON.stringify(mountPath)}`);
     }
     if (mountPath.includes("\0") || mountPath.split("/").includes("..")) {
         throw new Error(`invalid volume mount path ${JSON.stringify(mountPath)}`);
@@ -119,7 +124,7 @@ export function normalizeVolumeFilePath(remotePath: string): string {
     if (typeof remotePath !== "string") {
         throw new Error("volume file path must be a string");
     }
-    if (remotePath.includes("\\") || CONTROL_CHAR_RE.test(remotePath)) {
+    if (remotePath.includes("\\") || hasControlChar(remotePath)) {
         throw new Error(`invalid volume file path ${JSON.stringify(remotePath)}`);
     }
     const stripped = remotePath.replace(/^\/+/, "");
@@ -150,7 +155,7 @@ async function computeSha256Hex(data: Uint8Array): Promise<string> {
         }
         return hex;
     }
-    const crypto = await import("node:crypto");
+    const crypto = await import("crypto");
     return crypto.createHash("sha256").update(data).digest("hex");
 }
 
@@ -191,8 +196,7 @@ function volumeCommitFromRecord(raw: Record<string, unknown>): VolumeCommit {
         id: String(raw.id ?? ""),
         volumeId: String(raw.volume_id ?? ""),
         generation: raw.generation != null ? Number(raw.generation) : 0,
-        parentGeneration:
-            raw.parent_generation != null ? Number(raw.parent_generation) : undefined,
+        parentGeneration: raw.parent_generation != null ? Number(raw.parent_generation) : undefined,
         manifestKey: raw.manifest_key != null ? String(raw.manifest_key) : undefined,
         manifestSha256: raw.manifest_sha256 != null ? String(raw.manifest_sha256) : undefined,
         totalBytes: raw.total_bytes != null ? Number(raw.total_bytes) : 0,
@@ -213,7 +217,7 @@ function volumeFileFromRecord(raw: Record<string, unknown>): VolumeFileEntry {
         size: sizeVal != null ? Number(sizeVal) : 0,
         mode: raw.mode != null ? Number(raw.mode) : undefined,
         sha256: raw.sha256 != null ? String(raw.sha256) : undefined,
-        modifiedAt: parseOptionalDate(raw.modified_at ?? raw.modified_time),
+        modifiedAt: parseOptionalDate(raw.updated_at ?? raw.modified_at ?? raw.modified_time),
     };
 }
 
@@ -379,11 +383,7 @@ export class Volume {
     // ------------------------------------------------------------ Static Lifecycle
 
     public static create(name: string, options?: VolumeCreateOptions): Promise<Volume>;
-    public static create(
-        client: SandboxHttpClient,
-        name: string,
-        options?: VolumeCreateOptions,
-    ): Promise<Volume>;
+    public static create(client: SandboxHttpClient, name: string, options?: VolumeCreateOptions): Promise<Volume>;
     public static async create(
         clientOrName: SandboxHttpClient | string,
         nameOrOptions?: string | VolumeCreateOptions,
@@ -417,20 +417,13 @@ export class Volume {
 
     public static get(name: string): Promise<Volume>;
     public static get(client: SandboxHttpClient, name: string): Promise<Volume>;
-    public static async get(
-        clientOrName: SandboxHttpClient | string,
-        maybeName?: string,
-    ): Promise<Volume> {
+    public static async get(clientOrName: SandboxHttpClient | string, maybeName?: string): Promise<Volume> {
         const hasClient = isSandboxHttpClient(clientOrName);
         const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
         const name = validateVolumeName(hasClient ? (maybeName as string) : clientOrName);
 
         try {
-            const { data } = await apiRequest(
-                client,
-                "GET",
-                `sandboxes/volumes/${encodeURIComponent(name)}`,
-            );
+            const { data } = await apiRequest(client, "GET", `sandboxes/volumes/${encodeURIComponent(name)}`);
             const info = volumeInfoFromRecord(asRecord(data), name);
             return new Volume(info.name || name, info);
         } catch (err) {
@@ -439,11 +432,7 @@ export class Volume {
     }
 
     public static ensure(name: string, options?: VolumeCreateOptions): Promise<Volume>;
-    public static ensure(
-        client: SandboxHttpClient,
-        name: string,
-        options?: VolumeCreateOptions,
-    ): Promise<Volume>;
+    public static ensure(client: SandboxHttpClient, name: string, options?: VolumeCreateOptions): Promise<Volume>;
     public static async ensure(
         clientOrName: SandboxHttpClient | string,
         nameOrOptions?: string | VolumeCreateOptions,
@@ -462,9 +451,7 @@ export class Volume {
         } catch (err) {
             if (
                 err instanceof SandboxStreamError &&
-                (err.details.http_status === 409 ||
-                    err.code === "conflict" ||
-                    err.code === "already_exists")
+                (err.details.http_status === 409 || err.code === "conflict" || err.code === "already_exists")
             ) {
                 return await Volume.get(client, name);
             }
@@ -490,11 +477,7 @@ export class Volume {
                     return results;
                 }
                 const page = asRecord(data);
-                const items = Array.isArray(page.data)
-                    ? page.data
-                    : Array.isArray(page.volumes)
-                      ? page.volumes
-                      : [];
+                const items = Array.isArray(page.data) ? page.data : Array.isArray(page.volumes) ? page.volumes : [];
                 for (const item of items) {
                     const info = volumeInfoFromRecord(asRecord(item));
                     results.push(new Volume(info.name, info));
@@ -513,20 +496,13 @@ export class Volume {
 
     public static delete(name: string): Promise<void>;
     public static delete(client: SandboxHttpClient, name: string): Promise<void>;
-    public static async delete(
-        clientOrName: SandboxHttpClient | string,
-        maybeName?: string,
-    ): Promise<void> {
+    public static async delete(clientOrName: SandboxHttpClient | string, maybeName?: string): Promise<void> {
         const hasClient = isSandboxHttpClient(clientOrName);
         const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
         const name = validateVolumeName(hasClient ? (maybeName as string) : clientOrName);
 
         try {
-            await apiRequest(
-                client,
-                "DELETE",
-                `sandboxes/volumes/${encodeURIComponent(name)}`,
-            );
+            await apiRequest(client, "DELETE", `sandboxes/volumes/${encodeURIComponent(name)}`);
         } catch (err) {
             if (err instanceof SandboxStreamError && err.details.http_status === 404) {
                 const msgLower = err.message.toLowerCase();
@@ -546,10 +522,7 @@ export class Volume {
 
     public fork(newName: string): Promise<Volume>;
     public fork(client: SandboxHttpClient, newName: string): Promise<Volume>;
-    public async fork(
-        clientOrName: SandboxHttpClient | string,
-        maybeNewName?: string,
-    ): Promise<Volume> {
+    public async fork(clientOrName: SandboxHttpClient | string, maybeNewName?: string): Promise<Volume> {
         const hasClient = isSandboxHttpClient(clientOrName);
         const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
         const newName = validateVolumeName(hasClient ? (maybeNewName as string) : clientOrName);
@@ -652,7 +625,8 @@ export class Volume {
                     bytes.byteOffset,
                     bytes.byteOffset + bytes.byteLength,
                 ) as ArrayBuffer;
-                putResp = await fetch(uploadObj.url, {
+                const fetchFn = getClientFetch(client);
+                putResp = await fetchFn(uploadObj.url, {
                     method: "PUT",
                     headers: uploadHeaders,
                     body: bodyBuf,
@@ -662,11 +636,9 @@ export class Volume {
                 throw new SandboxUnreachableError(`failed to upload volume blob: ${msg}`);
             }
             if (putResp.status >= 300) {
-                throw new SandboxStreamError(
-                    "upload_failed",
-                    `volume blob upload refused: HTTP ${putResp.status}`,
-                    { http_status: putResp.status },
-                );
+                throw new SandboxStreamError("upload_failed", `volume blob upload refused: HTTP ${putResp.status}`, {
+                    http_status: putResp.status,
+                });
             }
         }
 
@@ -694,12 +666,8 @@ export class Volume {
     /**
      * Read a local file (lazy-loading `node:fs/promises`) and upload it into the volume.
      */
-    public async putFile(
-        localPath: string,
-        remotePath: string,
-        options?: VolumePutOptions,
-    ): Promise<VolumeCommit> {
-        const fs = await import("node:fs/promises");
+    public async putFile(localPath: string, remotePath: string, options?: VolumePutOptions): Promise<VolumeCommit> {
+        const fs = await import("fs/promises");
         const [st, content] = await Promise.all([fs.stat(localPath), fs.readFile(localPath)]);
         const mode = options?.mode !== undefined ? options.mode : st.mode & 0o777;
         const bytes = new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
@@ -709,10 +677,7 @@ export class Volume {
     /**
      * Download `remotePath` from the volume via presigned URL and verify its SHA-256 digest.
      */
-    public async readFile(
-        remotePath: string,
-        options?: VolumeReadFileOptions,
-    ): Promise<Uint8Array> {
+    public async readFile(remotePath: string, options?: VolumeReadFileOptions): Promise<Uint8Array> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
@@ -750,17 +715,16 @@ export class Volume {
 
         let resp: Response;
         try {
-            resp = await fetch(downloadUrl, { method: "GET", headers: downloadHeaders });
+            const fetchFn = getClientFetch(client);
+            resp = await fetchFn(downloadUrl, { method: "GET", headers: downloadHeaders });
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             throw new SandboxUnreachableError(`failed to download volume blob: ${msg}`);
         }
         if (resp.status >= 300) {
-            throw new SandboxStreamError(
-                "internal",
-                `volume blob download failed: HTTP ${resp.status}`,
-                { http_status: resp.status },
-            );
+            throw new SandboxStreamError("internal", `volume blob download failed: HTTP ${resp.status}`, {
+                http_status: resp.status,
+            });
         }
 
         const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -781,14 +745,10 @@ export class Volume {
     /**
      * Download and SHA-256 verify `remotePath`, then write it atomically to `localPath`.
      */
-    public async downloadFile(
-        remotePath: string,
-        localPath: string,
-        options?: VolumeReadFileOptions,
-    ): Promise<void> {
+    public async downloadFile(remotePath: string, localPath: string, options?: VolumeReadFileOptions): Promise<void> {
         const bytes = await this.readFile(remotePath, options);
-        const fs = await import("node:fs/promises");
-        const path = await import("node:path");
+        const fs = await import("fs/promises");
+        const path = await import("path");
         const absLocal = path.resolve(localPath);
         const parent = path.dirname(absLocal);
         await fs.mkdir(parent, { recursive: true });
@@ -809,10 +769,7 @@ export class Volume {
      * Delete `remotePath` from the volume by committing a new generation
      * (with automatic CAS retry on 409 conflict).
      */
-    public async removeFile(
-        remotePath: string,
-        options?: VolumeRemoveFileOptions,
-    ): Promise<VolumeCommit> {
+    public async removeFile(remotePath: string, options?: VolumeRemoveFileOptions): Promise<VolumeCommit> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const client = options?.client ?? getDefaultSandboxClient();
         return this.commitWithCasRetry(client, { puts: [], deletes: [cleanPath] });
@@ -824,8 +781,7 @@ export class Volume {
     public async commits(options?: VolumeCommitsOptions): Promise<VolumeCommit[]> {
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
-        const params =
-            options?.limit !== undefined ? { limit: options.limit } : undefined;
+        const params = options?.limit !== undefined ? { limit: options.limit } : undefined;
         try {
             const { data } = await apiRequest(client, "GET", `sandboxes/volumes/${quoted}/commits`, {
                 params,
@@ -844,50 +800,70 @@ export class Volume {
     }
 
     public listFiles(options?: VolumeListFilesOptions): Promise<VolumeFileEntry[]>;
-    public listFiles(
-        client: SandboxHttpClient,
-        options?: VolumeListFilesOptions,
-    ): Promise<VolumeFileEntry[]>;
+    public listFiles(client: SandboxHttpClient, options?: VolumeListFilesOptions): Promise<VolumeFileEntry[]>;
     public async listFiles(
         clientOrOptions?: SandboxHttpClient | VolumeListFilesOptions,
         maybeOptions?: VolumeListFilesOptions,
     ): Promise<VolumeFileEntry[]> {
         const hasClient = isSandboxHttpClient(clientOrOptions);
-        const options = hasClient
-            ? maybeOptions
-            : (clientOrOptions as VolumeListFilesOptions | undefined);
-        const client: SandboxHttpClient = hasClient
-            ? clientOrOptions
-            : (options?.client ?? getDefaultSandboxClient());
+        const options = hasClient ? maybeOptions : (clientOrOptions as VolumeListFilesOptions | undefined);
+        const client: SandboxHttpClient = hasClient ? clientOrOptions : (options?.client ?? getDefaultSandboxClient());
 
-        const params: Record<string, string | number | boolean | undefined> = {};
+        const baseParams: Record<string, string | number | boolean | undefined> = {};
         if (options?.path !== undefined) {
-            params.path = options.path;
+            const prefix = options.path.replace(/^\/+/, "");
+            if (prefix) {
+                baseParams.prefix = prefix;
+            }
+            baseParams.path = options.path;
         }
         if (options?.recursive !== undefined) {
-            params.recursive = options.recursive;
+            baseParams.recursive = options.recursive;
         }
         if (options?.generation !== undefined) {
-            params.generation = options.generation;
+            baseParams.generation = options.generation;
         }
 
+        const results: VolumeFileEntry[] = [];
+        const seenAfter = new Set<string>();
+        let after: string | undefined;
+
         try {
-            const { data } = await apiRequest(
-                client,
-                "GET",
-                `sandboxes/volumes/${encodeURIComponent(this.name)}/files`,
-                { params: Object.keys(params).length > 0 ? params : undefined },
-            );
-            const rawItems = Array.isArray(data)
-                ? data
-                : Array.isArray(asRecord(data).files)
-                  ? (asRecord(data).files as unknown[])
-                  : Array.isArray(asRecord(data).data)
-                    ? (asRecord(data).data as unknown[])
-                    : Array.isArray(asRecord(data).entries)
-                      ? (asRecord(data).entries as unknown[])
-                      : [];
-            return rawItems.map((item) => volumeFileFromRecord(asRecord(item)));
+            while (true) {
+                const params: Record<string, string | number | boolean | undefined> = { ...baseParams };
+                if (after !== undefined) {
+                    params.after = after;
+                }
+                const { data } = await apiRequest(
+                    client,
+                    "GET",
+                    `sandboxes/volumes/${encodeURIComponent(this.name)}/files`,
+                    { params: Object.keys(params).length > 0 ? params : undefined },
+                );
+                if (Array.isArray(data)) {
+                    for (const item of data) {
+                        results.push(volumeFileFromRecord(asRecord(item)));
+                    }
+                    return results;
+                }
+                const rec = asRecord(data);
+                const rawItems = Array.isArray(rec.files)
+                    ? (rec.files as unknown[])
+                    : Array.isArray(rec.data)
+                      ? (rec.data as unknown[])
+                      : Array.isArray(rec.entries)
+                        ? (rec.entries as unknown[])
+                        : [];
+                for (const item of rawItems) {
+                    results.push(volumeFileFromRecord(asRecord(item)));
+                }
+                const nextToken = rec.next;
+                if (typeof nextToken !== "string" || !nextToken || seenAfter.has(nextToken)) {
+                    return results;
+                }
+                seenAfter.add(nextToken);
+                after = nextToken;
+            }
         } catch (err) {
             mapVolumeError(err, `GET /sandboxes/volumes/${this.name}/files`, true);
         }

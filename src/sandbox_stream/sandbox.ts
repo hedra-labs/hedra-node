@@ -2,15 +2,13 @@
  * Modal-style `Sandbox` lifecycle handle built on `HedraClient` and `SandboxStream`.
  */
 
-import {
-    SandboxDisconnectedError,
-    SandboxStreamError,
-    SandboxUnreachableError,
-} from "./errors.js";
+import { generateIdempotencyKey } from "../core/idempotency.js";
+import { SandboxDisconnectedError, SandboxStreamError, SandboxUnreachableError } from "./errors.js";
 import type { FileOpenMode, FileOpenOptions, SandboxFile, SandboxFilesystem } from "./filesystem.js";
 import {
     apiRequest,
     asRecord,
+    getClientFetch,
     getDefaultSandboxClient,
     isSandboxHttpClient,
     parseOptionalDate,
@@ -59,14 +57,7 @@ const TERMINAL_SANDBOX_STATUSES = new Set<string>([
     "deleted",
 ]);
 
-const FINAL_STOPPED_STATUSES = new Set<string>([
-    "ended",
-    "failed",
-    "stopped",
-    "terminated",
-    "error",
-    "deleted",
-]);
+const FINAL_STOPPED_STATUSES = new Set<string>(["ended", "failed", "stopped", "terminated", "error", "deleted"]);
 
 const TRANSIENT_PROBE_ERROR_CODES = new Set<string>([
     "sandbox_disconnected",
@@ -74,31 +65,43 @@ const TRANSIENT_PROBE_ERROR_CODES = new Set<string>([
     "failed_precondition",
     "broker_unavailable",
     "pool_unavailable",
+    "unavailable",
     "unreachable",
 ]);
 
+const MAX_WAIT_SECONDS = 30;
+
 const BLOB_PULL_SCRIPT =
     'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n' +
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
     'elif [ "${1%/}" != "$1" ]; then exit 2\n' +
     'else target_dir="$2"; mode=new; fi\n' +
     'cd -- "$target_dir" || exit $?\n' +
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
     'errf=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer-err.XXXXXX") || exit 1\n' +
     "tmp=\n" +
     'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n' +
     "fetch_blob() {\n" +
-    '  if command -v python3 >/dev/null 2>&1; then\n' +
+    "  if command -v python3 >/dev/null 2>&1; then\n" +
     "    python3 -c 'import json, os, shutil, sys, urllib.request\n" +
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n' +
     'req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], headers=hdrs, method="GET")\n' +
     "with urllib.request.urlopen(req) as resp:\n" +
     "    shutil.copyfileobj(resp, sys.stdout.buffer, 65536)'\n" +
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
     '  elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n' +
     '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -K -\n' +
     "  else\n" +
     "    return 127\n" +
     "  fi\n" +
     "}\n" +
-    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ] || [ "$3" = "." ]; then\n' +
+    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ]; then\n' +
+    '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n' +
+    "  tar_rc=$?\n" +
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n' +
+    '  exit "$tar_rc"\n' +
+    'elif [ "$3" = "." ]; then\n' +
+    '  mkdir -p -- "$1" && cd -- "$1" || exit $?\n' +
     '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n' +
     "  tar_rc=$?\n" +
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n' +
@@ -113,8 +116,9 @@ const BLOB_PULL_SCRIPT =
     "fi";
 
 const BLOB_PUSH_SCRIPT =
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
     'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n' +
-    'trap \'rm -f "$tmp"\' EXIT\n' +
+    "trap 'rm -f \"$tmp\"' EXIT\n" +
     "h=\n" +
     'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n' +
     'tar -czf "$tmp" $h -C "$1" -- "$2" || exit $?\n' +
@@ -129,6 +133,7 @@ const BLOB_PUSH_SCRIPT =
     "    with urllib.request.urlopen(req) as resp:\n" +
     "        if resp.status >= 400:\n" +
     "            raise SystemExit(resp.status)'\n" +
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
     'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n' +
     '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -X PUT -T "$tmp" -K -\n' +
     "else\n" +
@@ -222,6 +227,7 @@ export interface SandboxHandleOptions {
 }
 
 export const DEFAULT_SANDBOX_IMAGE: string = "python:3.12-slim";
+export const DEFAULT_STOP_AFTER_INACTIVE_SECONDS: number = 3600;
 
 export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOptions {
     image?: string | Image;
@@ -238,7 +244,16 @@ export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOption
     labels?: Record<string, string>;
     volumes?: Record<string, string | Volume> | readonly SandboxVolumeMount[];
     timeout?: number;
-    idleTimeout?: number;
+    /**
+     * Inactivity timeout in seconds (`stop_after_inactive_seconds`).
+     * Defaults to `3600` (1 hour) when omitted. Pass `null` to explicitly disable idle auto-stop.
+     */
+    idleTimeout?: number | null;
+    /**
+     * Alias for `idleTimeout` (`stop_after_inactive_seconds`).
+     * Defaults to `3600` (1 hour) when omitted. Pass `null` to explicitly disable idle auto-stop.
+     */
+    stopAfterInactiveSeconds?: number | null;
     spot?: boolean;
     dind?: boolean;
     ports?: readonly Record<string, unknown>[];
@@ -400,8 +415,7 @@ export function normalizeVolumes(
 
 function buildEgressPayload(options: EgressOptions): Record<string, unknown> | undefined {
     const blockNetwork = options.blockNetwork ?? false;
-    const hasShorthand =
-        blockNetwork || options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined;
+    const hasShorthand = blockNetwork || options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined;
     if (options.egress !== undefined && hasShorthand) {
         throw new Error("cannot combine egress with blockNetwork, cidrAllowlist, or hostAllowlist");
     }
@@ -463,9 +477,7 @@ function collectTunnelSpecs(options: {
         }
     }
     if (options.inboundCidrAllowlist !== undefined && specs.length === 0) {
-        throw new Error(
-            "inboundCidrAllowlist requires at least one of encryptedPorts, h2Ports, or unencryptedPorts",
-        );
+        throw new Error("inboundCidrAllowlist requires at least one of encryptedPorts, h2Ports, or unencryptedPorts");
     }
     return specs;
 }
@@ -510,7 +522,9 @@ function snapshotFromRecord(
     const failure =
         typeof failureRaw === "object" && failureRaw !== null && !Array.isArray(failureRaw)
             ? (failureRaw as Record<string, unknown>)
-            : undefined;
+            : typeof failureRaw === "string" && failureRaw.trim()
+              ? { message: failureRaw }
+              : undefined;
     return new SandboxSnapshot({
         id: String(raw.id),
         status: String(raw.status ?? ""),
@@ -635,8 +649,8 @@ function isTransferUnavailable(err: SandboxStreamError): boolean {
 }
 
 async function localPathSize(src: string, stopAt: number): Promise<number> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
+    const fs = await import("fs/promises");
+    const path = await import("path");
     const st = await fs.stat(src);
     if (st.isFile()) {
         return st.size;
@@ -699,24 +713,35 @@ export class Sandbox {
     private readonly _sessionManagerOpts: SandboxSessionManagerOptions | undefined;
     private _stream: SandboxStream | undefined;
 
-    constructor(
-        client: SandboxHttpClient,
-        data: Record<string, unknown>,
-        options?: SandboxHandleOptions,
-    ) {
+    constructor(client: SandboxHttpClient, data: Record<string, unknown>, options?: SandboxHandleOptions) {
         this._client = client;
         this._data = { ...data };
         this._replica = options?.replica ?? 0;
         this._sessionManager = options?.sessionManager;
-        if (
-            options?.brokerInsecure !== undefined ||
-            options?.brokerRootCertificates !== undefined
-        ) {
+        if (options?.brokerInsecure !== undefined || options?.brokerRootCertificates !== undefined) {
             this._sessionManagerOpts = {
                 insecure: options.brokerInsecure,
                 rootCertificates: options.brokerRootCertificates,
             };
         }
+        // Keep client/session references non-enumerable so JSON.stringify / console.log
+        // never leaks API keys or session JWTs.
+        for (const prop of ["_client", "_sessionManager", "_sessionManagerOpts", "_stream"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: prop === "_stream",
+                configurable: true,
+            });
+        }
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return { ...this._data };
+    }
+
+    public toString(): string {
+        return `Sandbox(id=${JSON.stringify(this.id)}, status=${JSON.stringify(this.status)}, replica=${this._replica})`;
     }
 
     // ------------------------------------------------------------ Static Constructors
@@ -744,13 +769,11 @@ export class Sandbox {
             inboundCidrAllowlist: options.inboundCidrAllowlist,
         });
 
-        const normalizedVolumes =
-            options.volumes !== undefined ? normalizeVolumes(options.volumes) : undefined;
+        const normalizedVolumes = options.volumes !== undefined ? normalizeVolumes(options.volumes) : undefined;
 
         const egressPayload = buildEgressPayload(options);
 
-        const effectiveIdle =
-            options.idle !== undefined ? options.idle : options.command === undefined;
+        const effectiveIdle = options.idle !== undefined ? options.idle : options.command === undefined;
         if (options.command !== undefined && effectiveIdle) {
             throw new Error("cannot specify both command and idle=true");
         }
@@ -852,8 +875,15 @@ export class Sandbox {
         if (options.timeout !== undefined) {
             payload.ttl_seconds = options.timeout;
         }
-        if (options.idleTimeout !== undefined) {
-            payload.stop_after_inactive_seconds = options.idleTimeout;
+        if (options.idleTimeout !== undefined && options.stopAfterInactiveSeconds !== undefined) {
+            throw new Error("cannot specify both 'idleTimeout' and 'stopAfterInactiveSeconds'");
+        }
+        const effectiveIdleTimeout =
+            options.stopAfterInactiveSeconds !== undefined ? options.stopAfterInactiveSeconds : options.idleTimeout;
+        if (effectiveIdleTimeout === undefined) {
+            payload.stop_after_inactive_seconds = DEFAULT_STOP_AFTER_INACTIVE_SECONDS;
+        } else if (effectiveIdleTimeout !== null) {
+            payload.stop_after_inactive_seconds = effectiveIdleTimeout;
         }
         if (egressPayload !== undefined) {
             payload.egress = egressPayload;
@@ -887,10 +917,8 @@ export class Sandbox {
         }
         payload.image = imageRef;
 
-        const headers =
-            options.idempotencyKey !== undefined
-                ? { "Idempotency-Key": options.idempotencyKey }
-                : undefined;
+        const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
+        const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey };
 
         let createdRaw: unknown;
         try {
@@ -907,11 +935,7 @@ export class Sandbox {
                 err instanceof SandboxStreamError &&
                 (err.details.http_status === 400 || err.details.http_status === 422)
             ) {
-                throw new SandboxStreamError(
-                    err.code,
-                    `${err.message}\n${CPU_SECRET_HINT}`,
-                    err.details,
-                );
+                throw new SandboxStreamError(err.code, `${err.message}\n${CPU_SECRET_HINT}`, err.details);
             }
             throw err;
         }
@@ -950,10 +974,7 @@ export class Sandbox {
         return sandbox;
     }
 
-    public static createIfNotExists(
-        name: string,
-        options?: Omit<SandboxCreateOptions, "name">,
-    ): Promise<Sandbox>;
+    public static createIfNotExists(name: string, options?: Omit<SandboxCreateOptions, "name">): Promise<Sandbox>;
     public static createIfNotExists(
         client: SandboxHttpClient,
         name: string,
@@ -967,11 +988,9 @@ export class Sandbox {
         const hasClient = isSandboxHttpClient(clientOrName);
         const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
         const name = hasClient ? (nameOrOptions as string) : clientOrName;
-        const options = hasClient
-            ? maybeOptions
-            : (nameOrOptions as Omit<SandboxCreateOptions, "name"> | undefined);
+        const options = hasClient ? maybeOptions : (nameOrOptions as Omit<SandboxCreateOptions, "name"> | undefined);
 
-        if (!name || !name.trim()) {
+        if (!name?.trim()) {
             throw new Error("name must be a non-empty string");
         }
 
@@ -998,12 +1017,7 @@ export class Sandbox {
                 return existing;
             }
         } catch (err) {
-            if (
-                !(
-                    err instanceof SandboxStreamError &&
-                    (err.code === "not_found" || err.details.http_status === 404)
-                )
-            ) {
+            if (!(err instanceof SandboxStreamError && (err.code === "not_found" || err.details.http_status === 404))) {
                 throw err;
             }
         }
@@ -1013,9 +1027,7 @@ export class Sandbox {
         } catch (err) {
             if (
                 err instanceof SandboxStreamError &&
-                (err.details.http_status === 409 ||
-                    err.code === "already_exists" ||
-                    err.code === "conflict")
+                (err.details.http_status === 409 || err.code === "already_exists" || err.code === "conflict")
             ) {
                 const raced = await Sandbox.fromName(client, name, handleOpts);
                 if (shouldWait) {
@@ -1056,9 +1068,7 @@ export class Sandbox {
             : target instanceof Sandbox
               ? target._client
               : getDefaultSandboxClient();
-        const options = hasClient
-            ? maybeOptions
-            : (snapOrOptions as Omit<SandboxCreateOptions, "image"> | undefined);
+        const options = hasClient ? maybeOptions : (snapOrOptions as Omit<SandboxCreateOptions, "image"> | undefined);
 
         let nativeSandboxId: string | undefined;
         if (target instanceof Sandbox) {
@@ -1097,16 +1107,13 @@ export class Sandbox {
             const sandbox = new Sandbox(client, resumedData, {
                 replica: options?.replica ?? (target instanceof Sandbox ? target._replica : undefined),
                 sessionManager:
-                    options?.sessionManager ??
-                    (target instanceof Sandbox ? target._sessionManager : undefined),
+                    options?.sessionManager ?? (target instanceof Sandbox ? target._sessionManager : undefined),
                 brokerInsecure:
                     options?.brokerInsecure ??
                     (target instanceof Sandbox ? target._sessionManagerOpts?.insecure : undefined),
                 brokerRootCertificates:
                     options?.brokerRootCertificates ??
-                    (target instanceof Sandbox
-                        ? target._sessionManagerOpts?.rootCertificates
-                        : undefined),
+                    (target instanceof Sandbox ? target._sessionManagerOpts?.rootCertificates : undefined),
             });
             if (options?.wait ?? true) {
                 await sandbox.waitUntilActive({
@@ -1123,11 +1130,7 @@ export class Sandbox {
         let snap: SandboxSnapshot;
         if (typeof target === "string") {
             const trimmed = target.trim();
-            const { data } = await apiRequest(
-                client,
-                "GET",
-                `sandboxes/snapshots/${encodeURIComponent(trimmed)}`,
-            );
+            const { data } = await apiRequest(client, "GET", `sandboxes/snapshots/${encodeURIComponent(trimmed)}`);
             snap = snapshotFromRecord(asRecord(data));
         } else {
             snap = target as SandboxSnapshot;
@@ -1147,9 +1150,7 @@ export class Sandbox {
         }
         if (
             options &&
-            (options.blockNetwork ||
-                options.cidrAllowlist !== undefined ||
-                options.hostAllowlist !== undefined) &&
+            (options.blockNetwork || options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined) &&
             !("egress" in options)
         ) {
             delete mergedOptions.egress;
@@ -1174,23 +1175,15 @@ export class Sandbox {
         const sandboxId = hasClient ? (idOrOptions as string) : clientOrId;
         const options = hasClient ? maybeOptions : (idOrOptions as SandboxHandleOptions | undefined);
 
-        if (!sandboxId || !sandboxId.trim()) {
+        if (!sandboxId?.trim()) {
             throw new Error("sandboxId must be a non-empty string");
         }
-        const { data } = await apiRequest(
-            client,
-            "GET",
-            `sandboxes/${encodeURIComponent(sandboxId)}`,
-        );
+        const { data } = await apiRequest(client, "GET", `sandboxes/${encodeURIComponent(sandboxId)}`);
         return new Sandbox(client, asRecord(data), options);
     }
 
     public static fromName(name: string, options?: SandboxHandleOptions): Promise<Sandbox>;
-    public static fromName(
-        client: SandboxHttpClient,
-        name: string,
-        options?: SandboxHandleOptions,
-    ): Promise<Sandbox>;
+    public static fromName(client: SandboxHttpClient, name: string, options?: SandboxHandleOptions): Promise<Sandbox>;
     public static async fromName(
         clientOrName: SandboxHttpClient | string,
         nameOrOptions?: string | SandboxHandleOptions,
@@ -1201,14 +1194,10 @@ export class Sandbox {
         const name = hasClient ? (nameOrOptions as string) : clientOrName;
         const options = hasClient ? maybeOptions : (nameOrOptions as SandboxHandleOptions | undefined);
 
-        if (!name || !name.trim()) {
+        if (!name?.trim()) {
             throw new Error("name must be a non-empty string");
         }
-        const { data } = await apiRequest(
-            client,
-            "GET",
-            `sandboxes/${encodeURIComponent(name)}`,
-        );
+        const { data } = await apiRequest(client, "GET", `sandboxes/${encodeURIComponent(name)}`);
         return new Sandbox(client, asRecord(data), options);
     }
 
@@ -1222,12 +1211,24 @@ export class Sandbox {
         const client: SandboxHttpClient = hasClient ? clientOrOptions : getDefaultSandboxClient();
         const options = hasClient ? maybeOptions : (clientOrOptions as SandboxListOptions | undefined);
 
-        const labelParams = options?.labels
-            ? Object.entries(options.labels).map(([k, v]) => `${k}=${v}`)
-            : undefined;
+        const labelParams = options?.labels ? Object.entries(options.labels).map(([k, v]) => `${k}=${v}`) : undefined;
         const results: Sandbox[] = [];
         const seenCursors = new Set<string>();
         let cursor: string | undefined;
+
+        const filterByLabels = (sandboxes: Sandbox[]): Sandbox[] => {
+            if (!options?.labels) {
+                return sandboxes;
+            }
+            const required = Object.entries(options.labels);
+            if (required.length === 0) {
+                return sandboxes;
+            }
+            return sandboxes.filter((sb) => {
+                const sbLabels = sb.labels;
+                return required.every(([k, v]) => sbLabels[k] === v);
+            });
+        };
 
         while (true) {
             const params: Record<string, string | number | boolean | readonly string[] | undefined> = {};
@@ -1252,7 +1253,7 @@ export class Sandbox {
                 for (const item of data) {
                     results.push(new Sandbox(client, asRecord(item), options));
                 }
-                return results;
+                return filterByLabels(results);
             }
             const page = asRecord(data);
             const items = Array.isArray(page.data) ? page.data : [];
@@ -1261,7 +1262,7 @@ export class Sandbox {
             }
             const nextCursor = page.next_cursor;
             if (typeof nextCursor !== "string" || !nextCursor || seenCursors.has(nextCursor)) {
-                return results;
+                return filterByLabels(results);
             }
             seenCursors.add(nextCursor);
             cursor = nextCursor;
@@ -1299,24 +1300,14 @@ export class Sandbox {
 
     public static deleteSnapshot(snapshotId: string): Promise<void>;
     public static deleteSnapshot(client: SandboxHttpClient, snapshotId: string): Promise<void>;
-    public static async deleteSnapshot(
-        clientOrId: SandboxHttpClient | string,
-        maybeId?: string,
-    ): Promise<void> {
+    public static async deleteSnapshot(clientOrId: SandboxHttpClient | string, maybeId?: string): Promise<void> {
         const hasClient = isSandboxHttpClient(clientOrId);
         const client: SandboxHttpClient = hasClient ? clientOrId : getDefaultSandboxClient();
         const snapshotId = hasClient ? (maybeId as string) : clientOrId;
         try {
-            await apiRequest(
-                client,
-                "DELETE",
-                `sandboxes/snapshots/${encodeURIComponent(snapshotId)}`,
-            );
+            await apiRequest(client, "DELETE", `sandboxes/snapshots/${encodeURIComponent(snapshotId)}`);
         } catch (err) {
-            if (
-                err instanceof SandboxStreamError &&
-                (err.code === "not_found" || err.details.http_status === 404)
-            ) {
+            if (err instanceof SandboxStreamError && (err.code === "not_found" || err.details.http_status === 404)) {
                 return;
             }
             throw err;
@@ -1411,9 +1402,7 @@ export class Sandbox {
 
     public get stream(): SandboxStream {
         if (!this._stream) {
-            const manager =
-                this._sessionManager ??
-                getSessionManagerForClient(this._client, this._sessionManagerOpts);
+            const manager = this._sessionManager ?? getSessionManagerForClient(this._client, this._sessionManagerOpts);
             this._stream = new SandboxStream(manager, this.id, this._replica);
         }
         return this._stream;
@@ -1427,18 +1416,18 @@ export class Sandbox {
 
     public async refresh(options?: { waitSeconds?: number; signal?: AbortSignal }): Promise<Sandbox> {
         const params: Record<string, number | undefined> = {};
+        let clampedWait: number | undefined;
         if (options?.waitSeconds !== undefined && options.waitSeconds > 0) {
-            params.wait_seconds = Math.floor(options.waitSeconds);
+            clampedWait = Math.min(MAX_WAIT_SECONDS, Math.floor(options.waitSeconds));
+            if (clampedWait > 0) {
+                params.wait_seconds = clampedWait;
+            }
         }
-        const { data } = await apiRequest(
-            this._client,
-            "GET",
-            `sandboxes/${encodeURIComponent(this.id)}`,
-            {
-                params: Object.keys(params).length > 0 ? params : undefined,
-                abortSignal: options?.signal,
-            },
-        );
+        const { data } = await apiRequest(this._client, "GET", `sandboxes/${encodeURIComponent(this.id)}`, {
+            params: Object.keys(params).length > 0 ? params : undefined,
+            timeoutInSeconds: clampedWait !== undefined ? clampedWait + 15 : undefined,
+            abortSignal: options?.signal,
+        });
         this._data = asRecord(data);
         return this;
     }
@@ -1447,9 +1436,31 @@ export class Sandbox {
         const timeout = options?.timeout ?? 600.0;
         const pollInterval = options?.pollInterval ?? 1.0;
         const probeExec = options?.probeExec ?? true;
-        const maxWaitSeconds = options?.waitSeconds ?? 25;
+        const maxWaitSeconds = Math.min(MAX_WAIT_SECONDS, options?.waitSeconds ?? 25);
         const deadlineMs = Date.now() + timeout * 1000;
         let refreshedOnce = false;
+
+        const isTransientRefreshError = (err: unknown): boolean => {
+            if (options?.signal?.aborted) {
+                return false;
+            }
+            if (err instanceof SandboxUnreachableError) {
+                return true;
+            }
+            if (err instanceof SandboxStreamError) {
+                const status = err.details.http_status;
+                if (
+                    err.code === "unreachable" ||
+                    err.code === "unavailable" ||
+                    err.code === "timeout" ||
+                    status === 429 ||
+                    (typeof status === "number" && status >= 500)
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        };
 
         while (true) {
             const st = this.status;
@@ -1473,9 +1484,15 @@ export class Sandbox {
                         maxWaitSeconds > 0 && remainingSec > 0
                             ? Math.min(maxWaitSeconds, Math.max(1, Math.ceil(remainingSec)))
                             : undefined;
-                    await this.refresh({ waitSeconds: ws, signal: options?.signal });
-                    refreshedOnce = true;
-                    continue;
+                    try {
+                        await this.refresh({ waitSeconds: ws, signal: options?.signal });
+                        refreshedOnce = true;
+                        continue;
+                    } catch (err) {
+                        if (!isTransientRefreshError(err)) {
+                            throw err;
+                        }
+                    }
                 }
                 if (instances == null) {
                     break;
@@ -1500,9 +1517,7 @@ export class Sandbox {
                         }
                         if (instStatus === "failed" || instStatus === "stopped") {
                             const reason = String(
-                                targetInst.failure_reason ||
-                                    this._data.end_reason ||
-                                    "sandbox_not_ready",
+                                targetInst.failure_reason || this._data.end_reason || "sandbox_not_ready",
                             );
                             const failMsg = targetInst.failure_message || this._data.end_message;
                             const message = failMsg
@@ -1530,18 +1545,22 @@ export class Sandbox {
 
             const callStart = Date.now();
             const ws =
-                maxWaitSeconds > 0
-                    ? Math.min(maxWaitSeconds, Math.max(1, Math.ceil(remainingMs / 1000)))
-                    : undefined;
-            await this.refresh({ waitSeconds: ws, signal: options?.signal });
-            refreshedOnce = true;
+                maxWaitSeconds > 0 ? Math.min(maxWaitSeconds, Math.max(1, Math.ceil(remainingMs / 1000))) : undefined;
+            try {
+                await this.refresh({ waitSeconds: ws, signal: options?.signal });
+                refreshedOnce = true;
+            } catch (err) {
+                if (!isTransientRefreshError(err)) {
+                    throw err;
+                }
+            }
 
             // If server returned immediately (e.g. doesn't long-poll), throttle by pollInterval.
             const elapsedMs = Date.now() - callStart;
             const pollMs = pollInterval * 1000;
             if (elapsedMs < pollMs) {
                 const postRemaining = deadlineMs - Date.now();
-                if (postRemaining > 0 && this.status !== "active") {
+                if (postRemaining > 0) {
                     await sleepMs(Math.min(pollMs - elapsedMs, postRemaining), options?.signal);
                 }
             }
@@ -1576,15 +1595,13 @@ export class Sandbox {
                             { sandbox_id: this.id, replica: this._replica },
                         );
                     }
-                    if (
-                        err instanceof SandboxDisconnectedError ||
-                        err instanceof SandboxUnreachableError
-                    ) {
+                    if (err instanceof SandboxStreamError && err.code === "permission_denied") {
+                        // API key has sandboxes:write without sandboxes:exec; replica is already running.
+                        break;
+                    }
+                    if (err instanceof SandboxDisconnectedError || err instanceof SandboxUnreachableError) {
                         // transient, retry
-                    } else if (
-                        err instanceof SandboxStreamError &&
-                        TRANSIENT_PROBE_ERROR_CODES.has(err.code)
-                    ) {
+                    } else if (err instanceof SandboxStreamError && TRANSIENT_PROBE_ERROR_CODES.has(err.code)) {
                         // transient, retry
                     } else {
                         throw err;
@@ -1629,12 +1646,9 @@ export class Sandbox {
         if (Object.keys(body).length === 0) {
             throw new Error("update requires at least one field to update");
         }
-        const { data } = await apiRequest(
-            this._client,
-            "PATCH",
-            `sandboxes/${encodeURIComponent(this.id)}`,
-            { json: body },
-        );
+        const { data } = await apiRequest(this._client, "PATCH", `sandboxes/${encodeURIComponent(this.id)}`, {
+            json: body,
+        });
         this._data = asRecord(data);
         return this;
     }
@@ -1667,16 +1681,11 @@ export class Sandbox {
     public async setEgress(options: EgressOptions): Promise<Sandbox> {
         const egressPayload = buildEgressPayload(options);
         if (egressPayload === undefined) {
-            throw new Error(
-                "setEgress requires egress, blockNetwork=true, cidrAllowlist, or hostAllowlist",
-            );
+            throw new Error("setEgress requires egress, blockNetwork=true, cidrAllowlist, or hostAllowlist");
         }
-        const { data } = await apiRequest(
-            this._client,
-            "PATCH",
-            `sandboxes/${encodeURIComponent(this.id)}/egress`,
-            { json: { egress: egressPayload } },
-        );
+        const { data } = await apiRequest(this._client, "PATCH", `sandboxes/${encodeURIComponent(this.id)}/egress`, {
+            json: { egress: egressPayload },
+        });
         if (typeof data === "object" && data !== null && !Array.isArray(data) && "id" in data) {
             this._data = { ...(data as Record<string, unknown>) };
         }
@@ -1759,15 +1768,10 @@ export class Sandbox {
 
     public async restart(options?: RestartOptions): Promise<Sandbox> {
         const replica = options?.replica ?? this._replica;
-        const { data } = await apiRequest(
-            this._client,
-            "POST",
-            `sandboxes/${encodeURIComponent(this.id)}/restart`,
-            {
-                params: { replica },
-                abortSignal: options?.signal,
-            },
-        );
+        const { data } = await apiRequest(this._client, "POST", `sandboxes/${encodeURIComponent(this.id)}/restart`, {
+            params: { replica },
+            abortSignal: options?.signal,
+        });
         this._data = asRecord(data);
         if (options?.wait) {
             await this.waitUntilActive({
@@ -1782,12 +1786,9 @@ export class Sandbox {
 
     public async events(options?: { replica?: number }): Promise<SandboxEvent[]> {
         const replica = options?.replica ?? this._replica;
-        const { data } = await apiRequest(
-            this._client,
-            "GET",
-            `sandboxes/${encodeURIComponent(this.id)}/events`,
-            { params: { replica } },
-        );
+        const { data } = await apiRequest(this._client, "GET", `sandboxes/${encodeURIComponent(this.id)}/events`, {
+            params: { replica },
+        });
         const rawItems = Array.isArray(data)
             ? data
             : Array.isArray(asRecord(data).data)
@@ -1810,12 +1811,9 @@ export class Sandbox {
             params.timeout = Math.min(options.timeout, 50.0);
         }
 
-        const { data } = await apiRequest(
-            this._client,
-            "GET",
-            `sandboxes/${encodeURIComponent(this.id)}/tunnels`,
-            { params: Object.keys(params).length > 0 ? params : undefined },
-        );
+        const { data } = await apiRequest(this._client, "GET", `sandboxes/${encodeURIComponent(this.id)}/tunnels`, {
+            params: Object.keys(params).length > 0 ? params : undefined,
+        });
 
         const result: Record<number, SandboxTunnel> = {};
         if (Array.isArray(data)) {
@@ -1866,47 +1864,34 @@ export class Sandbox {
         if (this._replica !== 0) {
             payload.replica = this._replica;
         }
-        const { data } = await apiRequest(
-            this._client,
-            "POST",
-            `sandboxes/${encodeURIComponent(this.id)}/tunnels`,
-            { json: payload },
-        );
+        const { data } = await apiRequest(this._client, "POST", `sandboxes/${encodeURIComponent(this.id)}/tunnels`, {
+            json: payload,
+        });
         return tunnelFromRecord(asRecord(data), port);
     }
 
     public async closeTunnel(port: number): Promise<void> {
         const params = this._replica !== 0 ? { replica: this._replica } : undefined;
         try {
-            await apiRequest(
-                this._client,
-                "DELETE",
-                `sandboxes/${encodeURIComponent(this.id)}/tunnels/${port}`,
-                { params },
-            );
+            await apiRequest(this._client, "DELETE", `sandboxes/${encodeURIComponent(this.id)}/tunnels/${port}`, {
+                params,
+            });
         } catch (err) {
-            if (
-                err instanceof SandboxStreamError &&
-                (err.code === "not_found" || err.details.http_status === 404)
-            ) {
+            if (err instanceof SandboxStreamError && (err.code === "not_found" || err.details.http_status === 404)) {
                 return;
             }
             throw err;
         }
     }
 
-    public async createConnectToken(
-        options?: CreateConnectTokenOptions,
-    ): Promise<SandboxConnectToken> {
+    public async createConnectToken(options?: CreateConnectTokenOptions): Promise<SandboxConnectToken> {
         const payload: Record<string, unknown> = {};
         if (options?.port !== undefined) {
             payload.port = options.port;
         }
         if (options?.userMetadata !== undefined) {
             payload.user_metadata =
-                typeof options.userMetadata === "string"
-                    ? options.userMetadata
-                    : { ...options.userMetadata };
+                typeof options.userMetadata === "string" ? options.userMetadata : { ...options.userMetadata };
         }
         if (options?.ttlSeconds !== undefined) {
             payload.ttl_seconds = options.ttlSeconds;
@@ -1925,12 +1910,13 @@ export class Sandbox {
 
     // ------------------------------------------------------------ Snapshots
 
-    public async snapshotFilesystem(
-        options?: SnapshotFilesystemOptions,
-    ): Promise<SandboxSnapshot> {
+    public async snapshotFilesystem(options?: SnapshotFilesystemOptions): Promise<SandboxSnapshot> {
         const payload: Record<string, unknown> = {};
         if (options?.excludePaths !== undefined) {
             payload.exclude_paths = [...options.excludePaths];
+        }
+        if (this._replica !== 0) {
+            payload.replica = this._replica;
         }
         const { data: createdRaw } = await apiRequest(
             this._client,
@@ -1954,9 +1940,7 @@ export class Sandbox {
             }
             if (snap.status === "failed" || snap.status === "cancelled") {
                 const failure = snap.failure ?? {};
-                const code = String(
-                    failure.code || (snap.status === "cancelled" ? "cancelled" : "snapshot_failed"),
-                );
+                const code = String(failure.code || (snap.status === "cancelled" ? "cancelled" : "snapshot_failed"));
                 const msg = String(failure.message || `snapshot ${snap.id} ${snap.status}`);
                 throw new SandboxStreamError(code, msg, {
                     snapshot_id: snap.id,
@@ -1996,12 +1980,9 @@ export class Sandbox {
         const maybeSourceConfig = Object.keys(sourceConfig).length > 0 ? sourceConfig : undefined;
 
         try {
-            const { data } = await apiRequest(
-                this._client,
-                "POST",
-                `sandboxes/${encodeURIComponent(this.id)}/pause`,
-                { json: { keep_memory: options?.keepMemory ?? true } },
-            );
+            const { data } = await apiRequest(this._client, "POST", `sandboxes/${encodeURIComponent(this.id)}/pause`, {
+                json: { keep_memory: options?.keepMemory ?? true },
+            });
             if (typeof data === "object" && data !== null && !Array.isArray(data)) {
                 this._data = { ...this._data, ...(data as Record<string, unknown>) };
             }
@@ -2133,64 +2114,36 @@ export class Sandbox {
         }
     }
 
-    public async exec(
-        argv: string | readonly string[],
-        options?: ExecOptions,
-    ): Promise<CommandResult> {
+    public async exec(argv: string | readonly string[], options?: ExecOptions): Promise<CommandResult> {
         const raw = await this.stream.exec(argv, options);
         return CommandResult.fromExecResult(raw);
     }
 
-    public async execTty(
-        argv: string | readonly string[],
-        options?: ExecTtyOptions,
-    ): Promise<TTYSession> {
+    public async execTty(argv: string | readonly string[], options?: ExecTtyOptions): Promise<TTYSession> {
         return this.stream.execTty(argv, options);
     }
 
-    public async spawn(
-        argv: string | readonly string[],
-        options?: SpawnOptions,
-    ): Promise<SandboxProcess> {
+    public async spawn(argv: string | readonly string[], options?: SpawnOptions): Promise<SandboxProcess> {
         return this.stream.spawn(argv, options);
     }
 
-    public async open(
-        path: string,
-        mode: FileOpenMode = "r",
-        options?: FileOpenOptions,
-    ): Promise<SandboxFile> {
+    public async open(path: string, mode: FileOpenMode = "r", options?: FileOpenOptions): Promise<SandboxFile> {
         return this.fs.open(path, mode, options);
     }
 
-    public async portForward(
-        remotePort: number,
-        options?: PortForwardOptions,
-    ): Promise<PortForward> {
+    public async portForward(remotePort: number, options?: PortForwardOptions): Promise<PortForward> {
         return this.stream.portForward(remotePort, options);
     }
 
-    public async upload(
-        localPath: string,
-        remotePath: string,
-        options?: SandboxCpOptions,
-    ): Promise<void> {
+    public async upload(localPath: string, remotePath: string, options?: SandboxCpOptions): Promise<void> {
         return this.cpTo(localPath, remotePath, options);
     }
 
-    public async download(
-        remotePath: string,
-        localPath: string,
-        options?: SandboxCpOptions,
-    ): Promise<void> {
+    public async download(remotePath: string, localPath: string, options?: SandboxCpOptions): Promise<void> {
         return this.cpFrom(remotePath, localPath, options);
     }
 
-    public async cpTo(
-        localPath: string,
-        remotePath: string,
-        options?: SandboxCpOptions,
-    ): Promise<void> {
+    public async cpTo(localPath: string, remotePath: string, options?: SandboxCpOptions): Promise<void> {
         if (options?.useBlobTransfer) {
             const threshold = options.blobThresholdBytes ?? 4 << 20;
             const transferred = await this.tryBlobCpTo(localPath, remotePath, threshold);
@@ -2201,11 +2154,7 @@ export class Sandbox {
         await this.stream.cpTo(localPath, remotePath, { compress: options?.compress });
     }
 
-    public async cpFrom(
-        remotePath: string,
-        localPath: string,
-        options?: SandboxCpOptions,
-    ): Promise<void> {
+    public async cpFrom(remotePath: string, localPath: string, options?: SandboxCpOptions): Promise<void> {
         if (options?.useBlobTransfer) {
             const transferred = await this.tryBlobCpFrom(remotePath, localPath);
             if (transferred) {
@@ -2215,13 +2164,9 @@ export class Sandbox {
         await this.stream.cpFrom(remotePath, localPath, { compress: options?.compress });
     }
 
-    private async tryBlobCpTo(
-        localPath: string,
-        remotePath: string,
-        blobThresholdBytes: number,
-    ): Promise<boolean> {
-        const fs = await import("node:fs/promises");
-        const path = await import("node:path");
+    private async tryBlobCpTo(localPath: string, remotePath: string, blobThresholdBytes: number): Promise<boolean> {
+        const fs = await import("fs/promises");
+        const path = await import("path");
 
         const absLocal = path.resolve(localPath);
         if (path.dirname(absLocal) === absLocal) {
@@ -2277,8 +2222,7 @@ export class Sandbox {
         const reused = Boolean(transfer.reused);
         const uploadUrl = typeof transfer.upload_url === "string" ? transfer.upload_url : undefined;
         const uploadHeaders = extractStrHeaders(transfer.upload_headers);
-        const downloadUrl =
-            typeof transfer.download_url === "string" ? transfer.download_url : undefined;
+        const downloadUrl = typeof transfer.download_url === "string" ? transfer.download_url : undefined;
         const downloadHeaders = extractStrHeaders(transfer.download_headers);
         if (!downloadUrl) {
             return false;
@@ -2293,7 +2237,8 @@ export class Sandbox {
                     gzTar.byteOffset,
                     gzTar.byteOffset + gzTar.byteLength,
                 ) as ArrayBuffer;
-                const resp = await fetch(uploadUrl, {
+                const fetchFn = getClientFetch(this._client);
+                const resp = await fetchFn(uploadUrl, {
                     method: "PUT",
                     headers: uploadHeaders,
                     body: bodyBuf,
@@ -2365,8 +2310,7 @@ export class Sandbox {
 
         const uploadUrl = typeof transfer.upload_url === "string" ? transfer.upload_url : undefined;
         const uploadHeaders = extractStrHeaders(transfer.upload_headers);
-        const downloadUrl =
-            typeof transfer.download_url === "string" ? transfer.download_url : undefined;
+        const downloadUrl = typeof transfer.download_url === "string" ? transfer.download_url : undefined;
         const downloadHeaders = extractStrHeaders(transfer.download_headers);
         if (!uploadUrl || !downloadUrl) {
             return false;
@@ -2378,10 +2322,7 @@ export class Sandbox {
         }
 
         try {
-            const res = await this.stream.exec(
-                ["sh", "-c", BLOB_PUSH_SCRIPT, "cp", parent, base],
-                { env: pushEnv },
-            );
+            const res = await this.stream.exec(["sh", "-c", BLOB_PUSH_SCRIPT, "cp", parent, base], { env: pushEnv });
             if (res.exitCode !== 0) {
                 return false;
             }
@@ -2391,7 +2332,8 @@ export class Sandbox {
 
         let rawWire: Uint8Array;
         try {
-            const resp = await fetch(downloadUrl, {
+            const fetchFn = getClientFetch(this._client);
+            const resp = await fetchFn(downloadUrl, {
                 method: "GET",
                 headers: downloadHeaders,
             });
@@ -2415,3 +2357,11 @@ export class Sandbox {
         return true;
     }
 }
+
+Object.defineProperty(Sandbox.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: Sandbox): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
