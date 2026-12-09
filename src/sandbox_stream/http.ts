@@ -1,3 +1,4 @@
+import { HedraClient as GeneratedHedraClient } from "../Client.js";
 import { HedraEnvironment } from "../environments.js";
 import { SandboxStreamError, SandboxUnreachableError } from "./errors.js";
 
@@ -17,6 +18,36 @@ export interface SandboxHttpClient {
         init?: RequestInit,
         requestOptions?: SandboxPassthroughRequestOptions,
     ): Promise<Response>;
+}
+
+export function isSandboxHttpClient(value: unknown): value is SandboxHttpClient {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        typeof (value as SandboxHttpClient).fetch === "function"
+    );
+}
+
+const defaultClientsByBaseUrl = new Map<string, SandboxHttpClient>();
+
+export function getDefaultSandboxClient(): SandboxHttpClient {
+    const envBaseUrl =
+        typeof process !== "undefined" && process.env?.HEDRA_BASE_URL
+            ? process.env.HEDRA_BASE_URL
+            : "";
+    const existing = defaultClientsByBaseUrl.get(envBaseUrl);
+    if (existing) {
+        return existing;
+    }
+    const created: SandboxHttpClient = new GeneratedHedraClient(
+        envBaseUrl ? { baseUrl: envBaseUrl } : {},
+    );
+    defaultClientsByBaseUrl.set(envBaseUrl, created);
+    return created;
+}
+
+export function getDefaultSandboxClients(): SandboxHttpClient[] {
+    return Array.from(defaultClientsByBaseUrl.values());
 }
 
 export interface ApiRequestOptions {

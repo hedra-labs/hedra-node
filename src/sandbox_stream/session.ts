@@ -1,6 +1,6 @@
 import type * as grpc from "@grpc/grpc-js";
 import { SandboxStreamError } from "./errors.js";
-import { apiRequest, asRecord, type SandboxHttpClient } from "./http.js";
+import { apiRequest, asRecord, getDefaultSandboxClients, type SandboxHttpClient } from "./http.js";
 import {
     createSessionServiceDefinition,
     type ExecClientFrame,
@@ -371,10 +371,20 @@ export function getSessionManagerForClient(
     return created;
 }
 
-export function closeSandboxStreams(client: SandboxHttpClient): void {
-    const manager = clientSessionManagers.get(client);
-    if (manager) {
-        clientSessionManagers.delete(client);
-        manager.close();
+export function closeSandboxStreams(client?: SandboxHttpClient): void {
+    if (client !== undefined) {
+        const manager = clientSessionManagers.get(client);
+        if (manager) {
+            clientSessionManagers.delete(client);
+            manager.close();
+        }
+        return;
+    }
+    for (const defaultClient of getDefaultSandboxClients()) {
+        const manager = clientSessionManagers.get(defaultClient);
+        if (manager) {
+            clientSessionManagers.delete(defaultClient);
+            manager.close();
+        }
     }
 }

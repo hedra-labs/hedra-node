@@ -153,8 +153,28 @@ export class ProcessStream implements AsyncIterable<Uint8Array> {
 export interface SpawnOptions {
     env?: Record<string, string>;
     workdir?: string;
+    cwd?: string;
     timeoutSeconds?: number;
+    timeout?: number;
     secretNames?: readonly string[];
+}
+
+export function resolveExecWorkdirAndTimeout(options?: {
+    workdir?: string;
+    cwd?: string;
+    timeoutSeconds?: number;
+    timeout?: number;
+}): { workdir: string | undefined; timeoutSeconds: number | undefined } {
+    if (options?.workdir !== undefined && options?.cwd !== undefined) {
+        throw new Error("cannot specify both 'workdir' and 'cwd'");
+    }
+    if (options?.timeoutSeconds !== undefined && options?.timeout !== undefined) {
+        throw new Error("cannot specify both 'timeoutSeconds' and 'timeout'");
+    }
+    return {
+        workdir: options?.workdir ?? options?.cwd,
+        timeoutSeconds: options?.timeoutSeconds ?? options?.timeout,
+    };
 }
 
 /**
@@ -230,16 +250,17 @@ export class SandboxProcess {
         replica = 0,
         options?: SpawnOptions,
     ): Promise<SandboxProcess> {
+        const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
         const start: ExecStart = {
             argv: [...argv],
             tty: false,
             env: options?.env ? { ...options.env } : {},
         };
-        if (options?.workdir) {
-            start.workdir = options.workdir;
+        if (workdir) {
+            start.workdir = workdir;
         }
-        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
-            start.timeoutSeconds = options.timeoutSeconds;
+        if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+            start.timeoutSeconds = timeoutSeconds;
         }
         if (options?.secretNames && options.secretNames.length > 0) {
             start.secretNames = [...options.secretNames];

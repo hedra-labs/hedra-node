@@ -8,7 +8,13 @@ import {
     SandboxUnreachableError,
 } from "./errors.js";
 import { SandboxFilesystem } from "./filesystem.js";
-import { normalizeInputBytes, SandboxProcess, type SpawnOptions, writeGrpcFrame } from "./process.js";
+import {
+    normalizeInputBytes,
+    resolveExecWorkdirAndTimeout,
+    SandboxProcess,
+    type SpawnOptions,
+    writeGrpcFrame,
+} from "./process.js";
 import {
     type ExecClientFrame,
     type ExecServerFrame,
@@ -75,11 +81,114 @@ const textDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export type OutputCallback = (chunk: Uint8Array) => void | Promise<void>;
 
-export interface ExecResult {
+export interface ExecResultInit {
     readonly exitCode: number;
     readonly stdout: Uint8Array;
     readonly stderr: Uint8Array;
     readonly timedOut: boolean;
+}
+
+/**
+ * Low-level byte-oriented result returned by `SandboxStream.exec(...)`.
+ */
+export class ExecResult {
+    public readonly exitCode: number;
+    public readonly stdout: Uint8Array;
+    public readonly stderr: Uint8Array;
+    public readonly timedOut: boolean;
+
+    constructor(init: ExecResultInit) {
+        this.exitCode = init.exitCode;
+        this.stdout = init.stdout;
+        this.stderr = init.stderr;
+        this.timedOut = init.timedOut;
+    }
+
+    public get stdoutText(): string {
+        return textDecoder.decode(this.stdout);
+    }
+
+    public get stderrText(): string {
+        return textDecoder.decode(this.stderr);
+    }
+
+    public get ok(): boolean {
+        return this.exitCode === 0 && !this.timedOut;
+    }
+
+    public raiseForStatus(): ExecResult {
+        if (this.ok) {
+            return this;
+        }
+        const detail = this.stderrText.trim();
+        const suffix = detail ? `: ${detail}` : "";
+        if (this.timedOut) {
+            throw new SandboxStreamError(
+                "timeout",
+                `command timed out (exit ${this.exitCode})${suffix}`,
+                { exit_code: this.exitCode, timed_out: true, stderr: this.stderrText },
+            );
+        }
+        throw new SandboxStreamError(
+            "exec_failed",
+            `command exited with code ${this.exitCode}${suffix}`,
+            { exit_code: this.exitCode, timed_out: false, stderr: this.stderrText },
+        );
+    }
+}
+
+/**
+ * Text-first result returned by high-level `Sandbox.exec(...)`.
+ */
+export class CommandResult {
+    public readonly exitCode: number;
+    public readonly stdout: string;
+    public readonly stderr: string;
+    public readonly stdoutBytes: Uint8Array;
+    public readonly stderrBytes: Uint8Array;
+    public readonly timedOut: boolean;
+
+    constructor(init: ExecResultInit) {
+        this.exitCode = init.exitCode;
+        this.stdoutBytes = init.stdout;
+        this.stderrBytes = init.stderr;
+        this.stdout = textDecoder.decode(init.stdout);
+        this.stderr = textDecoder.decode(init.stderr);
+        this.timedOut = init.timedOut;
+    }
+
+    public static fromExecResult(result: ExecResult): CommandResult {
+        return new CommandResult({
+            exitCode: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            timedOut: result.timedOut,
+        });
+    }
+
+    public get ok(): boolean {
+        return this.exitCode === 0 && !this.timedOut;
+    }
+
+    public raiseForStatus(): CommandResult {
+        if (this.ok) {
+            return this;
+        }
+        const detail = this.stderr.trim();
+        const suffix = detail ? `: ${detail}` : "";
+        if (this.timedOut) {
+            throw new SandboxStreamError(
+                "timeout",
+                `command timed out (exit ${this.exitCode})${suffix}`,
+                { exit_code: this.exitCode, timed_out: true, stderr: this.stderr },
+            );
+        }
+        throw new SandboxStreamError(
+            "exec_failed",
+            `command exited with code ${this.exitCode}${suffix}`,
+            { exit_code: this.exitCode, timed_out: false, stderr: this.stderr },
+        );
+    }
 }
 
 export interface ExecOptions {
@@ -88,7 +197,9 @@ export interface ExecOptions {
     onStdout?: OutputCallback;
     onStderr?: OutputCallback;
     workdir?: string;
+    cwd?: string;
     timeoutSeconds?: number;
+    timeout?: number;
     secretNames?: readonly string[];
     signal?: AbortSignal;
 }
@@ -98,7 +209,9 @@ export interface ExecTtyOptions {
     rows?: number;
     cols?: number;
     workdir?: string;
+    cwd?: string;
     timeoutSeconds?: number;
+    timeout?: number;
     secretNames?: readonly string[];
 }
 
@@ -638,16 +751,17 @@ export class SandboxStream {
             }
         }
 
+        const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
         const start: ExecStart = {
             argv: [...argvList],
             tty: false,
             env: options?.env ? { ...options.env } : {},
         };
-        if (options?.workdir) {
-            start.workdir = options.workdir;
+        if (workdir) {
+            start.workdir = workdir;
         }
-        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
-            start.timeoutSeconds = options.timeoutSeconds;
+        if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+            start.timeoutSeconds = timeoutSeconds;
         }
         if (options?.secretNames && options.secretNames.length > 0) {
             start.secretNames = [...options.secretNames];
@@ -822,12 +936,12 @@ export class SandboxStream {
                 continue;
             }
 
-            return {
+            return new ExecResult({
                 exitCode,
                 stdout: concatUint8Arrays(outChunks),
                 stderr: concatUint8Arrays(errChunks),
                 timedOut,
-            };
+            });
         }
 
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
@@ -839,6 +953,7 @@ export class SandboxStream {
         if (rows <= 0 || cols <= 0) {
             throw new Error("rows and cols must be positive integers");
         }
+        const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
         const argvList = normalizeArgv(argv);
         const start: ExecStart = {
             argv: [...argvList],
@@ -847,11 +962,11 @@ export class SandboxStream {
             rows,
             cols,
         };
-        if (options?.workdir) {
-            start.workdir = options.workdir;
+        if (workdir) {
+            start.workdir = workdir;
         }
-        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
-            start.timeoutSeconds = options.timeoutSeconds;
+        if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+            start.timeoutSeconds = timeoutSeconds;
         }
         if (options?.secretNames && options.secretNames.length > 0) {
             start.secretNames = [...options.secretNames];

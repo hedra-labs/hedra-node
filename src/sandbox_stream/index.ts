@@ -1,3 +1,4 @@
+export { type ClientSandboxStreamOptions, HedraClient } from "./client.js";
 export {
     fromGrpcError,
     isGrpcAuthError,
@@ -139,6 +140,7 @@ export {
 } from "./proto.js";
 export {
     type CreateConnectTokenOptions,
+    DEFAULT_SANDBOX_IMAGE,
     type EgressOptions,
     type ListTunnelsOptions,
     normalizeGpuShape,
@@ -174,10 +176,12 @@ export {
     type SessionServiceGrpcClient,
 } from "./session.js";
 export {
+    CommandResult,
     type CpOptions,
     createSandboxStream,
     type ExecOptions,
-    type ExecResult,
+    ExecResult,
+    type ExecResultInit,
     type ExecTtyOptions,
     type OutputCallback,
     PortForward,

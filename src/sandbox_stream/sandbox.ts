@@ -8,7 +8,14 @@ import {
     SandboxUnreachableError,
 } from "./errors.js";
 import type { FileOpenMode, FileOpenOptions, SandboxFile, SandboxFilesystem } from "./filesystem.js";
-import { apiRequest, asRecord, parseOptionalDate, type SandboxHttpClient } from "./http.js";
+import {
+    apiRequest,
+    asRecord,
+    getDefaultSandboxClient,
+    isSandboxHttpClient,
+    parseOptionalDate,
+    type SandboxHttpClient,
+} from "./http.js";
 import { Image } from "./image.js";
 import type { SandboxProcess, SpawnOptions } from "./process.js";
 import {
@@ -17,9 +24,9 @@ import {
     type SandboxSessionManagerOptions,
 } from "./session.js";
 import {
+    CommandResult,
     type CpOptions,
     type ExecOptions,
-    type ExecResult,
     type ExecTtyOptions,
     type PortForward,
     type PortForwardOptions,
@@ -204,8 +211,10 @@ export interface SandboxHandleOptions {
     brokerRootCertificates?: Uint8Array;
 }
 
+export const DEFAULT_SANDBOX_IMAGE: string = "python:3.12-slim";
+
 export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOptions {
-    image: string | Image;
+    image?: string | Image;
     name?: string;
     gpu?: string | readonly string[];
     cpu?: number;
@@ -576,10 +585,18 @@ export class Sandbox {
 
     // ------------------------------------------------------------ Static Constructors
 
+    public static create(options?: SandboxCreateOptions): Promise<Sandbox>;
+    public static create(client: SandboxHttpClient, options?: SandboxCreateOptions): Promise<Sandbox>;
     public static async create(
-        client: SandboxHttpClient,
-        options: SandboxCreateOptions,
+        clientOrOptions?: SandboxHttpClient | SandboxCreateOptions,
+        maybeOptions?: SandboxCreateOptions,
     ): Promise<Sandbox> {
+        const client: SandboxHttpClient = isSandboxHttpClient(clientOrOptions)
+            ? clientOrOptions
+            : getDefaultSandboxClient();
+        const options: SandboxCreateOptions = isSandboxHttpClient(clientOrOptions)
+            ? (maybeOptions ?? {})
+            : (clientOrOptions ?? {});
         if (options.dind && options.gpu !== undefined) {
             throw new Error("dind=true is only supported on CPU MicroVM sandboxes (omit gpu)");
         }
@@ -680,15 +697,16 @@ export class Sandbox {
         }
 
         // Resolve image (building if needed) after all client-side validations pass.
+        const rawImage = options.image === undefined ? DEFAULT_SANDBOX_IMAGE : options.image;
         let imageRef: string;
-        if (options.image instanceof Image) {
-            imageRef = await options.image.build(client, {
+        if (rawImage instanceof Image) {
+            imageRef = await rawImage.build(client, {
                 force: options.forceBuild,
                 pollInterval: options.pollInterval,
                 signal: options.signal,
             });
-        } else if (typeof options.image === "string" && options.image.trim()) {
-            imageRef = options.image;
+        } else if (typeof rawImage === "string" && rawImage.trim()) {
+            imageRef = rawImage;
         } else {
             throw new Error("image must be a non-empty image reference or an Image instance");
         }
@@ -739,11 +757,22 @@ export class Sandbox {
         return sandbox;
     }
 
-    public static async fromId(
+    public static fromId(sandboxId: string, options?: SandboxHandleOptions): Promise<Sandbox>;
+    public static fromId(
         client: SandboxHttpClient,
         sandboxId: string,
         options?: SandboxHandleOptions,
+    ): Promise<Sandbox>;
+    public static async fromId(
+        clientOrId: SandboxHttpClient | string,
+        idOrOptions?: string | SandboxHandleOptions,
+        maybeOptions?: SandboxHandleOptions,
     ): Promise<Sandbox> {
+        const hasClient = isSandboxHttpClient(clientOrId);
+        const client: SandboxHttpClient = hasClient ? clientOrId : getDefaultSandboxClient();
+        const sandboxId = hasClient ? (idOrOptions as string) : clientOrId;
+        const options = hasClient ? maybeOptions : (idOrOptions as SandboxHandleOptions | undefined);
+
         if (!sandboxId || !sandboxId.trim()) {
             throw new Error("sandboxId must be a non-empty string");
         }
@@ -755,11 +784,22 @@ export class Sandbox {
         return new Sandbox(client, asRecord(data), options);
     }
 
-    public static async fromName(
+    public static fromName(name: string, options?: SandboxHandleOptions): Promise<Sandbox>;
+    public static fromName(
         client: SandboxHttpClient,
         name: string,
         options?: SandboxHandleOptions,
+    ): Promise<Sandbox>;
+    public static async fromName(
+        clientOrName: SandboxHttpClient | string,
+        nameOrOptions?: string | SandboxHandleOptions,
+        maybeOptions?: SandboxHandleOptions,
     ): Promise<Sandbox> {
+        const hasClient = isSandboxHttpClient(clientOrName);
+        const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
+        const name = hasClient ? (nameOrOptions as string) : clientOrName;
+        const options = hasClient ? maybeOptions : (nameOrOptions as SandboxHandleOptions | undefined);
+
         if (!name || !name.trim()) {
             throw new Error("name must be a non-empty string");
         }
@@ -771,10 +811,16 @@ export class Sandbox {
         return new Sandbox(client, asRecord(data), options);
     }
 
+    public static list(options?: SandboxListOptions): Promise<Sandbox[]>;
+    public static list(client: SandboxHttpClient, options?: SandboxListOptions): Promise<Sandbox[]>;
     public static async list(
-        client: SandboxHttpClient,
-        options?: SandboxListOptions,
+        clientOrOptions?: SandboxHttpClient | SandboxListOptions,
+        maybeOptions?: SandboxListOptions,
     ): Promise<Sandbox[]> {
+        const hasClient = isSandboxHttpClient(clientOrOptions);
+        const client: SandboxHttpClient = hasClient ? clientOrOptions : getDefaultSandboxClient();
+        const options = hasClient ? maybeOptions : (clientOrOptions as SandboxListOptions | undefined);
+
         const labelParams = options?.labels
             ? Object.entries(options.labels).map(([k, v]) => `${k}=${v}`)
             : undefined;
@@ -821,14 +867,15 @@ export class Sandbox {
         }
     }
 
-    public static async listSnapshots(client: SandboxHttpClient): Promise<SandboxSnapshot[]> {
+    public static async listSnapshots(client?: SandboxHttpClient): Promise<SandboxSnapshot[]> {
+        const resolvedClient = client ?? getDefaultSandboxClient();
         const results: SandboxSnapshot[] = [];
         const seenCursors = new Set<string>();
         let cursor: string | undefined;
 
         while (true) {
             const params = cursor !== undefined ? { cursor } : undefined;
-            const { data } = await apiRequest(client, "GET", "sandboxes/snapshots", { params });
+            const { data } = await apiRequest(resolvedClient, "GET", "sandboxes/snapshots", { params });
             if (Array.isArray(data)) {
                 for (const item of data) {
                     results.push(snapshotFromRecord(asRecord(item)));
@@ -849,10 +896,15 @@ export class Sandbox {
         }
     }
 
+    public static deleteSnapshot(snapshotId: string): Promise<void>;
+    public static deleteSnapshot(client: SandboxHttpClient, snapshotId: string): Promise<void>;
     public static async deleteSnapshot(
-        client: SandboxHttpClient,
-        snapshotId: string,
+        clientOrId: SandboxHttpClient | string,
+        maybeId?: string,
     ): Promise<void> {
+        const hasClient = isSandboxHttpClient(clientOrId);
+        const client: SandboxHttpClient = hasClient ? clientOrId : getDefaultSandboxClient();
+        const snapshotId = hasClient ? (maybeId as string) : clientOrId;
         try {
             await apiRequest(
                 client,
@@ -918,6 +970,42 @@ export class Sandbox {
             return out;
         }
         return {};
+    }
+
+    public get volumes(): SandboxVolumeMount[] {
+        const raw = this._data.volumes;
+        if (Array.isArray(raw)) {
+            const out: SandboxVolumeMount[] = [];
+            for (const entry of raw) {
+                if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+                    const rec = entry as Record<string, unknown>;
+                    if ("name" in rec && "path" in rec) {
+                        out.push({ name: String(rec.name), path: String(rec.path) });
+                    }
+                }
+            }
+            return out;
+        }
+        if (typeof raw === "object" && raw !== null) {
+            const out: SandboxVolumeMount[] = [];
+            for (const [mountPath, volName] of Object.entries(raw as Record<string, unknown>)) {
+                out.push({ name: String(volName), path: String(mountPath) });
+            }
+            return out;
+        }
+        return [];
+    }
+
+    public withReplica(replica: number): Sandbox {
+        if (!Number.isInteger(replica) || replica < 0) {
+            throw new Error(`replica must be a non-negative integer, got ${replica}`);
+        }
+        return new Sandbox(this._client, this._data, {
+            replica,
+            sessionManager: this._sessionManager,
+            brokerInsecure: this._sessionManagerOpts?.insecure,
+            brokerRootCertificates: this._sessionManagerOpts?.rootCertificates,
+        });
     }
 
     public get stream(): SandboxStream {
@@ -1150,7 +1238,7 @@ export class Sandbox {
         return this;
     }
 
-    public async setTtl(ttl: Date | number | null): Promise<Sandbox> {
+    public async setTimeout(ttl: Date | number | null): Promise<Sandbox> {
         if (ttl === null) {
             return this.update({ ttlEndsAt: null });
         }
@@ -1161,6 +1249,10 @@ export class Sandbox {
             return this.update({ ttlEndsAt: new Date(Date.now() + ttl * 1000) });
         }
         return this.update({ ttlEndsAt: ttl });
+    }
+
+    public async setTtl(ttl: Date | number | null): Promise<Sandbox> {
+        return this.setTimeout(ttl);
     }
 
     public async setIdleTimeout(seconds: number | null): Promise<Sandbox> {
@@ -1190,42 +1282,13 @@ export class Sandbox {
         return this;
     }
 
-    public async poll(): Promise<number | null> {
+    public async poll(): Promise<string | null> {
         await this.refresh();
         const st = this.status;
-        if (!FINAL_STOPPED_STATUSES.has(st)) {
-            return null;
+        if (FINAL_STOPPED_STATUSES.has(st)) {
+            return st;
         }
-        const instances = this._data.instances;
-        if (Array.isArray(instances)) {
-            for (const entry of instances) {
-                if (
-                    typeof entry === "object" &&
-                    entry !== null &&
-                    (entry as Record<string, unknown>).replica === this._replica
-                ) {
-                    const instExit = (entry as Record<string, unknown>).exit_code;
-                    if (typeof instExit === "number") {
-                        return instExit;
-                    }
-                }
-            }
-        }
-        if (typeof this._data.exit_code === "number") {
-            return this._data.exit_code;
-        }
-        const endReason = this._data.end_reason;
-        if (
-            st === "ended" &&
-            (endReason == null ||
-                endReason === "exited" ||
-                endReason === "caller_stopped" ||
-                endReason === "ttl_expired" ||
-                endReason === "inactive")
-        ) {
-            return 0;
-        }
-        return 1;
+        return null;
     }
 
     public async terminate(options?: TerminateOptions): Promise<void> {
@@ -1477,8 +1540,12 @@ export class Sandbox {
 
     // ------------------------------------------------------------ Streaming Delegation
 
-    public async exec(argv: string | readonly string[], options?: ExecOptions): Promise<ExecResult> {
-        return this.stream.exec(argv, options);
+    public async exec(
+        argv: string | readonly string[],
+        options?: ExecOptions,
+    ): Promise<CommandResult> {
+        const raw = await this.stream.exec(argv, options);
+        return CommandResult.fromExecResult(raw);
     }
 
     public async execTty(
@@ -1508,6 +1575,22 @@ export class Sandbox {
         options?: PortForwardOptions,
     ): Promise<PortForward> {
         return this.stream.portForward(remotePort, options);
+    }
+
+    public async upload(
+        localPath: string,
+        remotePath: string,
+        options?: SandboxCpOptions,
+    ): Promise<void> {
+        return this.cpTo(localPath, remotePath, options);
+    }
+
+    public async download(
+        remotePath: string,
+        localPath: string,
+        options?: SandboxCpOptions,
+    ): Promise<void> {
+        return this.cpFrom(remotePath, localPath, options);
     }
 
     public async cpTo(

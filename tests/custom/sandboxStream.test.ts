@@ -7,10 +7,13 @@ import * as path from "node:path";
 import * as zlib from "node:zlib";
 import * as grpc from "@grpc/grpc-js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { HedraClient as GeneratedHedraClient } from "../../src/Client.js";
 import {
+    CommandResult,
     closeSandboxStreams,
     createSandboxStream,
     createSessionServiceDefinition,
+    DEFAULT_SANDBOX_IMAGE,
     decodeExecClientFrame,
     decodeExecServerFrame,
     decodeFsFileInfo,
@@ -28,6 +31,7 @@ import {
     decodeRpcErrorInfo,
     decodeRpcStatus,
     type ExecClientFrame,
+    ExecResult,
     type ExecServerFrame,
     encodeExecClientFrame,
     encodeExecServerFrame,
@@ -279,6 +283,17 @@ class MockSessionBroker {
                             data: { stream: Stream.STDOUT, chunk: textEncoder.encode("partial\n") },
                         });
                         call.write({ frame: "exitCode", exitCode: 124, exitTimedOut: true });
+                        call.end();
+                        return;
+                    }
+
+                    // Special case: non-zero exit simulation
+                    if (argv[0] === "fail-cmd") {
+                        call.write({
+                            frame: "data",
+                            data: { stream: Stream.STDERR, chunk: textEncoder.encode("kaboom\n") },
+                        });
+                        call.write({ frame: "exitCode", exitCode: 42, exitTimedOut: false });
                         call.end();
                         return;
                     }
@@ -920,6 +935,7 @@ class MockControlPlane {
                 status: "active",
                 gpu: body.gpu ?? null,
                 labels: body.labels ?? {},
+                volumes: body.volumes ?? [],
                 instances: null,
                 url: body.ports ? `https://${id}.sandboxes.hedra.dev` : null,
                 internet_url: null,
@@ -1594,17 +1610,27 @@ describe("sandbox_stream SDK", () => {
             await sb1.setLabels({ team: "ml", tier: "gold" });
             expect(sb1.labels).toEqual({ team: "ml", tier: "gold" });
 
-            await sb1.setTtl(3600);
-            await sb1.setTtl(null);
+            await sb1.setTimeout(3600);
+            await sb1.setTimeout(null);
+            await sb1.setTtl(1800);
             await sb1.setIdleTimeout(600);
 
-            // poll() returns null while active
+            expect(sb1.volumes).toEqual([{ name: "weights", path: "/weights" }]);
+
+            // withReplica returns a handle targeting another replica on the same sandbox
+            const rep2 = sb1.withReplica(2);
+            expect(rep2.id).toBe(sb1.id);
+            expect(rep2.replica).toBe(2);
+            expect(rep2.volumes).toEqual([{ name: "weights", path: "/weights" }]);
+            expect(() => sb1.withReplica(-1)).toThrow(/non-negative integer/);
+
+            // poll() returns null while active, and terminal status string once finished
             expect(await sb1.poll()).toBeNull();
 
             // terminate({ wait: true }) waits for stopping -> ended
             await sb1.terminate({ wait: true, pollInterval: 0.01 });
             expect(sb1.status).toBe("ended");
-            expect(await sb1.poll()).toBe(0);
+            expect(await sb1.poll()).toBe("ended");
         });
 
         it("terminates leaked sandbox if waitUntilActive or tunnel open fails during create", async () => {
@@ -1682,9 +1708,14 @@ describe("sandbox_stream SDK", () => {
             });
 
             expect(mintAttempts).toBe(2);
+            expect(res).toBeInstanceOf(CommandResult);
             expect(res.exitCode).toBe(0);
-            expect(res.stdout.length).toBe(0); // routed to onStdout
-            expect(textDecoder.decode(res.stderr)).toBe("stderr-line\n");
+            expect(res.ok).toBe(true);
+            expect(res.raiseForStatus()).toBe(res);
+            expect(res.stdout).toBe(""); // routed to onStdout
+            expect(res.stdoutBytes.length).toBe(0);
+            expect(res.stderr).toBe("stderr-line\n");
+            expect(textDecoder.decode(res.stderrBytes)).toBe("stderr-line\n");
             const payload = JSON.parse(textDecoder.decode(Buffer.concat(outChunks)));
             expect(payload).toMatchObject({
                 argv: ["python3", "-V"],
@@ -1695,15 +1726,58 @@ describe("sandbox_stream SDK", () => {
                 stdinText: "hello stdin",
             });
 
+            // Text-first CommandResult without callbacks + cwd/timeout aliases
+            const textRes = await sb.exec(["echo", "hi"], { cwd: "/work", timeout: 45 });
+            expect(textRes.ok).toBe(true);
+            expect(JSON.parse(textRes.stdout)).toMatchObject({
+                argv: ["echo", "hi"],
+                workdir: "/work",
+                timeoutSeconds: 45,
+            });
+            expect(textDecoder.decode(textRes.stdoutBytes)).toBe(textRes.stdout);
+
+            // Conflicting aliases throw clear errors
+            await expect(sb.exec(["echo"], { workdir: "/a", cwd: "/b" })).rejects.toThrow(/workdir.*cwd/);
+            await expect(sb.exec(["echo"], { timeoutSeconds: 10, timeout: 20 })).rejects.toThrow(
+                /timeoutSeconds.*timeout/,
+            );
+
+            // Non-zero exit and timeout raiseForStatus() on CommandResult & ExecResult
+            const failedCmd = await sb.exec(["fail-cmd"]);
+            expect(failedCmd.ok).toBe(false);
+            expect(failedCmd.exitCode).toBe(42);
+            expect(failedCmd.stderr).toBe("kaboom\n");
+            expect(() => failedCmd.raiseForStatus()).toThrow(/exec_failed.*42.*kaboom/);
+
             // Timeout flag on ExecServerFrame field 10
             const timedOutRes = await sb.exec(["sleep-timeout"]);
             expect(timedOutRes.exitCode).toBe(124);
             expect(timedOutRes.timedOut).toBe(true);
+            expect(timedOutRes.ok).toBe(false);
+            expect(() => timedOutRes.raiseForStatus()).toThrow(/timeout.*124/);
+
+            // Low-level SandboxStream.exec returns ExecResult with byte fields + text helpers
+            const lowRes = await sb.stream.exec(["echo", "raw"], { cwd: "/low", timeout: 15 });
+            expect(lowRes).toBeInstanceOf(ExecResult);
+            expect(lowRes.stdout).toBeInstanceOf(Uint8Array);
+            expect(lowRes.ok).toBe(true);
+            expect(lowRes.raiseForStatus()).toBe(lowRes);
+            expect(JSON.parse(lowRes.stdoutText)).toMatchObject({
+                argv: ["echo", "raw"],
+                workdir: "/low",
+                timeoutSeconds: 15,
+            });
+            expect(lowRes.stderrText).toBe("stderr-line\n");
+
+            const lowFail = await sb.stream.exec(["fail-cmd"]);
+            expect(lowFail.ok).toBe(false);
+            expect(() => lowFail.raiseForStatus()).toThrow(/exec_failed.*42/);
         });
 
         it("supports interactive execTty with stdin, resize, eof, and output iteration", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
-            const tty = await sb.execTty(["interactive-echo"], { rows: 30, cols: 100 });
+            await expect(sb.execTty(["sh"], { workdir: "/a", cwd: "/b" })).rejects.toThrow(/workdir.*cwd/);
+            const tty = await sb.execTty(["interactive-echo"], { rows: 30, cols: 100, cwd: "/tty-dir", timeout: 60 });
             try {
                 await tty.sendStdin("ping\n");
                 await tty.resize(40, 120);
@@ -1725,7 +1799,10 @@ describe("sandbox_stream SDK", () => {
 
         it("supports spawn with async-iterable stdout, writeStdin, closeStdin, wait, poll, and kill", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
-            const proc = await sb.spawn(["interactive-echo"]);
+            await expect(sb.spawn(["sh"], { timeoutSeconds: 5, timeout: 10 })).rejects.toThrow(
+                /timeoutSeconds.*timeout/,
+            );
+            const proc = await sb.spawn(["interactive-echo"], { cwd: "/spawn-dir", timeout: 60 });
             expect(proc.poll()).toBeNull();
             await proc.writeStdin("hello");
             await proc.closeStdin();
@@ -1846,14 +1923,14 @@ describe("sandbox_stream SDK", () => {
             broker.realFsRoot = remoteRoot;
             try {
                 const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
-                await sb.cpTo(localSrc, "/sandbox/work", { compress: true });
+                await sb.upload(localSrc, "/sandbox/work", { compress: true });
 
                 expect(await fs.readFile(path.join(remoteRoot, "work", "src", "a.txt"), "utf-8")).toBe("alpha");
                 expect(await fs.readFile(path.join(remoteRoot, "work", "src", "nested", "b.txt"), "utf-8")).toBe(
                     "beta",
                 );
 
-                await sb.cpFrom("/sandbox/work/src", localDst, { compress: true });
+                await sb.download("/sandbox/work/src", localDst, { compress: true });
                 expect(await fs.readFile(path.join(localDst, "src", "a.txt"), "utf-8")).toBe("alpha");
                 expect(await fs.readFile(path.join(localDst, "src", "nested", "b.txt"), "utf-8")).toBe("beta");
             } finally {
@@ -1895,6 +1972,66 @@ describe("sandbox_stream SDK", () => {
                 expect(await fs.readFile(dlFallback)).toEqual(payload);
             } finally {
                 await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Zero-Boilerplate Quickstart & Client Methods
+
+    describe("zero-boilerplate quickstart and HedraClient methods", () => {
+        it("supports HedraClient.createSandbox, sandboxStream, closeSandboxStreams, and zero-arg Sandbox.create()", async () => {
+            expect(client).toBeInstanceOf(GeneratedHedraClient);
+
+            // client.createSandbox defaults image to DEFAULT_SANDBOX_IMAGE
+            const sbViaClient = await client.createSandbox({ wait: false });
+            const createViaClient = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createViaClient?.body).toMatchObject({
+                image: DEFAULT_SANDBOX_IMAGE,
+                idle: true,
+            });
+            const streamViaClient = client.sandboxStream(sbViaClient.id);
+            expect((await streamViaClient.exec(["true"])).ok).toBe(true);
+            client.closeSandboxStreams();
+
+            // Zero-boilerplate static overloads reading HEDRA_API_KEY + HEDRA_BASE_URL from env
+            const prevKey = process.env.HEDRA_API_KEY;
+            const prevBase = process.env.HEDRA_BASE_URL;
+            process.env.HEDRA_API_KEY = "env-test-key";
+            process.env.HEDRA_BASE_URL = api.baseUrl;
+            try {
+                const sb = await Sandbox.create();
+                expect(sb.status).toBe("active");
+                expect(sb.id).toBeTruthy();
+
+                const byId = await Sandbox.fromId(sb.id);
+                expect(byId.id).toBe(sb.id);
+
+                const byName = await Sandbox.fromName(sb.name);
+                expect(byName.id).toBe(sb.id);
+
+                const all = await Sandbox.list();
+                expect(all.some((s) => s.id === sb.id)).toBe(true);
+
+                const snap = await sb.snapshotFilesystem({ pollInterval: 0.01 });
+                const snaps = await Sandbox.listSnapshots();
+                expect(snaps.map((s) => s.id)).toContain(snap.id);
+                await Sandbox.deleteSnapshot(snap.id);
+                expect(await Sandbox.listSnapshots()).toHaveLength(0);
+
+                const builtImg = await Image.fromDockerfileText("FROM alpine:3.20").build({ pollInterval: 0.01 });
+                expect(builtImg).toBe("registry.hedra.local/img:bld_1");
+            } finally {
+                closeSandboxStreams();
+                if (prevKey === undefined) {
+                    delete process.env.HEDRA_API_KEY;
+                } else {
+                    process.env.HEDRA_API_KEY = prevKey;
+                }
+                if (prevBase === undefined) {
+                    delete process.env.HEDRA_BASE_URL;
+                } else {
+                    process.env.HEDRA_BASE_URL = prevBase;
+                }
             }
         });
     });

@@ -5,7 +5,13 @@
  */
 
 import { SandboxBuildError, SandboxUnreachableError } from "./errors.js";
-import { apiRequest, asRecord, type SandboxHttpClient } from "./http.js";
+import {
+    apiRequest,
+    asRecord,
+    getDefaultSandboxClient,
+    isSandboxHttpClient,
+    type SandboxHttpClient,
+} from "./http.js";
 import {
     encodeTarArchive,
     gzipBufferDeterministic,
@@ -1004,7 +1010,19 @@ export class Image {
         return this.renderWithDockerfileText(this._dockerfile);
     }
 
-    public async build(client: SandboxHttpClient, options?: ImageBuildOptions): Promise<string> {
+    public build(options?: ImageBuildOptions): Promise<string>;
+    public build(client: SandboxHttpClient, options?: ImageBuildOptions): Promise<string>;
+    public async build(
+        clientOrOptions?: SandboxHttpClient | ImageBuildOptions,
+        maybeOptions?: ImageBuildOptions,
+    ): Promise<string> {
+        const client: SandboxHttpClient = isSandboxHttpClient(clientOrOptions)
+            ? clientOrOptions
+            : getDefaultSandboxClient();
+        const options: ImageBuildOptions | undefined = isSandboxHttpClient(clientOrOptions)
+            ? maybeOptions
+            : clientOrOptions;
+
         if (!this.needsBuild) {
             return this._base as string;
         }
