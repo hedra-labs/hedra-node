@@ -267,7 +267,7 @@ export function resolveExecSecretsAndEnv(options?: {
 
 export function computeClientExecDeadlineMs(timeoutSeconds: number): number {
     const timeoutMs = timeoutSeconds * 1000;
-    const graceMs = Math.min(2000, Math.max(200, Math.round(timeoutMs * 0.1)));
+    const graceMs = timeoutSeconds >= 1 ? 5000 : Math.max(200, Math.round(timeoutMs * 0.5));
     return timeoutMs + graceMs;
 }
 
@@ -293,11 +293,22 @@ export function resolveExecWorkdirAndTimeout(options?: {
     };
 }
 
+const MAX_AUTH_REPLAY_BYTES = 1 << 20;
+
+interface ProcessRetryContext {
+    readonly manager: SandboxSessionManager;
+    readonly sandboxId: string;
+    readonly replica: number;
+    readonly startFrame: ExecClientFrame;
+    readonly timeoutSeconds?: number;
+    readonly initialToken: string;
+}
+
 /**
  * Live detached process handle backed by a `SessionService.Exec` gRPC stream.
  */
 export class SandboxProcess {
-    private readonly call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
+    private call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
     private readonly _stdout: ProcessStream;
     private readonly _stderr: ProcessStream;
     private stdinClosed = false;
@@ -310,43 +321,41 @@ export class SandboxProcess {
     private writeTail: Promise<void> = Promise.resolve();
     private timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     private streamClosed = false;
+    private finalized = false;
+    private receivedAnyFrame = false;
+    private headersConfirmed = false;
+    private replayOverflow = false;
+    private pendingReplayWrites: ExecClientFrame[] = [];
+    private pendingReplayBytes = 0;
+    private pendingReplayEnd = false;
+    private retryingAuth = false;
+    private readonly retryCtx: ProcessRetryContext | undefined;
+    private readonly timeoutSeconds: number | undefined;
+    private readonly onAuthError: ((token: string) => void) | undefined;
 
     constructor(
         call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
-        internalOptions?: { timeoutSeconds?: number; onAuthError?: () => void },
+        internalOptions?: {
+            timeoutSeconds?: number;
+            onAuthError?: (token: string) => void;
+            retryCtx?: ProcessRetryContext;
+        },
     ) {
         this.call = call;
+        this.timeoutSeconds = internalOptions?.timeoutSeconds;
+        this.onAuthError = internalOptions?.onAuthError;
+        this.retryCtx = internalOptions?.retryCtx;
         this._stdout = new ProcessStream(() => (this.killed ? undefined : this._error));
         this._stderr = new ProcessStream(() => (this.killed ? undefined : this._error));
         this.donePromise = new Promise<void>((resolve) => {
             this.resolveDone = resolve;
         });
 
-        let finalized = false;
-        const finalize = (): void => {
-            if (finalized) {
-                return;
-            }
-            finalized = true;
-            this.streamClosed = true;
-            this.stdinClosed = true;
-            if (this.timeoutTimer !== undefined) {
-                clearTimeout(this.timeoutTimer);
-                this.timeoutTimer = undefined;
-            }
-            if (this._returncode === null) {
-                this._returncode = this._timedOut ? 124 : this.killed ? -9 : -1;
-            }
-            this._stdout.finish();
-            this._stderr.finish();
-            this.resolveDone();
-        };
-
-        if (internalOptions?.timeoutSeconds !== undefined && internalOptions.timeoutSeconds > 0) {
-            const deadlineMs = computeClientExecDeadlineMs(internalOptions.timeoutSeconds);
+        if (this.timeoutSeconds !== undefined && this.timeoutSeconds > 0) {
+            const deadlineMs = computeClientExecDeadlineMs(this.timeoutSeconds);
             this.timeoutTimer = setTimeout(() => {
                 this.timeoutTimer = undefined;
-                if (finalized) {
+                if (this.finalized || this._returncode !== null) {
                     return;
                 }
                 this._timedOut = true;
@@ -357,11 +366,61 @@ export class SandboxProcess {
                 } catch {
                     // ignore
                 }
-                finalize();
+                this.finalize();
             }, deadlineMs);
         }
 
-        this.call.on("data", (frame: ExecServerFrame) => {
+        this.attachCall(call, internalOptions?.retryCtx?.initialToken ?? "", 0);
+    }
+
+    private finalize(): void {
+        if (this.finalized) {
+            return;
+        }
+        this.finalized = true;
+        this.streamClosed = true;
+        this.stdinClosed = true;
+        this.pendingReplayWrites = [];
+        if (this.timeoutTimer !== undefined) {
+            clearTimeout(this.timeoutTimer);
+            this.timeoutTimer = undefined;
+        }
+        if (this._returncode === null) {
+            this._returncode = this._timedOut ? 124 : this.killed ? -9 : -1;
+        }
+        this._stdout.finish();
+        this._stderr.finish();
+        this.resolveDone();
+    }
+
+    private recordReplayFrame(frame: ExecClientFrame): void {
+        if (!this.retryCtx || this.headersConfirmed || this.replayOverflow) {
+            return;
+        }
+        const sz = frame.frame === "stdin" ? frame.stdin.byteLength : 16;
+        if (this.pendingReplayBytes + sz > MAX_AUTH_REPLAY_BYTES) {
+            this.replayOverflow = true;
+            this.pendingReplayWrites = [];
+            return;
+        }
+        this.pendingReplayBytes += sz;
+        this.pendingReplayWrites.push(frame);
+    }
+
+    private attachCall(
+        call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
+        token: string,
+        attempt: number,
+    ): void {
+        this.call = call;
+        const onMetadata = (): void => {
+            this.headersConfirmed = true;
+            this.pendingReplayWrites = [];
+        };
+        const onData = (frame: ExecServerFrame): void => {
+            this.receivedAnyFrame = true;
+            this.headersConfirmed = true;
+            this.pendingReplayWrites = [];
             if (frame.frame === "data") {
                 if (frame.data.chunk.length === 0) {
                     return;
@@ -375,33 +434,111 @@ export class SandboxProcess {
                 this._returncode = frame.exitCode;
                 this._timedOut = Boolean(frame.exitTimedOut);
             }
-        });
-
-        this.call.on("error", (err: unknown) => {
+        };
+        const detach = (): void => {
+            call.removeListener("metadata", onMetadata);
+            call.removeListener("data", onData);
+            call.removeListener("error", onError);
+            call.on("error", () => {});
+            call.removeListener("end", onEnd);
+        };
+        const onError = (err: unknown): void => {
+            if (
+                attempt === 0 &&
+                !this.receivedAnyFrame &&
+                !this.replayOverflow &&
+                !this.killed &&
+                !this.finalized &&
+                this.retryCtx &&
+                isGrpcAuthError(err)
+            ) {
+                detach();
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+                void this.retryAfterAuthFailure(token);
+                return;
+            }
             if (isGrpcAuthError(err)) {
-                internalOptions?.onAuthError?.();
+                this.onAuthError?.(token);
             }
             const isDeadlineExceeded =
-                internalOptions?.timeoutSeconds !== undefined &&
-                internalOptions.timeoutSeconds > 0 &&
+                this.timeoutSeconds !== undefined &&
+                this.timeoutSeconds > 0 &&
                 typeof err === "object" &&
                 err !== null &&
                 (err as { code?: number }).code === 4;
-            if (isDeadlineExceeded) {
+            if (isDeadlineExceeded && this._returncode === null) {
                 this._timedOut = true;
                 this.killed = true;
-                if (this._returncode === null) {
-                    this._returncode = 124;
-                }
-            } else if (!this.killed) {
+                this._returncode = 124;
+            } else if (!this.killed && this._returncode === null) {
                 this._error = fromGrpcError(err);
             }
-            finalize();
-        });
+            this.finalize();
+        };
+        const onEnd = (): void => {
+            this.finalize();
+        };
 
-        this.call.on("end", () => {
-            finalize();
-        });
+        call.once("metadata", onMetadata);
+        call.on("data", onData);
+        call.on("error", onError);
+        call.on("end", onEnd);
+    }
+
+    private async retryAfterAuthFailure(staleToken: string): Promise<void> {
+        const ctx = this.retryCtx;
+        if (!ctx || this.killed || this.finalized) {
+            return;
+        }
+        this.retryingAuth = true;
+        const swapPromise = (async (): Promise<void> => {
+            try {
+                ctx.manager.invalidate(ctx.sandboxId, ctx.replica, staleToken);
+                const session = await ctx.manager.getSession(ctx.sandboxId, ctx.replica, {
+                    forceRefresh: true,
+                    staleToken,
+                });
+                if (this.killed || this.finalized) {
+                    return;
+                }
+                const callOptions: grpc.CallOptions | undefined =
+                    ctx.timeoutSeconds !== undefined && ctx.timeoutSeconds > 0
+                        ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(ctx.timeoutSeconds) + 3000) }
+                        : undefined;
+                const newCall = session.client.Exec(session.metadata, callOptions);
+                const framesToReplay = [ctx.startFrame, ...this.pendingReplayWrites];
+                const shouldEnd = this.pendingReplayEnd;
+                this.pendingReplayWrites = [];
+                this.headersConfirmed = true;
+                this.attachCall(newCall, session.credentials.token, 1);
+                for (const frame of framesToReplay) {
+                    if (this.killed || this.finalized) {
+                        return;
+                    }
+                    await writeGrpcFrame(newCall, frame);
+                }
+                if (shouldEnd && !this.killed && !this.finalized) {
+                    newCall.end();
+                }
+            } catch (err) {
+                if (!this.killed && !this.finalized) {
+                    this._error = fromGrpcError(err);
+                    this.finalize();
+                }
+            } finally {
+                this.retryingAuth = false;
+            }
+        })();
+        // Chain onto writeTail so subsequent writeStdin/closeStdin wait for the swapped call.
+        this.writeTail = this.writeTail.then(
+            () => swapPromise,
+            () => swapPromise,
+        );
+        await swapPromise;
     }
 
     public static async start(
@@ -429,51 +566,34 @@ export class SandboxProcess {
         }
         const startFrame: ExecClientFrame = { frame: "start", start };
 
-        let staleToken: string | undefined;
-        for (let attempt = 0; attempt < 2; attempt++) {
-            const session = await manager.getSession(sandboxId, replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-            });
-            const callOptions: grpc.CallOptions | undefined =
-                timeoutSeconds !== undefined && timeoutSeconds > 0
-                    ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 1000) }
-                    : undefined;
-            const call = session.client.Exec(session.metadata, callOptions);
-            let earlyError: unknown;
-            const onEarlyErr = (err: unknown): void => {
-                earlyError = err;
-            };
-            call.on("error", onEarlyErr);
-            try {
-                await writeGrpcFrame(call, startFrame);
-                if (earlyError !== undefined) {
-                    throw earlyError;
-                }
-                call.removeListener("error", onEarlyErr);
-                const tokenForInvalidation = session.credentials.token;
-                return new SandboxProcess(call, {
-                    timeoutSeconds,
-                    onAuthError: () => {
-                        manager.invalidate(sandboxId, replica, tokenForInvalidation);
-                    },
-                });
-            } catch (err) {
-                call.removeListener("error", onEarlyErr);
-                try {
-                    call.cancel();
-                } catch {
-                    // ignore
-                }
-                if (attempt === 0 && isGrpcAuthError(err)) {
-                    manager.invalidate(sandboxId, replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
-                }
+        const session = await manager.getSession(sandboxId, replica);
+        const callOptions: grpc.CallOptions | undefined =
+            timeoutSeconds !== undefined && timeoutSeconds > 0
+                ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
+                : undefined;
+        const call = session.client.Exec(session.metadata, callOptions);
+        const proc = new SandboxProcess(call, {
+            timeoutSeconds,
+            onAuthError: (token) => {
+                manager.invalidate(sandboxId, replica, token);
+            },
+            retryCtx: {
+                manager,
+                sandboxId,
+                replica,
+                startFrame,
+                timeoutSeconds,
+                initialToken: session.credentials.token,
+            },
+        });
+        try {
+            await writeGrpcFrame(call, startFrame);
+        } catch (err) {
+            if (!proc.retryingAuth && !isGrpcAuthError(err)) {
                 throw fromGrpcError(err);
             }
         }
-        throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+        return proc;
     }
 
     public get stdout(): ProcessStream {
@@ -514,7 +634,17 @@ export class SandboxProcess {
                     throw new SandboxStreamError("cancelled", "process stream has already ended");
                 }
                 const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
-                await writeGrpcFrame(this.call, { frame: "stdin", stdin: slice });
+                const frame: ExecClientFrame = { frame: "stdin", stdin: slice };
+                this.recordReplayFrame(frame);
+                try {
+                    await writeGrpcFrame(this.call, frame);
+                } catch (err) {
+                    if (this.retryingAuth) {
+                        // Frame was recorded in pendingReplayWrites and will be sent on the refreshed call.
+                        return;
+                    }
+                    throw err;
+                }
             }
         };
         const next = this.writeTail.then(run, run);
@@ -529,11 +659,14 @@ export class SandboxProcess {
                 return;
             }
             this.stdinClosed = true;
+            const eofFrame: ExecClientFrame = { frame: "stdinEof", stdinEof: true };
+            this.recordReplayFrame(eofFrame);
+            this.pendingReplayEnd = true;
             try {
-                await writeGrpcFrame(this.call, { frame: "stdinEof", stdinEof: true });
+                await writeGrpcFrame(this.call, eofFrame);
                 this.call.end();
             } catch {
-                // Stream may already be closed.
+                // Stream may already be closed or retrying auth.
             }
         };
         const next = this.writeTail.then(run, run);
@@ -572,6 +705,7 @@ export class SandboxProcess {
         this.killed = true;
         this.stdinClosed = true;
         this.streamClosed = true;
+        this.pendingReplayWrites = [];
         if (this.timeoutTimer !== undefined) {
             clearTimeout(this.timeoutTimer);
             this.timeoutTimer = undefined;
@@ -584,9 +718,7 @@ export class SandboxProcess {
         if (this._returncode === null) {
             this._returncode = -9;
         }
-        this._stdout.finish();
-        this._stderr.finish();
-        this.resolveDone();
+        this.finalize();
     }
 
     public async [Symbol.asyncDispose](): Promise<void> {

@@ -13,11 +13,9 @@ import { HedraClient as GeneratedHedraClient } from "../../src/Client.js";
 import {
     CommandResult,
     closeSandboxStreams,
-    createSandboxStream,
     DEFAULT_SANDBOX_IMAGE,
     DEFAULT_STOP_AFTER_INACTIVE_SECONDS,
     ExecResult,
-    fromGrpcError,
     HedraClient,
     HedraError,
     Image,
@@ -26,13 +24,14 @@ import {
     Sandbox,
     SandboxDisconnectedError,
     SandboxesClient,
-    SandboxSessionManager,
     type SandboxStream,
     SandboxStreamError,
     SandboxUnreachableError,
     Secret,
     Volume,
 } from "../../src/index.js";
+import { fromGrpcError } from "../../src/sandbox_stream/errors.js";
+import { writeGrpcFrame } from "../../src/sandbox_stream/process.js";
 import {
     createSessionServiceDefinition,
     decodeExecClientFrame,
@@ -93,8 +92,16 @@ import {
     type PortServerFrame,
     Stream,
 } from "../../src/sandbox_stream/proto.js";
-import { createSessionMinter } from "../../src/sandbox_stream/session.js";
-import { decodeTarArchive, encodeTarArchive, extractTarToLocal } from "../../src/sandbox_stream/tar.js";
+import { createSessionMinter, SandboxSessionManager } from "../../src/sandbox_stream/session.js";
+import { createSandboxStream } from "../../src/sandbox_stream/stream.js";
+import {
+    assertSafeWindowsPathPart,
+    decodeTarArchive,
+    encodeTarArchive,
+    extractTarToLocal,
+    MAX_BUFFERED_COPY_BYTES,
+    packLocalPathToTar,
+} from "../../src/sandbox_stream/tar.js";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -143,6 +150,9 @@ class MockSessionBroker {
     public fsStore = new Map<string, MockFsEntry>();
     public portForwardEchoPrefix = "echo:";
     public realFsRoot: string | null = null;
+    public customLogsChunks: LogChunk[] | null = null;
+    public failNextFsWriteWith: grpc.ServiceError | null = null;
+    public fsWriteDelayMs = 0;
 
     constructor() {
         this.server = new grpc.Server();
@@ -158,6 +168,9 @@ class MockSessionBroker {
         this.fsStore.set("/", { type: "dir", mode: 0o755, mtime: 1_700_000_000 });
         this.fsStore.set("/workspace", { type: "dir", mode: 0o755, mtime: 1_700_000_000 });
         this.realFsRoot = null;
+        this.customLogsChunks = null;
+        this.failNextFsWriteWith = null;
+        this.fsWriteDelayMs = 0;
     }
 
     private checkAuth(metadata: grpc.Metadata): { ok: true; token: string } | { ok: false; err: grpc.ServiceError } {
@@ -534,6 +547,13 @@ class MockSessionBroker {
                     call.emit("error", auth.err);
                     return;
                 }
+                if (this.customLogsChunks) {
+                    for (const ch of this.customLogsChunks) {
+                        call.write(ch);
+                    }
+                    call.end();
+                    return;
+                }
                 const full = textEncoder.encode("hi 🚀\nsecond\n");
                 // Split inside the 4-byte rocket emoji (bytes 3..6)
                 call.write({
@@ -560,6 +580,13 @@ class MockSessionBroker {
                     return;
                 }
                 let openedPort = 0;
+                let streamInterval: ReturnType<typeof setInterval> | undefined;
+                call.on("cancelled", () => {
+                    if (streamInterval) {
+                        clearInterval(streamInterval);
+                        streamInterval = undefined;
+                    }
+                });
                 call.on("data", (frame: PortClientFrame) => {
                     if (frame.frame === "open") {
                         openedPort = frame.open;
@@ -573,6 +600,27 @@ class MockSessionBroker {
                                 buf.fill(fillByte);
                                 call.write({ frame: "data", data: buf });
                             }
+                            call.write({ frame: "eof", eof: true });
+                            call.end();
+                        } else if (openedPort === 9998) {
+                            // Continuous stream until client cancels (R1-C1)
+                            const chunk = new Uint8Array(16 * 1024).fill(0x41);
+                            streamInterval = setInterval(() => {
+                                if (!call.destroyed && !call.writableEnded) {
+                                    call.write({ frame: "data", data: chunk });
+                                }
+                            }, 5);
+                        } else if (openedPort === 9997) {
+                            // Upstream error BEFORE any remote bytes flow (K5 upload failure)
+                            setTimeout(() => {
+                                call.emit("error", {
+                                    code: grpc.status.INTERNAL,
+                                    details: "upstream broken",
+                                } as grpc.ServiceError);
+                            }, 20);
+                        } else if (openedPort === 9996) {
+                            // Immediate remote EOF + end (R1-K5n fd leak test)
+                            call.write({ frame: "data", data: textEncoder.encode("done") });
                             call.write({ frame: "eof", eof: true });
                             call.end();
                         }
@@ -677,27 +725,40 @@ class MockSessionBroker {
                     }
                 });
                 call.on("end", () => {
-                    if (!header) {
-                        cb({ code: grpc.status.INVALID_ARGUMENT, message: "missing header" } as grpc.ServiceError);
-                        return;
-                    }
-                    const incoming = Buffer.concat(chunks);
-                    const existing = this.fsStore.get(header.path);
-                    const finalData =
-                        header.append && existing?.data
-                            ? new Uint8Array(Buffer.concat([existing.data, incoming]))
-                            : new Uint8Array(incoming);
-                    const entry: MockFsEntry = {
-                        type: "file",
-                        data: finalData,
-                        mode: header.mode || 0o644,
-                        mtime: 1_700_000_000,
+                    const finishWrite = (): void => {
+                        if (this.failNextFsWriteWith) {
+                            const err = this.failNextFsWriteWith;
+                            this.failNextFsWriteWith = null;
+                            cb(err);
+                            return;
+                        }
+                        if (!header) {
+                            cb({ code: grpc.status.INVALID_ARGUMENT, message: "missing header" } as grpc.ServiceError);
+                            return;
+                        }
+                        const incoming = Buffer.concat(chunks);
+                        const existing = this.fsStore.get(header.path);
+                        const finalData =
+                            header.append && existing?.data
+                                ? new Uint8Array(Buffer.concat([existing.data, incoming]))
+                                : new Uint8Array(incoming);
+                        const entry: MockFsEntry = {
+                            type: "file",
+                            data: finalData,
+                            mode: header.mode || 0o644,
+                            mtime: 1_700_000_000,
+                        };
+                        this.fsStore.set(header.path, entry);
+                        cb(null, {
+                            bytesWritten: incoming.length,
+                            info: this.toFileInfo(header.path, entry),
+                        });
                     };
-                    this.fsStore.set(header.path, entry);
-                    cb(null, {
-                        bytesWritten: incoming.length,
-                        info: this.toFileInfo(header.path, entry),
-                    });
+                    if (this.fsWriteDelayMs > 0) {
+                        setTimeout(finishWrite, this.fsWriteDelayMs);
+                    } else {
+                        finishWrite();
+                    }
                 });
             },
 
@@ -2667,10 +2728,16 @@ describe("sandbox_stream SDK", () => {
             });
             expect(sb.volumes).toEqual([{ name: "my-data", path: "/data" }]);
 
-            // CRUD against mock /sandboxes/volumes*
-            const ensured = await Volume.ensure(client, "train-cache", { region: "us-west-2" });
+            // CRUD against mock /sandboxes/volumes* (S29: only name, create_if_missing, storage_class sent)
+            const ensured = await Volume.ensure(client, "train-cache", { storageClass: "STANDARD" });
             expect(ensured.name).toBe("train-cache");
-            expect(ensured.info?.region).toBe("us-west-2");
+            expect(ensured.storageClass).toBe("STANDARD");
+            const volCreateReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes/volumes");
+            expect(Object.keys((volCreateReq?.body as Record<string, unknown>) ?? {}).sort()).toEqual([
+                "create_if_missing",
+                "name",
+                "storage_class",
+            ]);
 
             const fetched = await Volume.get(client, "train-cache");
             expect(fetched.name).toBe("train-cache");
@@ -3428,11 +3495,14 @@ describe("sandbox_stream SDK", () => {
             expect(execRes.timedOut).toBe(true);
             expect(execRes.ok).toBe(false);
             expect(execRes.stdout).toContain("started");
-            expect(elapsedMs).toBeLessThan(3000);
+            // Client timer fires at 150ms + 200ms = 350ms; gRPC deadline is 3s later, so < 1000 pins the client timer.
+            expect(elapsedMs).toBeLessThan(1000);
 
             // Spawn client-side timeout enforcement
+            const spawnStartMs = Date.now();
             const proc = await sb.spawn(["hang-forever"], { timeout: 0.15 });
             const rc = await proc.wait();
+            expect(Date.now() - spawnStartMs).toBeLessThan(1000);
             expect(proc.timedOut).toBe(true);
             expect(rc).toBe(124);
         });
@@ -3753,18 +3823,34 @@ describe("sandbox_stream SDK", () => {
             const distCjs = path.join(repoRoot, "dist/cjs/index.js");
             const distEsm = path.join(repoRoot, "dist/esm/index.mjs");
 
-            // Ensure dist/ exists (CI test job runs without prior build step)
-            const hasDist = await fs
+            // Rebuild dist/ whenever it's missing or older than any source / package.json file
+            const execFileAsync = util.promisify(execFile);
+            const distMtime = await fs
                 .stat(distEsm)
-                .then(() => true)
-                .catch(() => false);
-            if (!hasDist) {
-                const execFileAsync = util.promisify(execFile);
+                .then((s) => s.mtimeMs)
+                .catch(() => 0);
+            const srcFiles = [
+                path.join(repoRoot, "package.json"),
+                path.join(repoRoot, "src/index.ts"),
+                ...(await fs.readdir(path.join(repoRoot, "src/sandbox_stream"))).map((f) =>
+                    path.join(repoRoot, "src/sandbox_stream", f),
+                ),
+            ];
+            let needsRebuild = distMtime === 0;
+            if (!needsRebuild) {
+                for (const sf of srcFiles) {
+                    const st = await fs.stat(sf).catch(() => undefined);
+                    if (st && st.mtimeMs > distMtime) {
+                        needsRebuild = true;
+                        break;
+                    }
+                }
+            }
+            if (needsRebuild) {
                 await execFileAsync("pnpm", ["build"], { cwd: repoRoot });
             }
 
             // 1. Child-process check of require.cache after REST-only CJS import
-            const execFileAsync = util.promisify(execFile);
             const cjsCheck = await execFileAsync(
                 process.execPath,
                 [
@@ -3826,5 +3912,1029 @@ describe("sandbox_stream SDK", () => {
                 await fs.rm(tmp, { recursive: true, force: true });
             }
         }, 60_000);
+    });
+
+    // -------------------------------------------------------------- Round-2 & B4 Mutation-Killing Regressions
+
+    describe("Round-2 review & B4 mutation-killing regressions", () => {
+        it("does not crash Node when a port-forward client disconnects mid-transfer (R1-C1), resets on upstream error before remote bytes (K5), destroys sockets cleanly after remote EOF (R1-K5n), and replays initial client bytes on auth retry (S11)", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const unhandledErrors: unknown[] = [];
+            const onUncaught = (err: unknown): void => {
+                unhandledErrors.push(err);
+            };
+            process.on("uncaughtException", onUncaught);
+
+            try {
+                // 1. R1-C1: client disconnects mid-transfer on port 9998 (continuous stream)
+                const pfStream = await sb.portForward(9998);
+                try {
+                    const [host, port] = pfStream.address;
+                    await new Promise<void>((resolve, reject) => {
+                        const sock = net.createConnection({ host, port });
+                        sock.once("data", () => {
+                            // Abruptly destroy mid-transfer; triggers call.cancel() -> CANCELLED on next tick
+                            sock.destroy();
+                            setTimeout(resolve, 100);
+                        });
+                        sock.once("error", reject);
+                    });
+                    expect(unhandledErrors).toEqual([]);
+                } finally {
+                    await pfStream.close();
+                }
+
+                // 2. K5: upstream INTERNAL error BEFORE any remote bytes flow resets the local socket (NOT clean FIN)
+                const pfErr = await sb.portForward(9997);
+                try {
+                    const [host, port] = pfErr.address;
+                    const outcome = await new Promise<{ sawError: boolean; code?: string }>((resolve) => {
+                        const sock = net.createConnection({ host, port }, () => {
+                            sock.write("upload-payload-chunk");
+                        });
+                        let done = false;
+                        sock.on("error", (e: NodeJS.ErrnoException) => {
+                            if (!done) {
+                                done = true;
+                                resolve({ sawError: true, code: e.code });
+                            }
+                        });
+                        sock.on("end", () => {
+                            if (!done) {
+                                done = true;
+                                resolve({ sawError: false });
+                            }
+                        });
+                        sock.on("close", (hadError) => {
+                            if (!done) {
+                                done = true;
+                                resolve({ sawError: hadError });
+                            }
+                        });
+                    });
+                    expect(outcome.sawError).toBe(true);
+                } finally {
+                    await pfErr.close();
+                }
+
+                // 3. R1-K5n: client writes after remote EOF + end does not leak activeSockets / fds
+                const pfEof = await sb.portForward(9996);
+                try {
+                    const [host, port] = pfEof.address;
+                    for (let i = 0; i < 5; i++) {
+                        await new Promise<void>((resolve) => {
+                            const sock = net.createConnection({ host, port });
+                            sock.on("data", () => {
+                                // Write extra bytes after remote closed
+                                try {
+                                    sock.write("extra-after-eof");
+                                } catch {
+                                    // ignore
+                                }
+                            });
+                            sock.once("close", () => resolve());
+                        });
+                    }
+                    await new Promise((r) => setTimeout(r, 50));
+                    const active = (pfEof as unknown as { activeSockets: Set<net.Socket> }).activeSockets;
+                    expect(active.size).toBe(0);
+                } finally {
+                    await pfEof.close();
+                }
+
+                // 4. S11: HTTP-like client writing immediately + end() on a revoked cached token replays bytes on retry
+                await sb.exec(["true"]); // warm session cache with tok-valid
+                broker.validTokens = new Set(["tok-refreshed"]);
+                api.nextSessionToken = "tok-refreshed";
+
+                const pfRetry = await sb.portForward(8080);
+                try {
+                    const [host, port] = pfRetry.address;
+                    const reply = await new Promise<string>((resolve, reject) => {
+                        const sock = net.createConnection({ host, port }, () => {
+                            sock.write("GET /hello HTTP/1.1\r\n\r\n");
+                            sock.end();
+                        });
+                        const chunks: Buffer[] = [];
+                        sock.on("data", (d) => chunks.push(d));
+                        sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+                        sock.on("error", reject);
+                    });
+                    expect(reply).toBe("echo:8080:GET /hello HTTP/1.1\r\n\r\n");
+                } finally {
+                    await pfRetry.close();
+                }
+            } finally {
+                process.removeListener("uncaughtException", onUncaught);
+            }
+        });
+
+        it("preserves streamed stdin across UNAUTHENTICATED retry (R1-C2), settles when onStdout throws with waiting stdin (K3), and handles return() safely", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            await sb.exec(["true"]); // warm cached tok-valid
+
+            // 1. R1-C2: slow AsyncGenerator stdin on revoked token delivers full payload on retry
+            broker.validTokens = new Set(["tok-refreshed"]);
+            api.nextSessionToken = "tok-refreshed";
+            async function* slowGen(): AsyncGenerator<Uint8Array> {
+                await new Promise((r) => setTimeout(r, 150));
+                yield textEncoder.encode("slow-payload");
+            }
+            const catRes = await sb.exec(["cat"], { stdin: slowGen() });
+            expect(catRes.exitCode).toBe(0);
+            expect(catRes.stdout).toBe("slow-payload");
+
+            // 2. K3: onStdout throws while stdin is parked in next() -> rejects promptly without hanging
+            const neverStdin: AsyncIterable<Uint8Array> = {
+                [Symbol.asyncIterator]() {
+                    return {
+                        next: () => new Promise<IteratorResult<Uint8Array>>(() => {}),
+                        return: () => Promise.resolve({ value: undefined, done: true }),
+                    };
+                },
+            };
+            const t0 = Date.now();
+            await expect(
+                sb.exec(["interactive-echo"], {
+                    stdin: neverStdin,
+                    onStdout: () => {
+                        throw new Error("callback-boom");
+                    },
+                }),
+            ).rejects.toThrow("callback-boom");
+            expect(Date.now() - t0).toBeLessThan(2000);
+
+            // 3. return() is called on stdin iterator, and a synchronous throw in return() does not mask exit 0
+            let returnCalled = false;
+            const throwingReturnStdin: AsyncIterable<Uint8Array> = {
+                [Symbol.asyncIterator]() {
+                    return {
+                        next: () => new Promise<IteratorResult<Uint8Array>>(() => {}),
+                        return: () => {
+                            returnCalled = true;
+                            throw new Error("sync-return-error");
+                        },
+                    };
+                },
+            };
+            const fastRes = await sb.exec(["fast-exit"], { stdin: throwingReturnStdin });
+            expect(fastRes.exitCode).toBe(3);
+            expect(returnCalled).toBe(true);
+        });
+
+        it("supports Promise baseUrl and rotating function baseUrl with auth (K1), body-read abort/timeout disambiguation (S16/S17), shared failed mints, and presigned timeouts", async () => {
+            // 1. K1: Promise baseUrl routes to staging (NOT api.hedra.com) WITH Authorization header
+            const seenUrls: string[] = [];
+            const seenAuth: Array<string | null> = [];
+            const captureFetch: typeof fetch = async (input, init) => {
+                const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                seenUrls.push(urlStr);
+                const hdrs = new Headers(init?.headers);
+                seenAuth.push(hdrs.get("authorization"));
+                return new Response(JSON.stringify({ ok: true }), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            };
+            const promiseBaseClient = new HedraClient({
+                apiKey: "sk_staging_secret",
+                baseUrl: Promise.resolve("https://staging.hedra.test/v3"),
+                fetch: captureFetch,
+            });
+            await promiseBaseClient.sandboxes.getQuota();
+            expect(seenUrls[0]).toBe("https://staging.hedra.test/v3/sandboxes/quota");
+            expect(seenAuth[0]).toBe("Bearer sk_staging_secret");
+
+            // 2. K1: Rotating baseUrl function returning different origins per call still attaches Authorization
+            let callIdx = 0;
+            const origins = ["https://origin-a.hedra.test/v3", "https://origin-b.hedra.test/v3"];
+            const rotatingClient = new HedraClient({
+                apiKey: "sk_rotating",
+                baseUrl: () => origins[callIdx++ % origins.length],
+                fetch: captureFetch,
+            });
+            await rotatingClient.sandboxes.getQuota();
+            expect(seenUrls[1]).toMatch(/^https:\/\/origin-[ab]\.hedra\.test\/v3\/sandboxes\/quota$/);
+            expect(seenAuth[1]).toBe("Bearer sk_rotating");
+
+            // 3. S16: HTTP errors are instanceof HedraError with statusCode
+            const errClient = new HedraClient({
+                apiKey: "sk_err",
+                baseUrl: "https://err.hedra.test/v3",
+                fetch: async () =>
+                    new Response(JSON.stringify({ error: { code: "not_found", message: "sandbox missing" } }), {
+                        status: 404,
+                        headers: { "Content-Type": "application/json" },
+                    }),
+            });
+            try {
+                await errClient.sandboxes.fromId("sb_missing");
+                expect.unreachable("expected error");
+            } catch (e) {
+                expect(e).toBeInstanceOf(SandboxStreamError);
+                expect(e).toBeInstanceOf(HedraError);
+                expect((e as HedraError).statusCode).toBe(404);
+            }
+
+            // 4. S16: Custom fetch rejecting with plain AbortError on timeout still maps to timeout (not cancelled)
+            const plainAbortFetch: typeof fetch = async (_input, init) =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener("abort", () => {
+                        const err = new Error("The operation was aborted");
+                        err.name = "AbortError";
+                        reject(err);
+                    });
+                });
+            const timeoutClient = new HedraClient({
+                apiKey: "sk_to",
+                baseUrl: "https://timeout.hedra.test/v3",
+                timeoutInSeconds: 0.08,
+                maxRetries: 0,
+                fetch: plainAbortFetch,
+            });
+            await expect(timeoutClient.sandboxes.getQuota()).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "timeout",
+            });
+
+            // 5. S16 + S17: Abort or timeout during response.text() body read maps cleanly (never raw DOMException)
+            const bodyStallFetch: typeof fetch = async (_input, init) => {
+                const fakeResp = {
+                    status: 200,
+                    ok: true,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: () =>
+                        new Promise<string>((_resolve, reject) => {
+                            init?.signal?.addEventListener("abort", () => {
+                                reject(new DOMException("aborted during body", "AbortError"));
+                            });
+                        }),
+                };
+                return fakeResp as unknown as Response;
+            };
+            const bodyTimeoutClient = new HedraClient({
+                apiKey: "sk_bt",
+                baseUrl: "https://bt.hedra.test/v3",
+                timeoutInSeconds: 0.08,
+                maxRetries: 0,
+                fetch: bodyStallFetch,
+            });
+            await expect(bodyTimeoutClient.sandboxes.getQuota()).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "timeout",
+            });
+
+            const ac = new AbortController();
+            const bodyAbortClient = new HedraClient({
+                apiKey: "sk_ba",
+                baseUrl: "https://ba.hedra.test/v3",
+                timeoutInSeconds: 10,
+                maxRetries: 0,
+                fetch: bodyStallFetch,
+            });
+            setTimeout(() => ac.abort(), 30);
+            await expect(Sandbox.create(bodyAbortClient, { signal: ac.signal, wait: false })).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "cancelled",
+            });
+
+            // 6. S17: 5 concurrent callers share ONE failing in-flight mint (all 5 fail together, 1 mint call)
+            let failedMintCalls = 0;
+            const sharedMgr = new SandboxSessionManager(
+                async () => {
+                    failedMintCalls++;
+                    await new Promise((r) => setTimeout(r, 30));
+                    throw new SandboxStreamError("timeout", "mint timed out");
+                },
+                { insecure: true },
+            );
+            try {
+                const results = await Promise.allSettled(
+                    Array.from({ length: 5 }, () => sharedMgr.getSession("sb_shared_fail", 0)),
+                );
+                expect(failedMintCalls).toBe(1);
+                for (const r of results) {
+                    expect(r.status).toBe("rejected");
+                    if (r.status === "rejected") {
+                        expect((r.reason as SandboxStreamError).code).toBe("timeout");
+                    }
+                }
+            } finally {
+                sharedMgr.close();
+            }
+
+            // 7. S17: Presigned Volume blob download times out when stalled
+            const stalledPresignClient = new HedraClient({
+                apiKey: "sk_vp",
+                baseUrl: "https://vp.hedra.test/v3",
+                timeoutInSeconds: 0.08,
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const u = String(input);
+                    if (u.includes("/files/download-url")) {
+                        return new Response(JSON.stringify({ url: "https://storage.hedra.test/blob1", headers: {} }), {
+                            status: 200,
+                            headers: { "Content-Type": "application/json" },
+                        });
+                    }
+                    return plainAbortFetch(input, init);
+                },
+            });
+            await expect(
+                Volume.fromName("vol1").readFile("a.bin", { client: stalledPresignClient }),
+            ).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "timeout",
+            });
+        });
+
+        it("allows ..data / ..cache tar names (R1-S2n), blocks base '.' ../evil & Windows device names (T2), pre-validates atomically, checks dir umask, and refuses >512 MiB buffered copies (S24)", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-r2-tar-"));
+            try {
+                const destDir = path.join(tmp, "dest");
+                await fs.mkdir(destDir, { recursive: true });
+
+                // 1. R1-S2n: Kubernetes configmap names ..data, ..2026_12_09_12_00_00, ..cache extract cleanly
+                const k8sTar = encodeTarArchive([
+                    { name: "..2026_12_09_12_00_00", type: "dir", mode: 0o777, mtime: 0 },
+                    {
+                        name: "..2026_12_09_12_00_00/app.conf",
+                        type: "file",
+                        mode: 0o644,
+                        mtime: 0,
+                        data: textEncoder.encode("ok=1"),
+                    },
+                    { name: "..data", type: "symlink", mode: 0o777, mtime: 0, linkname: "..2026_12_09_12_00_00" },
+                    {
+                        name: "..cache",
+                        type: "file",
+                        mode: 0o644,
+                        mtime: 0,
+                        data: textEncoder.encode("cached"),
+                    },
+                ]);
+                await extractTarToLocal(k8sTar, destDir, ".", ".");
+                expect(await fs.readFile(path.join(destDir, "..2026_12_09_12_00_00", "app.conf"), "utf-8")).toBe(
+                    "ok=1",
+                );
+                expect(await fs.readFile(path.join(destDir, "..cache"), "utf-8")).toBe("cached");
+                expect(await fs.readlink(path.join(destDir, "..data"))).toBe("..2026_12_09_12_00_00");
+
+                // 2. Dir umask masking (0o777 -> 0o777 & ~process.umask())
+                const dirSt = await fs.stat(path.join(destDir, "..2026_12_09_12_00_00"));
+                const expectedDirMode = 0o777 & ~process.umask();
+                expect(dirSt.mode & 0o777).toBe(expectedDirMode);
+
+                // 3. T2: base="." with ../evil.txt is refused and writes nothing outside destDir
+                const dotdotTar = encodeTarArchive([
+                    { name: "../evil.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("pwn") },
+                ]);
+                await expect(extractTarToLocal(dotdotTar, destDir, ".", ".")).rejects.toMatchObject({
+                    code: "invalid_argument",
+                });
+                await expect(fs.stat(path.join(tmp, "evil.txt"))).rejects.toThrow();
+
+                // 4. Atomic pre-validation: refused second member leaves ZERO earlier members written
+                const atomicDest = path.join(tmp, "atomic");
+                const outsideDir = path.join(tmp, "outside");
+                await fs.mkdir(atomicDest, { recursive: true });
+                await fs.mkdir(outsideDir, { recursive: true });
+                await fs.symlink(outsideDir, path.join(atomicDest, "alias"));
+                const mixedTar = encodeTarArchive([
+                    {
+                        name: "first.txt",
+                        type: "file",
+                        mode: 0o644,
+                        mtime: 0,
+                        data: textEncoder.encode("should-not-exist"),
+                    },
+                    { name: "alias/escape.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("pwn") },
+                ]);
+                await expect(extractTarToLocal(mixedTar, atomicDest, ".", ".")).rejects.toMatchObject({
+                    code: "invalid_argument",
+                });
+                await expect(fs.stat(path.join(atomicDest, "first.txt"))).rejects.toThrow();
+
+                // 5. Windows reserved device names & invalid path parts
+                for (const badPart of ["CON", "nul", "COM1", "LPT9.txt", "a\\b", "C:evil", "trail.", "trail "]) {
+                    expect(() => assertSafeWindowsPathPart(badPart, badPart)).toThrow(/unsafe archive path/);
+                }
+                expect(() => assertSafeWindowsPathPart("..data", "..data")).not.toThrow();
+
+                // 6. S24: Sparse file exceeding MAX_BUFFERED_COPY_BYTES is refused upfront before reading
+                const sparsePath = path.join(tmp, "huge.bin");
+                const fh = await fs.open(sparsePath, "w");
+                try {
+                    await fh.truncate(MAX_BUFFERED_COPY_BYTES + 1024);
+                } finally {
+                    await fh.close();
+                }
+                await expect(packLocalPathToTar(sparsePath, "huge.bin")).rejects.toMatchObject({
+                    name: "SandboxStreamError",
+                    code: "invalid_argument",
+                    message: expect.stringContaining("buffered transfer limit"),
+                });
+                await expect(Volume.fromName("v").putFile(sparsePath, "huge.bin", { client })).rejects.toMatchObject({
+                    code: "invalid_argument",
+                });
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("compiles with ZERO TS2416 when GeneratedHedraClient gains a sandboxes getter and delegates generated methods cleanly (S14, S15)", async () => {
+            // 1. S15: root src/index.ts does not export internal gRPC/proto plumbing
+            const rootExports = await import("../../src/index.js");
+            expect("SandboxSessionManager" in rootExports).toBe(false);
+            expect("fromGrpcError" in rootExports).toBe(false);
+            expect("isGrpcAuthError" in rootExports).toBe(false);
+            expect("createSandboxStream" in rootExports).toBe(false);
+            expect("encodeExecClientFrame" in rootExports).toBe(false);
+
+            // 2. S14: Simulate a regenerated client adding get sandboxes(): GeneratedSandboxesClient to src/Client.ts
+            const repoRoot = path.resolve(__dirname, "../..");
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-ts2416-"));
+            try {
+                const simFile = path.join(tmp, "sim.ts");
+                await fs.writeFile(
+                    simFile,
+                    `
+import type { SandboxesClient } from ${JSON.stringify(path.join(repoRoot, "src/sandbox_stream/client.ts"))};
+class GeneratedSandboxesClient {
+    protected readonly _options: { apiKey?: string } = {};
+    public create(_req: { name: string; image: string }): Promise<{ id: string }> { return Promise.resolve({ id: "1" }); }
+    public stop(_id: string): Promise<void> { return Promise.resolve(); }
+    public listEvents(_id: string): Promise<string[]> { return Promise.resolve([]); }
+}
+class SimGeneratedHedraClient {
+    protected readonly _options: { apiKey?: string };
+    protected _sandboxes: GeneratedSandboxesClient | undefined;
+    constructor(opts: { apiKey?: string } = {}) { this._options = opts; }
+    public get sandboxes(): GeneratedSandboxesClient {
+        return (this._sandboxes ??= new GeneratedSandboxesClient());
+    }
+}
+type GeneratedSandboxesResource = SimGeneratedHedraClient extends { readonly sandboxes: infer S } ? S : Record<never, never>;
+type UnifiedSandboxesClient = SandboxesClient & GeneratedSandboxesResource;
+export class SimHedraClient extends SimGeneratedHedraClient {
+    public get sandboxes(): UnifiedSandboxesClient {
+        return {} as UnifiedSandboxesClient;
+    }
+}
+export class SubSimClient extends SimHedraClient {
+    public getOpts(): { apiKey?: string } { return this._options; }
+}
+const c = new SimHedraClient({ apiKey: "k" });
+const g: SimGeneratedHedraClient = c;
+void g;
+async function check(): Promise<void> {
+    await c.sandboxes.stop("sb_1");
+    await c.sandboxes.listEvents("sb_1");
+    await c.sandboxes.getQuota();
+}
+void check;
+`,
+                );
+                const execFileAsync = util.promisify(execFile);
+                const tscBin = path.join(repoRoot, "node_modules/.bin/tsc");
+                const { stderr } = await execFileAsync(tscBin, [
+                    "--noEmit",
+                    "--strict",
+                    "--isolatedDeclarations",
+                    "--declaration",
+                    "--skipLibCheck",
+                    "--target",
+                    "ES2022",
+                    "--module",
+                    "NodeNext",
+                    "--moduleResolution",
+                    "NodeNext",
+                    simFile,
+                ]);
+                expect(stderr).toBe("");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+
+            // 3. S14 runtime proxy delegation check when GeneratedHedraClient.prototype has a sandboxes getter
+            const fakeGenSandboxes = {
+                stop: async (id: string) => `stopped:${id}`,
+            };
+            Object.defineProperty(GeneratedHedraClient.prototype, "sandboxes", {
+                get() {
+                    return fakeGenSandboxes;
+                },
+                configurable: true,
+            });
+            try {
+                const proxiedClient = new HedraClient({ apiKey: "sk_secret_proxy", baseUrl: api.baseUrl });
+                expect(proxiedClient.sandboxes).toBeInstanceOf(SandboxesClient);
+                expect(
+                    await (proxiedClient.sandboxes as unknown as { stop(id: string): Promise<string> }).stop("sb_9"),
+                ).toBe("stopped:sb_9");
+                expect(JSON.stringify(proxiedClient.sandboxes)).not.toContain("sk_secret_proxy");
+                expect(util.inspect(proxiedClient.sandboxes, { depth: 5 })).not.toContain("sk_secret_proxy");
+            } finally {
+                delete (GeneratedHedraClient.prototype as unknown as Record<string, unknown>).sandboxes;
+            }
+        }, 30_000);
+
+        it("applies 3600s idle default only to idle sandboxes and preserves idleTimeout: null across pause/resume (R1-idle), keeps handles alive after closeSandboxStreams (R1-C3), and redacts JWT in SandboxSessionManager (S6)", async () => {
+            // 1. R1-idle: command sandbox does NOT get stop_after_inactive_seconds=3600
+            await Sandbox.create(client, { image: "ubuntu:24.04", command: ["python", "train.py"], wait: false });
+            const cmdReq = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            const cmdBody = cmdReq?.body as Record<string, unknown>;
+            expect(cmdBody.idle).toBe(false);
+            expect(cmdBody.stop_after_inactive_seconds).toBeUndefined();
+            // K4: auto-generated name when omitted
+            expect(typeof cmdBody.name).toBe("string");
+            expect((cmdBody.name as string).startsWith("sb-")).toBe(true);
+
+            // 2. R1-idle: idleTimeout: null preserved across snapshot pause() -> resume()
+            const noIdleSb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                idleTimeout: null,
+                wait: false,
+            });
+            const snap = await noIdleSb.pause({ pollInterval: 0.01 });
+            expect(snap.sourceConfig?.stopAfterInactiveSeconds).toBeNull();
+            await Sandbox.resume(client, snap, { wait: false });
+            const resumeBody = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop()
+                ?.body as Record<string, unknown>;
+            expect(resumeBody.stop_after_inactive_seconds).toBeUndefined();
+
+            // 3. R1-C3 & S6: existing Sandbox handle continues to work after closeSandboxStreams(), and JWT is redacted
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const r1 = await sb.exec(["echo", "before-close"]);
+            expect(r1.exitCode).toBe(0);
+            expect(util.inspect(sb.stream, { depth: 10 })).not.toContain("tok-valid");
+            expect(JSON.stringify(sb.stream)).not.toContain("tok-valid");
+
+            const directMgr = new SandboxSessionManager(createSessionMinter(client), { insecure: true });
+            try {
+                await directMgr.getSession(sb.id, 0);
+                expect(util.inspect(directMgr, { depth: 10 })).not.toContain("tok-valid");
+                expect(JSON.stringify(directMgr)).not.toContain("tok-valid");
+            } finally {
+                directMgr.close();
+            }
+
+            client.closeSandboxStreams();
+            const r2 = await sb.exec(["echo", "after-close"]);
+            expect(r2.exitCode).toBe(0);
+            expect(r2.stdout).toContain("after-close");
+        });
+
+        it("rejects TTYSession.sendStdin after exit (S7), transparently retries UNAUTHENTICATED in spawn & execTty (S8), and settles writeGrpcFrame on closed/ended streams (B4)", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+            // 1. S7: TTYSession.sendStdin (>= 1 MiB) + queued sendEof/resize after exit reject promptly
+            const fastTty = await sb.execTty(["fast-exit"]);
+            for await (const _chunk of fastTty.readOutput()) {
+                // drain until ended
+            }
+            expect(fastTty.exitCode).toBe(3);
+            const t0 = Date.now();
+            const pWrite = fastTty.sendStdin(new Uint8Array(1024 * 1024));
+            const pResize = fastTty.resize(40, 120);
+            const pEof = fastTty.sendEof();
+            await expect(pWrite).rejects.toMatchObject({ code: "cancelled" });
+            await expect(pResize).rejects.toMatchObject({ code: "cancelled" });
+            await expect(pEof).rejects.toMatchObject({ code: "cancelled" });
+            expect(Date.now() - t0).toBeLessThan(1000);
+
+            // 2. S8: spawn() and execTty() transparently retry UNAUTHENTICATED on revoked cached token
+            await sb.exec(["true"]); // warm tok-valid
+            broker.validTokens = new Set(["tok-refreshed"]);
+            api.nextSessionToken = "tok-refreshed";
+
+            const proc = await sb.spawn(["cat"]);
+            await proc.writeStdin("spawn-retry-data");
+            await proc.closeStdin();
+            expect(await proc.stdout.text()).toBe("spawn-retry-data");
+            expect(await proc.wait()).toBe(0);
+
+            // Revoke again for execTty
+            broker.validTokens = new Set(["tok-refreshed-2"]);
+            api.nextSessionToken = "tok-refreshed-2";
+            const tty = await sb.execTty(["interactive-echo"]);
+            try {
+                await tty.sendStdin("tty-retry\n");
+                await tty.resize(35, 110);
+                await tty.sendEof();
+                const chunks: Uint8Array[] = [];
+                for await (const ch of tty.readOutput()) {
+                    chunks.push(ch);
+                }
+                const out = textDecoder.decode(Buffer.concat(chunks));
+                expect(out).toContain("got:tty-retry\n");
+                expect(out).toContain("resized:35x110");
+            } finally {
+                await tty.close();
+            }
+
+            // 3. B4: writeGrpcFrame rejects immediately on destroyed/ended call and settles on 'status' while waiting for drain
+            await expect(
+                writeGrpcFrame(
+                    {
+                        destroyed: true,
+                        write: () => true,
+                        once: () => {},
+                    },
+                    {},
+                ),
+            ).rejects.toMatchObject({ code: "cancelled" });
+
+            const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+            const backpressuredCall = {
+                write: () => false,
+                once: (ev: string, fn: (...args: unknown[]) => void) => {
+                    const list = listeners.get(ev) ?? [];
+                    list.push(fn);
+                    listeners.set(ev, list);
+                },
+                removeListener: (ev: string, fn: (...args: unknown[]) => void) => {
+                    const list = listeners.get(ev);
+                    if (list) {
+                        const idx = list.indexOf(fn);
+                        if (idx >= 0) list.splice(idx, 1);
+                    }
+                },
+            };
+            const writePromise = writeGrpcFrame(backpressuredCall, { frame: "stdinEof", stdinEof: true });
+            for (const fn of listeners.get("status") ?? []) {
+                fn();
+            }
+            await expect(writePromise).rejects.toMatchObject({ code: "cancelled" });
+        });
+
+        it("maps route-missing 404 to unimplemented everywhere (K4), retries transient probe errors & 409 already_in_progress create (S18, S21), preserves blob mtime (S23), validates createConnectToken (S28), and waits on restarted replica", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+            // 1. K4: Route-missing 404 maps to unimplemented everywhere (NEVER silent success on deleteSnapshot / closeTunnel)
+            const route404 = (_req: http.IncomingMessage, res: http.ServerResponse): boolean => {
+                res.statusCode = 404;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ detail: "Not Found" }));
+                return true;
+            };
+            api.customHandlers.set(`DELETE /v3/sandboxes/snapshots/snap_missing_route`, route404);
+            api.customHandlers.set(`DELETE /v3/sandboxes/${sb.id}/tunnels/8080`, route404);
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}/tunnels`, route404);
+            api.customHandlers.set(`PATCH /v3/sandboxes/${sb.id}/egress`, route404);
+            api.customHandlers.set(`POST /v3/sandboxes/builds`, route404);
+            await expect(Sandbox.deleteSnapshot(client, "snap_missing_route")).rejects.toMatchObject({
+                code: "unimplemented",
+            });
+            await expect(sb.closeTunnel(8080)).rejects.toMatchObject({ code: "unimplemented" });
+            await expect(sb.tunnels()).rejects.toMatchObject({ code: "unimplemented" });
+            await expect(sb.setEgress({ blockNetwork: true })).rejects.toMatchObject({ code: "unimplemented" });
+            await expect(Image.fromDockerfileText("FROM alpine:3.20").build(client)).rejects.toMatchObject({
+                code: "unimplemented",
+            });
+            api.customHandlers.clear();
+
+            // 2. S28: createConnectToken requires valid port and Record<string, string> userMetadata
+            await expect(sb.createConnectToken({} as unknown as { port: number })).rejects.toThrow(
+                /port must be an integer/,
+            );
+            await expect(
+                sb.createConnectToken({ port: 8080, userMetadata: "bad" as unknown as Record<string, string> }),
+            ).rejects.toThrow(TypeError);
+            await expect(
+                sb.createConnectToken({
+                    port: 8080,
+                    userMetadata: { count: 42 as unknown as string },
+                }),
+            ).rejects.toThrow(TypeError);
+
+            // 3. S21: 409 already_in_progress retries with the SAME Idempotency-Key; failure details include idempotency_key
+            let createAttempts = 0;
+            const seenIdempKeys: string[] = [];
+            api.customHandlers.set("POST /v3/sandboxes", (req, res) => {
+                createAttempts++;
+                seenIdempKeys.push(String(req.headers["idempotency-key"] ?? ""));
+                if (createAttempts === 1) {
+                    res.statusCode = 409;
+                    res.setHeader("Content-Type", "application/json");
+                    res.end(JSON.stringify({ error: { code: "already_in_progress", message: "creating" } }));
+                    return true;
+                }
+                return false; // fall through to normal creation
+            });
+            const idempSb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            expect(idempSb.id).toBeTruthy();
+            expect(createAttempts).toBe(2);
+            expect(seenIdempKeys[0]).toBeTruthy();
+            expect(seenIdempKeys[1]).toBe(seenIdempKeys[0]);
+            api.customHandlers.delete("POST /v3/sandboxes");
+
+            // Failure attaches idempotency_key in error details
+            api.customHandlers.set("POST /v3/sandboxes", (_req, res) => {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "invalid_argument", message: "bad config" } }));
+                return true;
+            });
+            await expect(
+                Sandbox.create(client, { image: "ubuntu:24.04", idempotencyKey: "idem-err-key", wait: false }),
+            ).rejects.toMatchObject({
+                code: "invalid_argument",
+                details: expect.objectContaining({ idempotency_key: "idem-err-key" }),
+            });
+            api.customHandlers.delete("POST /v3/sandboxes");
+
+            // Image.build() sends Idempotency-Key on POST /v3/sandboxes/builds
+            await Image.fromDockerfileText("FROM alpine:3.20").build(client, { pollInterval: 0.01 });
+            const buildReq = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes/builds").pop();
+            expect(typeof buildReq?.headers["idempotency-key"]).toBe("string");
+            expect((buildReq?.headers["idempotency-key"] as string).length).toBeGreaterThan(10);
+
+            // 4. S18: Readiness probe retries transient 502 HTML page on session mint without stopping sandbox,
+            // and permission_denied in probe succeeds without stopping sandbox
+            let mintAttempts = 0;
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/session`, (_req, res) => {
+                mintAttempts++;
+                if (mintAttempts === 1) {
+                    res.statusCode = 502;
+                    res.setHeader("Content-Type", "text/html");
+                    res.end("<html>Bad Gateway</html>");
+                    return true;
+                }
+                return false;
+            });
+            await sb.waitUntilActive({ pollInterval: 0.01, timeout: 5 });
+            expect(mintAttempts).toBeGreaterThanOrEqual(2);
+            api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/session`);
+
+            broker.failNextExecWith = {
+                code: grpc.status.PERMISSION_DENIED,
+                details: "no exec scope",
+            } as grpc.ServiceError;
+            await sb.waitUntilActive({ pollInterval: 0.01, timeout: 5 });
+
+            // 5. Aborting during poll sleep rejects with SandboxStreamError("cancelled"), NOT DOMException
+            const pendingSb = new Sandbox(client, { id: sb.id, status: "starting" });
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ id: sb.id, status: "starting" }));
+                return true;
+            });
+            const pollAc = new AbortController();
+            setTimeout(() => pollAc.abort(), 50);
+            await expect(
+                pendingSb.waitUntilActive({ pollInterval: 2, timeout: 10, signal: pollAc.signal }),
+            ).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "cancelled",
+            });
+            api.customHandlers.delete(`GET /v3/sandboxes/${sb.id}`);
+
+            // 6. restart({ replica: 1, wait: true }) on replica-0 handle waits on replica 1
+            let replica1Checks = 0;
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/restart`, (_req, res) => {
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        id: sb.id,
+                        status: "active",
+                        instances: [
+                            { replica: 0, status: "running", restarting: false },
+                            { replica: 1, status: "starting", restarting: true },
+                        ],
+                    }),
+                );
+                return true;
+            });
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                replica1Checks++;
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        id: sb.id,
+                        status: "active",
+                        instances: [
+                            { replica: 0, status: "running", restarting: false },
+                            { replica: 1, status: replica1Checks >= 2 ? "running" : "starting", restarting: false },
+                        ],
+                    }),
+                );
+                return true;
+            });
+            await sb.restart({ replica: 1, wait: true, pollInterval: 0.01, probeExec: false });
+            expect(replica1Checks).toBeGreaterThanOrEqual(2);
+            api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/restart`);
+            api.customHandlers.delete(`GET /v3/sandboxes/${sb.id}`);
+
+            // 7. S23: Blob cpTo preserves real file mtime (NOT 1970)
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-r2-mtime-"));
+            try {
+                const remoteRoot = path.join(tmp, "remote");
+                await fs.mkdir(path.join(remoteRoot, "work"), { recursive: true });
+                broker.realFsRoot = remoteRoot;
+                const localFile = path.join(tmp, "dated.bin");
+                await fs.writeFile(localFile, new Uint8Array(64 * 1024).fill(0x55));
+                const targetMtimeSec = 1_725_000_000;
+                await fs.utimes(localFile, targetMtimeSec, targetMtimeSec);
+                await sb.cpTo(localFile, "/sandbox/work/dated.bin", {
+                    useBlobTransfer: true,
+                    blobThresholdBytes: 1024,
+                });
+                const remoteSt = await fs.stat(path.join(remoteRoot, "work", "dated.bin"));
+                expect(Math.floor(remoteSt.mtimeMs / 1000)).toBe(targetMtimeSec);
+            } finally {
+                broker.realFsRoot = null;
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("covers SandboxFile flush retention & overlapping flush serialization (S25), .dockerignore middle **/ & COPY/ENV escaping (S26, S4), Volume.listFiles pagination (S30), interleaved UTF-8 logs, and additional golden proto bytes (T1)", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+            // 1. S25: flush() failure retains buffered bytes; overlapping flush() + write() + close() sends each chunk once
+            const f1 = await sb.open("/workspace/retry-flush.txt", "w");
+            await f1.write("first");
+            broker.failNextFsWriteWith = {
+                code: grpc.status.UNAVAILABLE,
+                details: "transient write failure",
+            } as grpc.ServiceError;
+            await expect(f1.flush()).rejects.toMatchObject({ code: "unreachable" });
+            await f1.write("-second");
+            await f1.close();
+            expect(textDecoder.decode(await sb.fs.read("/workspace/retry-flush.txt"))).toBe("first-second");
+
+            // Overlapping flush() then write("B") then close() in 'w' and 'a' modes
+            broker.fsWriteDelayMs = 25;
+            try {
+                const fW = await sb.open("/workspace/overlap-w.txt", "w");
+                await fW.write("A");
+                const pFlushW = fW.flush();
+                await fW.write("B");
+                await fW.close();
+                await pFlushW;
+                expect(textDecoder.decode(await sb.fs.read("/workspace/overlap-w.txt"))).toBe("AB");
+
+                const fA = await sb.open("/workspace/overlap-a.txt", "a");
+                await fA.write("A");
+                const pFlushA = fA.flush();
+                await fA.close();
+                await pFlushA;
+                expect(textDecoder.decode(await sb.fs.read("/workspace/overlap-a.txt"))).toBe("A");
+            } finally {
+                broker.fsWriteDelayMs = 0;
+            }
+
+            // 2. S26 & S4: .dockerignore middle **/ matching 0 dirs + ENV & COPY $/glob escaping
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-r2-img-"));
+            try {
+                const ctx = path.join(tmp, "ctx");
+                await fs.mkdir(path.join(ctx, "docs", "sub"), { recursive: true });
+                await fs.mkdir(path.join(ctx, "a", "x", "y"), { recursive: true });
+                await fs.mkdir(path.join(ctx, "node_modules", "pkg"), { recursive: true });
+                await fs.writeFile(
+                    path.join(ctx, ".dockerignore"),
+                    "*.tmp\n**/node_modules\ndocs/**/*.md\na/**/b.txt\n",
+                );
+                await fs.writeFile(path.join(ctx, "root.tmp"), "drop");
+                await fs.writeFile(path.join(ctx, "docs", "keep.tmp"), "keep-because-anchored");
+                await fs.writeFile(path.join(ctx, "docs", "README.md"), "drop-zero-dirs");
+                await fs.writeFile(path.join(ctx, "docs", "sub", "guide.md"), "drop-nested");
+                await fs.writeFile(path.join(ctx, "a", "b.txt"), "drop-a-b");
+                await fs.writeFile(path.join(ctx, "a", "x", "y", "b.txt"), "drop-a-x-y-b");
+                await fs.writeFile(path.join(ctx, "a", "keep.txt"), "keep");
+                await fs.writeFile(path.join(ctx, "node_modules", "pkg", "index.js"), "drop-root-nm");
+
+                const dollarSrc = path.join(tmp, "price$list.txt");
+                const globSrc = path.join(tmp, "a[1].txt");
+                await fs.writeFile(dollarSrc, "prices");
+                await fs.writeFile(globSrc, "glob");
+
+                const img = Image.fromDockerfileText("FROM alpine:3.20", { contextDir: ctx })
+                    .env({ PW: "ab$cd" })
+                    .addLocalFile(dollarSrc, "/opt/d$HOME/a.txt")
+                    .addLocalFile(globSrc, "/opt/b$HOME/");
+
+                const df = img.toDockerfile();
+                expect(df).toContain('ENV PW="ab\\$cd"');
+                expect(df).toContain("COPY .hedra_ctx/f0/file /opt/d\\$HOME/a.txt");
+                expect(df).toContain("COPY .hedra_ctx/f1/ /opt/b\\$HOME/");
+
+                await img.build(client, { pollInterval: 0.01 });
+                const gz = Array.from(api.uploadedBlobs.values()).pop() as Buffer;
+                const names = decodeTarArchive(new Uint8Array(zlib.gunzipSync(gz))).map((e) => e.name);
+                expect(names).not.toContain("root.tmp");
+                expect(names).toContain("docs/keep.tmp");
+                expect(names).not.toContain("docs/README.md");
+                expect(names).not.toContain("docs/sub/guide.md");
+                expect(names).not.toContain("a/b.txt");
+                expect(names).not.toContain("a/x/y/b.txt");
+                expect(names).not.toContain("node_modules/pkg/index.js");
+                expect(names).toContain("a/keep.txt");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+
+            // 3. S30: Volume.listFiles pages via `next` -> `after`, sends `prefix`, and parses `updated_at`
+            const vol = await Volume.create(client, "paged-vol");
+            const seenQueries: string[] = [];
+            api.customHandlers.set("GET /v3/sandboxes/volumes/paged-vol/files", (req, res) => {
+                seenQueries.push(req.query.toString());
+                const after = req.query.get("after");
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                if (!after) {
+                    res.end(
+                        JSON.stringify({
+                            files: [
+                                {
+                                    path: "models/a.bin",
+                                    size_bytes: 10,
+                                    updated_at: "2026-12-09T10:00:00Z",
+                                },
+                            ],
+                            next: "models/a.bin",
+                        }),
+                    );
+                } else {
+                    res.end(
+                        JSON.stringify({
+                            files: [
+                                {
+                                    path: "models/b.bin",
+                                    size_bytes: 20,
+                                    updated_at: "2026-12-09T11:00:00Z",
+                                },
+                            ],
+                            next: null,
+                        }),
+                    );
+                }
+                return true;
+            });
+            const listed = await vol.listFiles(client, { path: "models/" });
+            expect(listed.map((f) => f.path)).toEqual(["models/a.bin", "models/b.bin"]);
+            expect(listed[0].modifiedAt?.toISOString()).toBe("2026-12-09T10:00:00.000Z");
+            expect(seenQueries[0]).toContain("prefix=models%2F");
+            expect(seenQueries[1]).toContain("after=models%2Fa.bin");
+            api.customHandlers.delete("GET /v3/sandboxes/volumes/paged-vol/files");
+
+            // 4. Logs: interleaved stdout/stderr multi-byte UTF-8 uses per-(session, stream) decoders
+            const emojiBytes = textEncoder.encode("🚀");
+            broker.customLogsChunks = [
+                {
+                    data: emojiBytes.subarray(0, 2),
+                    sessionId: "s1",
+                    eof: false,
+                    stream: Stream.STDOUT,
+                },
+                {
+                    data: textEncoder.encode("ERR"),
+                    sessionId: "s1",
+                    eof: false,
+                    stream: Stream.STDERR,
+                },
+                {
+                    data: emojiBytes.subarray(2),
+                    sessionId: "s1",
+                    eof: true,
+                    stream: Stream.STDOUT,
+                },
+            ];
+            const logEvents = [];
+            for await (const ev of sb.stream.logs()) {
+                logEvents.push(ev);
+            }
+            const stdoutText = logEvents
+                .filter((e) => e.stream === "stdout")
+                .map((e) => e.text)
+                .join("");
+            const stderrText = logEvents
+                .filter((e) => e.stream === "stderr")
+                .map((e) => e.text)
+                .join("");
+            expect(stdoutText).toBe("🚀");
+            expect(stderrText).toBe("ERR");
+
+            // 5. T1: Additional golden protobuf wire bytes pinning FsWatchRequest, FsStatRequest, PortClientFrame
+            // FsWatchRequest{path: "/a", recursive: true, filter: [CREATE(1)], timeout_seconds: 30}
+            // field 1 (len 2 "/a"): 0a 02 2f 61 | field 2 (true): 10 01 | field 3 (packed [1]): 1a 01 01 | field 4 (30): 20 1e
+            expect(
+                Buffer.from(
+                    encodeFsWatchRequest({
+                        path: "/a",
+                        recursive: true,
+                        filter: [FsWatchEventType.CREATE],
+                        timeoutSeconds: 30,
+                    }),
+                ).toString("hex"),
+            ).toBe("0a022f6110011a0101201e");
+            // FsStatRequest{path: "/x"} -> 0a 02 2f 78
+            expect(Buffer.from(encodeFsStatRequest({ path: "/x" })).toString("hex")).toBe("0a022f78");
+            // PortClientFrame{open: 8080} -> field 1 varint 8080 (0x1f90 -> 90 3f): 08 90 3f
+            expect(Buffer.from(encodePortClientFrame({ frame: "open", open: 8080 })).toString("hex")).toBe("08903f");
+        });
     });
 });

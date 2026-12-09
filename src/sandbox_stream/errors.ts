@@ -1,3 +1,4 @@
+import { HedraError } from "../errors/HedraError.js";
 import { decodeRpcErrorInfo, decodeRpcStatus } from "./proto.js";
 
 const ERROR_DOMAIN = "sandbox.hedra.dev";
@@ -16,15 +17,23 @@ const GRPC_STATUS_UNIMPLEMENTED = 12;
 const GRPC_STATUS_UNAVAILABLE = 14;
 const GRPC_STATUS_UNAUTHENTICATED = 16;
 
-export class SandboxStreamError extends Error {
+export class SandboxStreamError extends HedraError {
     public readonly code: string;
     public readonly details: Record<string, unknown>;
 
     constructor(code: string, message: string, details?: Record<string, unknown>) {
-        super(message ? `${code}: ${message}` : code);
+        const formatted = message ? `${code}: ${message}` : code;
+        const copiedDetails = details ? { ...details } : {};
+        const httpStatus = typeof copiedDetails.http_status === "number" ? copiedDetails.http_status : undefined;
+        super({
+            message: formatted,
+            statusCode: httpStatus,
+            body: Object.keys(copiedDetails).length > 0 ? copiedDetails : undefined,
+        });
+        this.message = formatted;
         this.name = "SandboxStreamError";
         this.code = code;
-        this.details = details ? { ...details } : {};
+        this.details = copiedDetails;
         Object.setPrototypeOf(this, new.target.prototype);
     }
 }

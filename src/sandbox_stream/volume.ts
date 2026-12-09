@@ -3,16 +3,18 @@
  * over the `/v3/sandboxes/volumes*` endpoints.
  */
 
-import { SandboxStreamError, SandboxUnreachableError } from "./errors.js";
+import { SandboxStreamError } from "./errors.js";
 import {
     apiRequest,
     asRecord,
-    getClientFetch,
+    fetchArrayBufferWithTimeout,
+    fetchWithTimeout,
     getDefaultSandboxClient,
     isSandboxHttpClient,
     parseOptionalDate,
     type SandboxHttpClient,
 } from "./http.js";
+import { assertWithinBufferedCopyLimit } from "./tar.js";
 
 const VOLUME_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 function hasControlChar(value: string): boolean {
@@ -71,8 +73,6 @@ export interface VolumeFileEntry {
 }
 
 export interface VolumeCreateOptions {
-    region?: string;
-    sizeGb?: number;
     storageClass?: string;
     createIfMissing?: boolean;
 }
@@ -399,12 +399,6 @@ export class Volume {
             create_if_missing: options?.createIfMissing ?? false,
             storage_class: options?.storageClass ?? "STANDARD",
         };
-        if (options?.region !== undefined) {
-            payload.region = options.region;
-        }
-        if (options?.sizeGb !== undefined) {
-            payload.size_gb = options.sizeGb;
-        }
 
         try {
             const { data } = await apiRequest(client, "POST", "sandboxes/volumes", { json: payload });
@@ -597,6 +591,7 @@ export class Volume {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
         const sizeBytes = bytes.length;
+        assertWithinBufferedCopyLimit(sizeBytes, `volume upload ${JSON.stringify(cleanPath)}`);
         const sha256 = await computeSha256Hex(bytes);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
@@ -619,22 +614,17 @@ export class Volume {
 
         if (!exists && uploadObj && typeof uploadObj.url === "string" && uploadObj.url) {
             const uploadHeaders = extractStrHeaders(uploadObj.headers);
-            let putResp: Response;
-            try {
-                const bodyBuf = bytes.buffer.slice(
-                    bytes.byteOffset,
-                    bytes.byteOffset + bytes.byteLength,
-                ) as ArrayBuffer;
-                const fetchFn = getClientFetch(client);
-                putResp = await fetchFn(uploadObj.url, {
+            const bodyBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+            const putResp = await fetchWithTimeout(
+                client,
+                uploadObj.url,
+                {
                     method: "PUT",
                     headers: uploadHeaders,
                     body: bodyBuf,
-                });
-            } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                throw new SandboxUnreachableError(`failed to upload volume blob: ${msg}`);
-            }
+                },
+                "volume blob upload",
+            );
             if (putResp.status >= 300) {
                 throw new SandboxStreamError("upload_failed", `volume blob upload refused: HTTP ${putResp.status}`, {
                     http_status: putResp.status,
@@ -668,7 +658,9 @@ export class Volume {
      */
     public async putFile(localPath: string, remotePath: string, options?: VolumePutOptions): Promise<VolumeCommit> {
         const fs = await import("fs/promises");
-        const [st, content] = await Promise.all([fs.stat(localPath), fs.readFile(localPath)]);
+        const st = await fs.stat(localPath);
+        assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`);
+        const content = await fs.readFile(localPath);
         const mode = options?.mode !== undefined ? options.mode : st.mode & 0o777;
         const bytes = new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
         return this.putBytes(remotePath, bytes, { mode, client: options?.client });
@@ -713,21 +705,17 @@ export class Volume {
             throw new SandboxStreamError("internal", "volume download-url response omitted url");
         }
 
-        let resp: Response;
-        try {
-            const fetchFn = getClientFetch(client);
-            resp = await fetchFn(downloadUrl, { method: "GET", headers: downloadHeaders });
-        } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            throw new SandboxUnreachableError(`failed to download volume blob: ${msg}`);
-        }
-        if (resp.status >= 300) {
-            throw new SandboxStreamError("internal", `volume blob download failed: HTTP ${resp.status}`, {
-                http_status: resp.status,
+        const { status: dlStatus, data: bytes } = await fetchArrayBufferWithTimeout(
+            client,
+            downloadUrl,
+            { method: "GET", headers: downloadHeaders },
+            "volume blob download",
+        );
+        if (dlStatus >= 300) {
+            throw new SandboxStreamError("internal", `volume blob download failed: HTTP ${dlStatus}`, {
+                http_status: dlStatus,
             });
         }
-
-        const bytes = new Uint8Array(await resp.arrayBuffer());
         const expectedSha = typeof dlResp.sha256 === "string" ? dlResp.sha256.trim().toLowerCase() : "";
         if (expectedSha) {
             const actualSha = await computeSha256Hex(bytes);

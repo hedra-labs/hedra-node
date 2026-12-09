@@ -4,12 +4,14 @@
  * Provides Modal-style immutable chaining backed by `POST /v3/sandboxes/builds`.
  */
 
-import { SandboxBuildError, SandboxUnreachableError } from "./errors.js";
+import { generateIdempotencyKey } from "../core/idempotency.js";
+import { SandboxBuildError, SandboxStreamError } from "./errors.js";
 import {
     apiRequest,
     asRecord,
-    getClientFetch,
+    fetchWithTimeout,
     getDefaultSandboxClient,
+    isRouteUnavailableError,
     isSandboxHttpClient,
     type SandboxHttpClient,
 } from "./http.js";
@@ -298,6 +300,11 @@ function globToRegex(pattern: string): RegExp {
     let re = "^";
     let i = 0;
     while (i < pattern.length) {
+        if (pattern.startsWith("**/", i)) {
+            re += "(?:.*/)?";
+            i += 3;
+            continue;
+        }
         const ch = pattern[i];
         if (ch === "*") {
             if (pattern[i + 1] === "*") {
@@ -336,10 +343,7 @@ function globToRegex(pattern: string): RegExp {
 }
 
 function patternMatches(relPosix: string, pattern: string): boolean {
-    const normalizedPattern = pattern.replace(/^\*\*\//, "(?:.*/)?");
-    const anchoredRe = normalizedPattern.startsWith("(?:.*/)?")
-        ? new RegExp(`^(?:.*/)?${globToRegex(pattern.slice(3)).source.slice(1)}`)
-        : globToRegex(pattern);
+    const anchoredRe = globToRegex(pattern);
     if (anchoredRe.test(relPosix)) {
         return true;
     }
@@ -633,12 +637,12 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     }
     return new Promise<void>((resolve, reject) => {
         if (signal?.aborted) {
-            reject(signal.reason ?? new Error("aborted"));
+            reject(new SandboxStreamError("cancelled", "image build aborted"));
             return;
         }
         const onAbort = (): void => {
             clearTimeout(timer);
-            reject(signal?.reason ?? new Error("aborted"));
+            reject(new SandboxStreamError("cancelled", "image build aborted"));
         };
         const timer = setTimeout(() => {
             signal?.removeEventListener("abort", onAbort);
@@ -646,6 +650,69 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
         }, ms);
         signal?.addEventListener("abort", onAbort, { once: true });
     });
+}
+
+const DOCKER_COPY_SRC_SPECIAL_RE = /[$*?[\]\\\s]/;
+
+function stagePlanForAddLocalFile(
+    stageIdx: number,
+    basename: string,
+    remotePath: string,
+): { stageArchivePath: string; copyLine: string } {
+    const hasDollar = remotePath.includes("$");
+    const hasSpace = /\s/.test(remotePath);
+    if (hasDollar && hasSpace) {
+        const destRel = remotePath.replace(/^\/+/, "");
+        const stageArchivePath = remotePath.endsWith("/")
+            ? `${STAGING_ROOT}/f${stageIdx}/${destRel}${basename}`
+            : `${STAGING_ROOT}/f${stageIdx}/${destRel}`;
+        return { stageArchivePath, copyLine: `COPY ${STAGING_ROOT}/f${stageIdx}/ /` };
+    }
+    const specialSrc = DOCKER_COPY_SRC_SPECIAL_RE.test(basename);
+    let stageArchivePath: string;
+    let copySrc: string;
+    if (specialSrc) {
+        if (remotePath.endsWith("/")) {
+            stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
+            copySrc = `${STAGING_ROOT}/f${stageIdx}/`;
+        } else {
+            stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/file`;
+            copySrc = stageArchivePath;
+        }
+    } else {
+        stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
+        copySrc = stageArchivePath;
+    }
+    if (hasDollar) {
+        const escapedDest = remotePath.replace(/\\/g, "\\\\").replace(/\$/g, "\\$");
+        return { stageArchivePath, copyLine: `COPY ${copySrc} ${escapedDest}` };
+    }
+    return { stageArchivePath, copyLine: `COPY ${JSON.stringify([copySrc, remotePath])}` };
+}
+
+function stagePlanForAddLocalDir(stageIdx: number, remotePath: string): { stagePrefix: string; copyLine: string } {
+    const hasDollar = remotePath.includes("$");
+    const hasSpace = /\s/.test(remotePath);
+    if (hasDollar && hasSpace) {
+        const destRel = remotePath.replace(/^\/+/, "").replace(/\/+$/, "");
+        const stagePrefix = destRel ? `${STAGING_ROOT}/d${stageIdx}/${destRel}/` : `${STAGING_ROOT}/d${stageIdx}/`;
+        return { stagePrefix, copyLine: `COPY ${STAGING_ROOT}/d${stageIdx}/ /` };
+    }
+    const stagePrefix = `${STAGING_ROOT}/d${stageIdx}/`;
+    if (hasDollar) {
+        const escapedDest = remotePath.replace(/\\/g, "\\\\").replace(/\$/g, "\\$");
+        return { stagePrefix, copyLine: `COPY ${stagePrefix} ${escapedDest}` };
+    }
+    return { stagePrefix, copyLine: `COPY ${JSON.stringify([stagePrefix, remotePath])}` };
+}
+
+function mapBuildRouteError(err: unknown): never {
+    if (err instanceof SandboxStreamError && isRouteUnavailableError(err, ["build", "context"])) {
+        throw new SandboxBuildError("unimplemented", "sandbox image builds are not enabled on this server", {
+            details: err.details,
+        });
+    }
+    throw err;
 }
 
 /**
@@ -912,17 +979,19 @@ export class Image {
         let stageIdx = 0;
         for (const step of this._steps) {
             if (step.kind === "add_local_file") {
+                const plan = stagePlanForAddLocalFile(stageIdx, step.basename, step.remotePath);
                 staged.push({
                     kind: "file",
-                    stagePrefix: `${STAGING_ROOT}/f${stageIdx}/${step.basename}`,
+                    stagePrefix: plan.stageArchivePath,
                     localPath: step.localPath,
                     ignore: [],
                 });
                 stageIdx++;
             } else if (step.kind === "add_local_dir") {
+                const plan = stagePlanForAddLocalDir(stageIdx, step.remotePath);
                 staged.push({
                     kind: "dir",
-                    stagePrefix: `${STAGING_ROOT}/d${stageIdx}/`,
+                    stagePrefix: plan.stagePrefix,
                     localPath: step.localPath,
                     ignore: step.ignore,
                 });
@@ -984,15 +1053,15 @@ export class Image {
                     lines.push(`CMD ${JSON.stringify(step.args)}`);
                     break;
                 case "add_local_file": {
-                    const stageSrc = `${STAGING_ROOT}/f${stageIdx}/${step.basename}`;
+                    const plan = stagePlanForAddLocalFile(stageIdx, step.basename, step.remotePath);
                     stageIdx++;
-                    lines.push(`COPY ${JSON.stringify([stageSrc, step.remotePath])}`);
+                    lines.push(plan.copyLine);
                     break;
                 }
                 case "add_local_dir": {
-                    const stageSrc = `${STAGING_ROOT}/d${stageIdx}/`;
+                    const plan = stagePlanForAddLocalDir(stageIdx, step.remotePath);
                     stageIdx++;
-                    lines.push(`COPY ${JSON.stringify([stageSrc, step.remotePath])}`);
+                    lines.push(plan.copyLine);
                     break;
                 }
             }
@@ -1042,10 +1111,16 @@ export class Image {
         const stagedSources = this.collectStagedSources();
         if (this._contextDir !== undefined || stagedSources.length > 0) {
             const { tarBytes, sha256 } = await packBuildContext(this._contextDir, stagedSources);
-            const { data: ctxRaw } = await apiRequest(client, "POST", "sandboxes/builds/contexts", {
-                json: { sha256, size_bytes: tarBytes.length },
-                abortSignal: options?.signal,
-            });
+            let ctxRaw: unknown;
+            try {
+                const res = await apiRequest(client, "POST", "sandboxes/builds/contexts", {
+                    json: { sha256, size_bytes: tarBytes.length },
+                    abortSignal: options?.signal,
+                });
+                ctxRaw = res.data;
+            } catch (err) {
+                mapBuildRouteError(err);
+            }
             const ctxData = asRecord(ctxRaw);
             contextUri = String(ctxData.context_uri);
             const reused = Boolean(ctxData.reused);
@@ -1061,23 +1136,21 @@ export class Image {
                 }
             }
             if (!reused && uploadUrl) {
-                let putResp: Response;
-                try {
-                    const bodyBuf = tarBytes.buffer.slice(
-                        tarBytes.byteOffset,
-                        tarBytes.byteOffset + tarBytes.byteLength,
-                    ) as ArrayBuffer;
-                    const fetchFn = getClientFetch(client);
-                    putResp = await fetchFn(uploadUrl, {
+                const bodyBuf = tarBytes.buffer.slice(
+                    tarBytes.byteOffset,
+                    tarBytes.byteOffset + tarBytes.byteLength,
+                ) as ArrayBuffer;
+                const putResp = await fetchWithTimeout(
+                    client,
+                    uploadUrl,
+                    {
                         method: "PUT",
                         headers: uploadHeaders,
                         body: bodyBuf,
                         signal: options?.signal,
-                    });
-                } catch (err) {
-                    const msg = err instanceof Error ? err.message : String(err);
-                    throw new SandboxUnreachableError(`failed to upload build context: ${msg}`);
-                }
+                    },
+                    "build context upload",
+                );
                 if (putResp.status >= 300) {
                     throw new SandboxBuildError(
                         "upload_failed",
@@ -1108,10 +1181,18 @@ export class Image {
             buildPayload.target = this._target;
         }
 
-        const { data: createdRaw } = await apiRequest(client, "POST", "sandboxes/builds", {
-            json: buildPayload,
-            abortSignal: options?.signal,
-        });
+        const buildIdempotencyKey = generateIdempotencyKey();
+        let createdRaw: unknown;
+        try {
+            const res = await apiRequest(client, "POST", "sandboxes/builds", {
+                json: buildPayload,
+                headers: { "Idempotency-Key": buildIdempotencyKey },
+                abortSignal: options?.signal,
+            });
+            createdRaw = res.data;
+        } catch (err) {
+            mapBuildRouteError(err);
+        }
         let buildData = asRecord(createdRaw);
         const buildId = String(buildData.id);
         const deadlineMs = timeout !== null ? Date.now() + timeout * 1000 : null;

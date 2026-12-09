@@ -153,22 +153,29 @@ export function parseBrokerTarget(brokerUrl: string, defaultInsecure: boolean): 
     return { target: raw.replace(/\/+$/, ""), insecure: defaultInsecure };
 }
 
-class AsyncMutex {
-    private tail: Promise<void> = Promise.resolve();
-
-    async run<T>(fn: () => Promise<T>): Promise<T> {
-        const prev = this.tail;
-        let release!: () => void;
-        this.tail = new Promise<void>((resolve) => {
-            release = resolve;
-        });
-        await prev;
-        try {
-            return await fn();
-        } finally {
-            release();
-        }
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+        return promise;
     }
+    if (signal.aborted) {
+        return Promise.reject(new SandboxStreamError("cancelled", "session request aborted"));
+    }
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+            reject(new SandboxStreamError("cancelled", "session request aborted"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+            (value) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(value);
+            },
+            (err) => {
+                signal.removeEventListener("abort", onAbort);
+                reject(err);
+            },
+        );
+    });
 }
 
 export function parseSessionCredentials(payload: unknown): SessionCredentials {
@@ -210,12 +217,18 @@ export function createSessionMinter(client: SandboxHttpClient): SessionMinter {
 export interface GetSessionOptions {
     forceRefresh?: boolean;
     staleToken?: string;
+    signal?: AbortSignal;
 }
 
 export interface ActiveSession {
     readonly client: SessionServiceGrpcClient;
     readonly credentials: SessionCredentials;
     readonly metadata: grpc.Metadata;
+}
+
+interface InFlightMint {
+    readonly promise: Promise<SessionCredentials>;
+    readonly generation: number;
 }
 
 /**
@@ -231,8 +244,8 @@ export class SandboxSessionManager {
     private readonly grpcOptions: Record<string, string | number>;
     private readonly clients: Map<string, SessionServiceGrpcClient> = new Map();
     private readonly credentials: Map<string, SessionCredentials> = new Map();
-    private readonly keyLocks: Map<string, AsyncMutex> = new Map();
-    private closed = false;
+    private readonly inFlightMints: Map<string, InFlightMint> = new Map();
+    private closeGeneration = 0;
 
     constructor(mintSession: SessionMinter, options?: SandboxSessionManagerOptions) {
         this.mintSession = mintSession;
@@ -241,6 +254,23 @@ export class SandboxSessionManager {
         this.refreshMarginMs = options?.refreshMarginMs ?? DEFAULT_REFRESH_MARGIN_MS;
         this.clock = options?.clock ?? (() => new Date());
         this.grpcOptions = options?.grpcOptions ? { ...options.grpcOptions } : { ...DEFAULT_GRPC_OPTIONS };
+        // Keep cached session JWTs and internal maps non-enumerable so inspection never leaks tokens.
+        for (const prop of ["mintSession", "clients", "credentials", "inFlightMints"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: false,
+                configurable: true,
+            });
+        }
+    }
+
+    public toJSON(): Record<string, never> {
+        return {};
+    }
+
+    public toString(): string {
+        return "SandboxSessionManager {}";
     }
 
     private keyFor(sandboxId: string, replica: number): string {
@@ -251,16 +281,7 @@ export class SandboxSessionManager {
         return this.clock().getTime() < creds.expiresAt.getTime() - this.refreshMarginMs;
     }
 
-    private lockFor(key: string): AsyncMutex {
-        let lock = this.keyLocks.get(key);
-        if (!lock) {
-            lock = new AsyncMutex();
-            this.keyLocks.set(key, lock);
-        }
-        return lock;
-    }
-
-    private async getOrCreateClient(brokerUrl: string): Promise<SessionServiceGrpcClient> {
+    private async getOrCreateClient(brokerUrl: string, generation: number): Promise<SessionServiceGrpcClient> {
         if (!brokerUrl?.trim()) {
             throw new SandboxStreamError("internal", "the api named no broker for this session");
         }
@@ -274,6 +295,9 @@ export class SandboxSessionManager {
         }
 
         const [g, ClientCtor] = await Promise.all([loadGrpc(), getSessionClientCtor()]);
+        if (this.closeGeneration !== generation) {
+            throw new SandboxStreamError("cancelled", "session manager has been closed");
+        }
         const recheck = this.clients.get(brokerUrl);
         if (recheck) {
             return recheck;
@@ -282,7 +306,7 @@ export class SandboxSessionManager {
             ? g.credentials.createInsecure()
             : g.credentials.createSsl(this.rootCertificates ? Buffer.from(this.rootCertificates) : undefined);
         const grpcClient = new ClientCtor(target, channelCreds, this.grpcOptions);
-        if (this.closed) {
+        if (this.closeGeneration !== generation) {
             try {
                 grpcClient.close();
             } catch {
@@ -295,38 +319,58 @@ export class SandboxSessionManager {
     }
 
     public async getSession(sandboxId: string, replica = 0, options?: GetSessionOptions): Promise<ActiveSession> {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+            throw new SandboxStreamError("cancelled", "session request aborted");
+        }
         const forceRefresh = options?.forceRefresh ?? false;
         const staleToken = options?.staleToken;
         const key = this.keyFor(sandboxId, replica);
+        const generation = this.closeGeneration;
 
         const fast = this.credentials.get(key);
-        if (!forceRefresh && fast && this.isValid(fast)) {
-            const [client, metadata] = await Promise.all([
-                this.getOrCreateClient(fast.brokerUrl),
-                createAuthMetadata(fast.token),
-            ]);
-            return { client, credentials: fast, metadata };
+        if (fast && this.isValid(fast)) {
+            if (!forceRefresh || (staleToken !== undefined && fast.token !== staleToken)) {
+                const [client, metadata] = await raceWithSignal(
+                    Promise.all([this.getOrCreateClient(fast.brokerUrl, generation), createAuthMetadata(fast.token)]),
+                    signal,
+                );
+                return { client, credentials: fast, metadata };
+            }
         }
 
-        const creds = await this.lockFor(key).run(async () => {
-            const cached = this.credentials.get(key);
-            if (cached && this.isValid(cached)) {
-                if (!forceRefresh) {
-                    return cached;
+        let inFlight = this.inFlightMints.get(key);
+        if (!inFlight || inFlight.generation !== generation) {
+            const mintPromise = (async (): Promise<SessionCredentials> => {
+                const minted = await this.mintSession(sandboxId, replica);
+                if (this.closeGeneration === generation) {
+                    this.credentials.set(key, minted);
                 }
-                if (staleToken !== undefined && cached.token !== staleToken) {
-                    return cached;
-                }
-            }
-            const minted = await this.mintSession(sandboxId, replica);
-            this.credentials.set(key, minted);
-            return minted;
-        });
+                return minted;
+            })();
+            const created: InFlightMint = {
+                generation,
+                promise: mintPromise.finally(() => {
+                    if (this.inFlightMints.get(key) === created) {
+                        this.inFlightMints.delete(key);
+                    }
+                }),
+            };
+            // Attach a no-op handler so early caller aborts never produce unhandled rejections.
+            void created.promise.catch(() => {});
+            this.inFlightMints.set(key, created);
+            inFlight = created;
+        }
 
-        const [client, metadata] = await Promise.all([
-            this.getOrCreateClient(creds.brokerUrl),
-            createAuthMetadata(creds.token),
-        ]);
+        const creds = await raceWithSignal(inFlight.promise, signal);
+        if (this.closeGeneration !== generation) {
+            throw new SandboxStreamError("cancelled", "session manager has been closed");
+        }
+
+        const [client, metadata] = await raceWithSignal(
+            Promise.all([this.getOrCreateClient(creds.brokerUrl, generation), createAuthMetadata(creds.token)]),
+            signal,
+        );
         return { client, credentials: creds, metadata };
     }
 
@@ -343,11 +387,11 @@ export class SandboxSessionManager {
     }
 
     public close(): void {
-        this.closed = true;
+        this.closeGeneration++;
         const clients = Array.from(this.clients.values());
         this.clients.clear();
         this.credentials.clear();
-        this.keyLocks.clear();
+        this.inFlightMints.clear();
         for (const client of clients) {
             try {
                 client.close();
@@ -357,6 +401,14 @@ export class SandboxSessionManager {
         }
     }
 }
+
+Object.defineProperty(SandboxSessionManager.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: SandboxSessionManager): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
 
 const clientSessionManagers = new WeakMap<object, SandboxSessionManager>();
 

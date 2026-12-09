@@ -177,6 +177,7 @@ export class SandboxFile {
 
     private writeChunks: Uint8Array[] = [];
     private flushedOnce = false;
+    private flushTail: Promise<void> = Promise.resolve();
 
     constructor(fs: SandboxFilesystem, path: string, mode: FileOpenMode = "r", options?: FileOpenOptions) {
         if (!VALID_OPEN_MODES.has(mode)) {
@@ -269,18 +270,26 @@ export class SandboxFile {
         if (!this.writable) {
             return;
         }
-        if (this.writeChunks.length === 0 && (this.flushedOnce || this.appendMode)) {
-            return;
-        }
-        const pendingCount = this.writeChunks.length;
-        const payload = concatUint8Arrays(this.writeChunks);
-        const useAppend = this.appendMode || this.flushedOnce;
-        await this.fs.write(this._path, payload, {
-            createParents: this.createParents,
-            append: useAppend,
-        });
-        this.writeChunks.splice(0, pendingCount);
-        this.flushedOnce = true;
+        const run = async (): Promise<void> => {
+            if (this._closed) {
+                return;
+            }
+            if (this.writeChunks.length === 0 && (this.flushedOnce || this.appendMode)) {
+                return;
+            }
+            const pendingCount = this.writeChunks.length;
+            const payload = concatUint8Arrays(this.writeChunks);
+            const useAppend = this.appendMode || this.flushedOnce;
+            await this.fs.write(this._path, payload, {
+                createParents: this.createParents,
+                append: useAppend,
+            });
+            this.writeChunks.splice(0, pendingCount);
+            this.flushedOnce = true;
+        };
+        const next = this.flushTail.then(run, run);
+        this.flushTail = next.catch(() => {});
+        return next;
     }
 
     public async close(): Promise<void> {

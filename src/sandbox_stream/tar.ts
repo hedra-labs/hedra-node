@@ -443,14 +443,40 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
     return crypto.createHash("sha256").update(data).digest("hex");
 }
 
+/**
+ * Maximum total uncompressed payload size supported by buffered `cpTo` /
+ * `cpFrom` / `Volume.putFile` transfers (512 MiB). Inputs larger than this are
+ * refused upfront with a clear `invalid_argument` error before reading into
+ * memory.
+ */
+export const MAX_BUFFERED_COPY_BYTES: number = 512 * 1024 * 1024;
+
+export function assertWithinBufferedCopyLimit(
+    sizeBytes: number,
+    label: string,
+    maxBytes: number = MAX_BUFFERED_COPY_BYTES,
+): void {
+    if (sizeBytes > maxBytes) {
+        const limitMiB = Math.round(maxBytes / (1024 * 1024));
+        const actualMiB = (sizeBytes / (1024 * 1024)).toFixed(1);
+        throw new SandboxStreamError(
+            "invalid_argument",
+            `${label} (${actualMiB} MiB) exceeds the ${limitMiB} MiB buffered transfer limit`,
+            { size_bytes: sizeBytes, max_bytes: maxBytes },
+        );
+    }
+}
+
 export async function packLocalPathToTar(
     localPath: string,
     arcname: string,
-    options?: { deterministic?: boolean },
+    options?: { deterministic?: boolean; maxBytes?: number },
 ): Promise<Uint8Array> {
     const fs = await import("fs/promises");
     const path = await import("path");
     const deterministic = options?.deterministic ?? false;
+    const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
+    let totalBytes = 0;
     const entries: TarEntryInput[] = [];
 
     async function walk(fullPath: string, entryArc: string): Promise<void> {
@@ -472,6 +498,8 @@ export async function packLocalPathToTar(
                 await walk(childPath, childArc);
             }
         } else if (st.isFile()) {
+            totalBytes += st.size;
+            assertWithinBufferedCopyLimit(totalBytes, `copy input ${JSON.stringify(fullPath)}`, maxBytes);
             const content = await fs.readFile(fullPath);
             entries.push({
                 name: entryArc,
@@ -597,6 +625,20 @@ export async function resolveLocalCopyTarget(
     }
 }
 
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
+export function assertSafeWindowsPathPart(part: string, relPosix: string): void {
+    if (
+        part.includes("\\") ||
+        part.includes(":") ||
+        WINDOWS_RESERVED_DEVICE_RE.test(part) ||
+        part.endsWith(" ") ||
+        part.endsWith(".")
+    ) {
+        throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
+    }
+}
+
 export async function extractTarToLocal(
     tarBytes: Uint8Array,
     destDir: string,
@@ -615,6 +657,60 @@ export async function extractTarToLocal(
 
     const oNoFollow = fsSync.constants.O_NOFOLLOW ?? 0;
     const openFlags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | oNoFollow;
+
+    function validateParts(relPosix: string): string[] {
+        if (relPosix === ".") {
+            return [];
+        }
+        const parts = relPosix.split("/").filter((p) => p && p !== ".");
+        if (parts.includes("..")) {
+            throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
+        }
+        if (path.sep === "\\") {
+            for (const part of parts) {
+                assertSafeWindowsPathPart(part, relPosix);
+            }
+        }
+        return parts;
+    }
+
+    function checkContainment(root: string, cur: string, relPosix: string): void {
+        const rel = path.relative(root, cur);
+        if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+            throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
+        }
+    }
+
+    async function prevalidatePath(root: string, relPosix: string): Promise<string> {
+        const parts = validateParts(relPosix);
+        let cur = root;
+        for (let i = 0; i < parts.length; i++) {
+            cur = path.join(cur, parts[i]);
+            checkContainment(root, cur, relPosix);
+            if (i < parts.length - 1) {
+                try {
+                    const st = await fs.lstat(cur);
+                    if (!st.isDirectory()) {
+                        throw new SandboxStreamError(
+                            "invalid_argument",
+                            `cannot traverse non-directory ${JSON.stringify(cur)}`,
+                        );
+                    }
+                } catch (err) {
+                    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+                        // Missing intermediate dir will be created during extraction; validate remaining parts statically.
+                        for (let j = i + 1; j < parts.length; j++) {
+                            cur = path.join(cur, parts[j]);
+                            checkContainment(root, cur, relPosix);
+                        }
+                        return cur;
+                    }
+                    throw err;
+                }
+            }
+        }
+        return cur;
+    }
 
     async function replaceNonDir(targetPath: string): Promise<void> {
         try {
@@ -646,27 +742,11 @@ export async function extractTarToLocal(
     }
 
     async function safeJoin(root: string, relPosix: string): Promise<string> {
-        if (relPosix === ".") {
-            return root;
-        }
-        const parts = relPosix.split("/").filter((p) => p && p !== ".");
-        if (parts.includes("..")) {
-            throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
-        }
-        if (path.sep === "\\") {
-            for (const part of parts) {
-                if (part.includes("\\") || part.includes(":")) {
-                    throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
-                }
-            }
-        }
+        const parts = validateParts(relPosix);
         let cur = root;
         for (let i = 0; i < parts.length; i++) {
             cur = path.join(cur, parts[i]);
-            const rel = path.relative(root, cur);
-            if (rel.startsWith("..") || path.isAbsolute(rel)) {
-                throw new SandboxStreamError("invalid_argument", `unsafe archive path ${JSON.stringify(relPosix)}`);
-            }
+            checkContainment(root, cur, relPosix);
             if (i < parts.length - 1) {
                 try {
                     const st = await fs.lstat(cur);
@@ -688,8 +768,27 @@ export async function extractTarToLocal(
         return cur;
     }
 
-    // Pre-validate all member names, types, and hardlink targets before writing anything.
+    // Pre-validate all member names, paths, existing parent directories, target
+    // type conflicts, and hardlink sources before writing anything to disk.
     const validated: Array<{ member: (typeof entries)[number]; local: string; linkLocal?: string }> = [];
+    const plannedRegularFiles = new Set<string>();
+    const plannedNonFiles = new Set<string>();
+    const plannedNonDirs = new Set<string>();
+    const assertNoPlannedNonDirAncestor = (relPosix: string): void => {
+        if (relPosix === ".") {
+            return;
+        }
+        const parts = relPosix.split("/").filter((p) => p && p !== ".");
+        for (let i = 0; i < parts.length - 1; i++) {
+            const ancestor = parts.slice(0, i + 1).join("/");
+            if (plannedNonDirs.has(ancestor)) {
+                throw new SandboxStreamError(
+                    "invalid_argument",
+                    `cannot traverse non-directory ${JSON.stringify(ancestor)}`,
+                );
+            }
+        }
+    };
     for (const member of entries) {
         const local = localTarMemberName(member.name, base, targetName);
         if (local === targetName && member.type !== "file" && member.type !== "dir") {
@@ -698,6 +797,23 @@ export async function extractTarToLocal(
                 `refused ${JSON.stringify(member.name)}: the copy's top is not a file or a directory`,
             );
         }
+        assertNoPlannedNonDirAncestor(local);
+        const resolvedTarget = await prevalidatePath(destRoot, local);
+        // Check existing leaf type conflicts before mutating disk.
+        try {
+            const existing = await fs.lstat(resolvedTarget);
+            if (member.type === "dir" && !existing.isDirectory()) {
+                throw new SandboxStreamError("invalid_argument", `${resolvedTarget} exists and is not a directory`);
+            }
+            if (member.type !== "dir" && existing.isDirectory()) {
+                throw new SandboxStreamError("invalid_argument", `${resolvedTarget} is a directory`);
+            }
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+                throw err;
+            }
+        }
+
         let linkLocal: string | undefined;
         if (member.type === "hardlink") {
             linkLocal = localTarMemberName(member.linkname, base, targetName);
@@ -707,6 +823,46 @@ export async function extractTarToLocal(
                     `refused ${JSON.stringify(member.name)}: a hard link to the copy's top`,
                 );
             }
+            assertNoPlannedNonDirAncestor(linkLocal);
+            const resolvedLinkSrc = await prevalidatePath(destRoot, linkLocal);
+            if (plannedNonFiles.has(linkLocal)) {
+                throw new SandboxStreamError(
+                    "invalid_argument",
+                    `refused ${JSON.stringify(member.name)}: a hard link to a non-regular file`,
+                );
+            }
+            if (!plannedRegularFiles.has(linkLocal)) {
+                try {
+                    const srcSt = await fs.lstat(resolvedLinkSrc);
+                    if (!srcSt.isFile()) {
+                        throw new SandboxStreamError(
+                            "invalid_argument",
+                            `refused ${JSON.stringify(member.name)}: a hard link to a non-regular file`,
+                        );
+                    }
+                } catch (err) {
+                    if (err instanceof SandboxStreamError) {
+                        throw err;
+                    }
+                    throw new SandboxStreamError(
+                        "invalid_argument",
+                        `refused ${JSON.stringify(member.name)}: hard link source ${JSON.stringify(linkLocal)} does not exist`,
+                    );
+                }
+            }
+            plannedRegularFiles.add(local);
+            plannedNonDirs.add(local);
+        } else if (member.type === "file") {
+            plannedRegularFiles.add(local);
+            plannedNonFiles.delete(local);
+            plannedNonDirs.add(local);
+        } else if (member.type === "dir") {
+            plannedNonFiles.add(local);
+            plannedRegularFiles.delete(local);
+        } else {
+            plannedNonFiles.add(local);
+            plannedRegularFiles.delete(local);
+            plannedNonDirs.add(local);
         }
         validated.push({ member, local, linkLocal });
     }

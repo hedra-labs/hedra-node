@@ -1,14 +1,13 @@
 export {
     type ClientSandboxStreamOptions,
+    type GeneratedSandboxesResource,
     HedraClient,
     type ListEnvVarsOptions,
     SandboxesClient,
     type SandboxMetricsOptions,
+    type UnifiedSandboxesClient,
 } from "./client.js";
 export {
-    fromGrpcError,
-    isGrpcAuthError,
-    isGrpcUnimplementedError,
     SandboxBuildError,
     type SandboxBuildErrorOptions,
     SandboxDisconnectedError,
@@ -74,19 +73,12 @@ export {
     type SecretFromNameOptions,
 } from "./secret.js";
 export {
-    type ActiveSession,
     closeSandboxStreams,
-    type GetSessionOptions,
-    SandboxSessionManager,
     type SandboxSessionManagerOptions,
-    type SessionCredentials,
-    type SessionMinter,
-    type SessionServiceGrpcClient,
 } from "./session.js";
 export {
     CommandResult,
     type CpOptions,
-    createSandboxStream,
     type ExecOptions,
     ExecResult,
     type ExecResultInit,

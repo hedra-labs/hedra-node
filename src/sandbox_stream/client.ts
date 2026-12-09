@@ -1,8 +1,7 @@
 import type { BaseClientOptions, BaseRequestOptions } from "../BaseClient.js";
 import { HedraClient as GeneratedHedraClient } from "../Client.js";
 import { HedraEnvironment } from "../environments.js";
-import { SandboxStreamError } from "./errors.js";
-import { apiRequest, asRecord, type SandboxHttpClient } from "./http.js";
+import { apiRequest, asRecord, mapFeatureUnavailableError, type SandboxHttpClient } from "./http.js";
 import {
     Sandbox,
     type SandboxCreateOptions,
@@ -182,17 +181,7 @@ export class SandboxesClient {
             const { data } = await apiRequest(this._client, "GET", "sandboxes/metrics", { params });
             return asRecord(data);
         } catch (err) {
-            if (err instanceof SandboxStreamError) {
-                const status = err.details.http_status;
-                if (status === 404 || status === 405 || status === 501 || err.code === "unimplemented") {
-                    throw new SandboxStreamError(
-                        "unimplemented",
-                        "sandbox metrics are not enabled on this server",
-                        err.details,
-                    );
-                }
-            }
-            throw err;
+            mapFeatureUnavailableError(err, "sandbox metrics");
         }
     }
 }
@@ -204,6 +193,12 @@ Object.defineProperty(SandboxesClient.prototype, Symbol.for("nodejs.util.inspect
     enumerable: false,
     configurable: true,
 });
+
+export type GeneratedSandboxesResource = GeneratedHedraClient extends { readonly sandboxes: infer S }
+    ? S
+    : Record<never, never>;
+
+export type UnifiedSandboxesClient = SandboxesClient & GeneratedSandboxesResource;
 
 export declare namespace HedraClient {
     export type Options = BaseClientOptions;
@@ -217,7 +212,7 @@ export declare namespace HedraClient {
  * `src/Client.ts`.
  */
 export class HedraClient extends GeneratedHedraClient {
-    private _sandboxFacade: SandboxesClient | undefined;
+    private _sandboxFacade: UnifiedSandboxesClient | undefined;
 
     constructor(options: HedraClient.Options = {}) {
         super(
@@ -229,11 +224,36 @@ export class HedraClient extends GeneratedHedraClient {
 
     /**
      * High-level sandbox lifecycle client (`create`, `createIfNotExists`, `get`,
-     * `fromId`, `fromName`, `list`, `resume`, `listSnapshots`, `deleteSnapshot`).
+     * `fromId`, `fromName`, `list`, `resume`, `listSnapshots`, `deleteSnapshot`),
+     * automatically delegating any additional generated `sandboxes` methods when
+     * present on the regenerated `GeneratedHedraClient`.
      */
-    public get sandboxes(): SandboxesClient {
+    public get sandboxes(): UnifiedSandboxesClient {
         if (!this._sandboxFacade) {
-            this._sandboxFacade = new SandboxesClient(this);
+            const facade = new SandboxesClient(this);
+            const protoDesc = Object.getOwnPropertyDescriptor(GeneratedHedraClient.prototype, "sandboxes");
+            if (protoDesc?.get) {
+                let generated: Record<PropertyKey, unknown> | undefined;
+                const getGenerated = (): Record<PropertyKey, unknown> => {
+                    if (!generated) {
+                        generated = protoDesc.get?.call(this) as Record<PropertyKey, unknown>;
+                    }
+                    return generated;
+                };
+                this._sandboxFacade = new Proxy(facade, {
+                    get(target, prop, receiver) {
+                        if (prop in target) {
+                            const val = Reflect.get(target, prop, receiver);
+                            return typeof val === "function" ? val.bind(target) : val;
+                        }
+                        const gen = getGenerated();
+                        const val = Reflect.get(gen, prop, gen);
+                        return typeof val === "function" ? val.bind(gen) : val;
+                    },
+                }) as UnifiedSandboxesClient;
+            } else {
+                this._sandboxFacade = facade as UnifiedSandboxesClient;
+            }
         }
         return this._sandboxFacade;
     }
