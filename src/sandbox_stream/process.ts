@@ -1,0 +1,389 @@
+import type * as grpc from "@grpc/grpc-js";
+import { fromGrpcError, isGrpcAuthError, SandboxStreamError } from "./errors.js";
+import { type ExecClientFrame, type ExecServerFrame, type ExecStart, Stream } from "./proto.js";
+import type { SandboxSessionManager } from "./session.js";
+import { concatUint8Arrays } from "./tar.js";
+
+const STDIN_CHUNK_SIZE = 32 << 10;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+export function normalizeInputBytes(data: Uint8Array | string): Uint8Array {
+    if (typeof data === "string") {
+        return textEncoder.encode(data);
+    }
+    return data;
+}
+
+export function writeGrpcFrame<T>(
+    call: {
+        write(chunk: T): boolean;
+        once(event: string, listener: (...args: any[]) => void): unknown;
+        off?(event: string, listener: (...args: any[]) => void): unknown;
+        removeListener?(event: string, listener: (...args: any[]) => void): unknown;
+    },
+    frame: T,
+): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        let ok: boolean;
+        try {
+            ok = call.write(frame);
+        } catch (err) {
+            reject(fromGrpcError(err));
+            return;
+        }
+        if (ok) {
+            resolve();
+            return;
+        }
+        const remove = (ev: string, fn: (...args: any[]) => void): void => {
+            if (typeof call.off === "function") {
+                call.off(ev, fn);
+            } else if (typeof call.removeListener === "function") {
+                call.removeListener(ev, fn);
+            }
+        };
+        const onDrain = (): void => {
+            cleanup();
+            resolve();
+        };
+        const onError = (err: unknown): void => {
+            cleanup();
+            reject(fromGrpcError(err));
+        };
+        const onClose = (): void => {
+            cleanup();
+            resolve();
+        };
+        const cleanup = (): void => {
+            remove("drain", onDrain);
+            remove("error", onError);
+            remove("close", onClose);
+        };
+        call.once("drain", onDrain);
+        call.once("error", onError);
+        call.once("close", onClose);
+    });
+}
+
+/**
+ * Async chunk stream for a spawned process's `stdout` or `stderr`.
+ */
+export class ProcessStream implements AsyncIterable<Uint8Array> {
+    private readonly buffer: Uint8Array[] = [];
+    private readonly waiters: Array<{
+        resolve: (result: IteratorResult<Uint8Array>) => void;
+        reject: (err: unknown) => void;
+    }> = [];
+    private ended = false;
+    private errorGetter: () => SandboxStreamError | undefined;
+
+    constructor(errorGetter: () => SandboxStreamError | undefined) {
+        this.errorGetter = errorGetter;
+    }
+
+    /** @internal */
+    public push(chunk: Uint8Array): void {
+        if (this.ended || chunk.length === 0) {
+            return;
+        }
+        const waiter = this.waiters.shift();
+        if (waiter) {
+            waiter.resolve({ value: chunk, done: false });
+        } else {
+            this.buffer.push(chunk);
+        }
+    }
+
+    /** @internal */
+    public finish(): void {
+        if (this.ended) {
+            return;
+        }
+        this.ended = true;
+        const err = this.errorGetter();
+        while (this.waiters.length > 0) {
+            const waiter = this.waiters.shift();
+            if (!waiter) {
+                break;
+            }
+            if (err) {
+                waiter.reject(err);
+            } else {
+                waiter.resolve({ value: undefined as unknown as Uint8Array, done: true });
+            }
+        }
+    }
+
+    public [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+        return {
+            next: (): Promise<IteratorResult<Uint8Array>> => {
+                if (this.buffer.length > 0) {
+                    const value = this.buffer.shift() as Uint8Array;
+                    return Promise.resolve({ value, done: false });
+                }
+                if (this.ended) {
+                    const err = this.errorGetter();
+                    if (err) {
+                        return Promise.reject(err);
+                    }
+                    return Promise.resolve({ value: undefined as unknown as Uint8Array, done: true });
+                }
+                return new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+                    this.waiters.push({ resolve, reject });
+                });
+            },
+        };
+    }
+
+    public async read(): Promise<Uint8Array> {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of this) {
+            chunks.push(chunk);
+        }
+        return concatUint8Arrays(chunks);
+    }
+
+    public async text(): Promise<string> {
+        const raw = await this.read();
+        return textDecoder.decode(raw);
+    }
+}
+
+export interface SpawnOptions {
+    env?: Record<string, string>;
+    workdir?: string;
+    timeoutSeconds?: number;
+    secretNames?: readonly string[];
+}
+
+/**
+ * Live detached process handle backed by a `SessionService.Exec` gRPC stream.
+ */
+export class SandboxProcess {
+    private readonly call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
+    private readonly _stdout: ProcessStream;
+    private readonly _stderr: ProcessStream;
+    private stdinClosed = false;
+    private killed = false;
+    private _returncode: number | null = null;
+    private _timedOut = false;
+    private _error: SandboxStreamError | undefined;
+    private readonly donePromise: Promise<void>;
+    private resolveDone!: () => void;
+    private writeTail: Promise<void> = Promise.resolve();
+
+    constructor(call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>) {
+        this.call = call;
+        this._stdout = new ProcessStream(() => (this.killed ? undefined : this._error));
+        this._stderr = new ProcessStream(() => (this.killed ? undefined : this._error));
+        this.donePromise = new Promise<void>((resolve) => {
+            this.resolveDone = resolve;
+        });
+
+        let finalized = false;
+        const finalize = (): void => {
+            if (finalized) {
+                return;
+            }
+            finalized = true;
+            if (this._returncode === null && (this.killed || !this._error)) {
+                this._returncode = this.killed ? -9 : -1;
+            }
+            this._stdout.finish();
+            this._stderr.finish();
+            this.resolveDone();
+        };
+
+        this.call.on("data", (frame: ExecServerFrame) => {
+            if (frame.frame === "data") {
+                if (frame.data.chunk.length === 0) {
+                    return;
+                }
+                if (frame.data.stream === Stream.STDERR) {
+                    this._stderr.push(frame.data.chunk);
+                } else {
+                    this._stdout.push(frame.data.chunk);
+                }
+            } else if (frame.frame === "exitCode") {
+                this._returncode = frame.exitCode;
+                this._timedOut = Boolean(frame.exitTimedOut);
+            }
+        });
+
+        this.call.on("error", (err: unknown) => {
+            if (!this.killed) {
+                this._error = fromGrpcError(err);
+            }
+            finalize();
+        });
+
+        this.call.on("end", () => {
+            finalize();
+        });
+    }
+
+    public static async start(
+        manager: SandboxSessionManager,
+        sandboxId: string,
+        argv: readonly string[],
+        replica = 0,
+        options?: SpawnOptions,
+    ): Promise<SandboxProcess> {
+        const start: ExecStart = {
+            argv: [...argv],
+            tty: false,
+            env: options?.env ? { ...options.env } : {},
+        };
+        if (options?.workdir) {
+            start.workdir = options.workdir;
+        }
+        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
+            start.timeoutSeconds = options.timeoutSeconds;
+        }
+        if (options?.secretNames && options.secretNames.length > 0) {
+            start.secretNames = [...options.secretNames];
+        }
+        const startFrame: ExecClientFrame = { frame: "start", start };
+
+        let staleToken: string | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const session = await manager.getSession(sandboxId, replica, {
+                forceRefresh: attempt > 0,
+                staleToken,
+            });
+            const call = session.client.Exec(session.metadata);
+            let earlyError: unknown;
+            const onEarlyErr = (err: unknown): void => {
+                earlyError = err;
+            };
+            call.on("error", onEarlyErr);
+            try {
+                await writeGrpcFrame(call, startFrame);
+                if (earlyError !== undefined) {
+                    throw earlyError;
+                }
+                call.removeListener("error", onEarlyErr);
+                return new SandboxProcess(call);
+            } catch (err) {
+                call.removeListener("error", onEarlyErr);
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+                if (attempt === 0 && isGrpcAuthError(err)) {
+                    manager.invalidate(sandboxId, replica, session.credentials.token);
+                    staleToken = session.credentials.token;
+                    continue;
+                }
+                throw fromGrpcError(err);
+            }
+        }
+        throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+    }
+
+    public get stdout(): ProcessStream {
+        return this._stdout;
+    }
+
+    public get stderr(): ProcessStream {
+        return this._stderr;
+    }
+
+    public get returncode(): number | null {
+        return this._returncode;
+    }
+
+    public get exitCode(): number | null {
+        return this._returncode;
+    }
+
+    public get timedOut(): boolean {
+        return this._timedOut;
+    }
+
+    public poll(): number | null {
+        return this._returncode;
+    }
+
+    public async writeStdin(data: Uint8Array | string): Promise<void> {
+        const raw = normalizeInputBytes(data);
+        if (raw.length === 0) {
+            return;
+        }
+        const run = async (): Promise<void> => {
+            if (this.stdinClosed) {
+                throw new SandboxStreamError("failed_precondition", "process stdin is already closed");
+            }
+            for (let offset = 0; offset < raw.length; offset += STDIN_CHUNK_SIZE) {
+                const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
+                await writeGrpcFrame(this.call, { frame: "stdin", stdin: slice });
+            }
+        };
+        const next = this.writeTail.then(run, run);
+        this.writeTail = next.catch(() => {});
+        return next;
+    }
+
+    public async closeStdin(): Promise<void> {
+        const run = async (): Promise<void> => {
+            if (this.stdinClosed) {
+                return;
+            }
+            this.stdinClosed = true;
+            try {
+                await writeGrpcFrame(this.call, { frame: "stdinEof", stdinEof: true });
+                this.call.end();
+            } catch {
+                // Stream may already be closed.
+            }
+        };
+        const next = this.writeTail.then(run, run);
+        this.writeTail = next.catch(() => {});
+        return next;
+    }
+
+    public async wait(timeoutMs?: number): Promise<number> {
+        if (timeoutMs !== undefined) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    this.donePromise,
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => {
+                            reject(new SandboxStreamError("timeout", `process wait timed out after ${timeoutMs}ms`));
+                        }, timeoutMs);
+                    }),
+                ]);
+            } finally {
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                }
+            }
+        } else {
+            await this.donePromise;
+        }
+
+        if (this._error && !this.killed) {
+            throw this._error;
+        }
+        return this._returncode !== null ? this._returncode : -1;
+    }
+
+    public async kill(): Promise<void> {
+        this.killed = true;
+        this.stdinClosed = true;
+        try {
+            this.call.cancel();
+        } catch {
+            // ignore
+        }
+        if (this._returncode === null) {
+            this._returncode = -9;
+        }
+        this._stdout.finish();
+        this._stderr.finish();
+        this.resolveDone();
+    }
+}

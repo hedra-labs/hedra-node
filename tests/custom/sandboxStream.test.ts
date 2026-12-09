@@ -1,0 +1,1946 @@
+import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as http from "node:http";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as zlib from "node:zlib";
+import * as grpc from "@grpc/grpc-js";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+    closeSandboxStreams,
+    createSandboxStream,
+    createSessionServiceDefinition,
+    decodeExecClientFrame,
+    decodeExecServerFrame,
+    decodeFsFileInfo,
+    decodeFsListRequest,
+    decodeFsMkdirRequest,
+    decodeFsReadRequest,
+    decodeFsRemoveRequest,
+    decodeFsRenameRequest,
+    decodeFsStatRequest,
+    decodeFsWatchEvent,
+    decodeFsWatchRequest,
+    decodeFsWriteChunk,
+    decodePortClientFrame,
+    decodePortServerFrame,
+    decodeRpcErrorInfo,
+    decodeRpcStatus,
+    type ExecClientFrame,
+    type ExecServerFrame,
+    encodeExecClientFrame,
+    encodeExecServerFrame,
+    encodeFsFileInfo,
+    encodeFsListRequest,
+    encodeFsMkdirRequest,
+    encodeFsReadRequest,
+    encodeFsRemoveRequest,
+    encodeFsRenameRequest,
+    encodeFsStatRequest,
+    encodeFsWatchEvent,
+    encodeFsWatchRequest,
+    encodeFsWriteChunk,
+    encodePortClientFrame,
+    encodePortServerFrame,
+    encodeRpcErrorInfo,
+    encodeRpcStatus,
+    FsFileType,
+    type FsListChunk,
+    type FsListRequest,
+    type FsMkdirRequest,
+    type FsMkdirResponse,
+    type FsReadChunk,
+    type FsReadRequest,
+    type FsRemoveRequest,
+    type FsRemoveResponse,
+    type FsRenameRequest,
+    type FsRenameResponse,
+    type FsStatRequest,
+    type FsStatResponse,
+    type FsWatchEventProto,
+    FsWatchEventType,
+    type FsWatchRequest,
+    type FsWriteChunk,
+    type FsWriteResponse,
+    fromGrpcError,
+    HedraClient,
+    Image,
+    normalizeGpuShape,
+    normalizeVolumes,
+    type PortClientFrame,
+    type PortServerFrame,
+    Sandbox,
+    SandboxDisconnectedError,
+    SandboxSessionManager,
+    type SandboxStream,
+    Stream,
+} from "../../src/index.js";
+import { decodeTarArchive, encodeTarArchive } from "../../src/sandbox_stream/tar.js";
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+// ------------------------------------------------------------------ Helpers
+
+function makeErrorInfoStatus(reason: string, domain: string, metadata: Record<string, string>): Buffer {
+    const infoBytes = encodeRpcErrorInfo({ reason, domain, metadata });
+    const statusBytes = encodeRpcStatus({
+        code: grpc.status.UNAVAILABLE,
+        message: "disconnected",
+        details: [{ typeUrl: "type.googleapis.com/google.rpc.ErrorInfo", value: infoBytes }],
+    });
+    return Buffer.from(statusBytes);
+}
+
+interface MockFsEntry {
+    type: "file" | "dir" | "symlink";
+    data?: Uint8Array;
+    mode: number;
+    mtime: number;
+    symlinkTarget?: string;
+}
+
+interface RecordedExecCall {
+    token: string;
+    argv: string[];
+    tty: boolean;
+    env: Record<string, string>;
+    rows: number;
+    cols: number;
+    workdir?: string;
+    timeoutSeconds?: number;
+    secretNames?: string[];
+    stdin: Uint8Array;
+    resizes: Array<{ rows: number; cols: number }>;
+}
+
+class MockSessionBroker {
+    public server: grpc.Server;
+    public address = "";
+    public validTokens = new Set<string>(["tok-valid", "tok-refreshed"]);
+    public failNextExecWith: grpc.ServiceError | null = null;
+    public unimplementedRename = false;
+    public recordedExecs: RecordedExecCall[] = [];
+    public fsStore = new Map<string, MockFsEntry>();
+    public portForwardEchoPrefix = "echo:";
+    public realFsRoot: string | null = null;
+
+    constructor() {
+        this.server = new grpc.Server();
+        this.reset();
+    }
+
+    public reset(): void {
+        this.validTokens = new Set<string>(["tok-valid", "tok-refreshed"]);
+        this.failNextExecWith = null;
+        this.unimplementedRename = false;
+        this.recordedExecs = [];
+        this.fsStore.clear();
+        this.fsStore.set("/", { type: "dir", mode: 0o755, mtime: 1_700_000_000 });
+        this.fsStore.set("/workspace", { type: "dir", mode: 0o755, mtime: 1_700_000_000 });
+        this.realFsRoot = null;
+    }
+
+    private checkAuth(metadata: grpc.Metadata): { ok: true; token: string } | { ok: false; err: grpc.ServiceError } {
+        const auth = metadata.get("authorization");
+        const header = typeof auth[0] === "string" ? auth[0] : "";
+        const token = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+        if (!token || !this.validTokens.has(token)) {
+            const err = Object.assign(new Error("invalid session token"), {
+                code: grpc.status.UNAUTHENTICATED,
+                details: "invalid session token",
+                metadata: new grpc.Metadata(),
+            }) as grpc.ServiceError;
+            return { ok: false, err };
+        }
+        return { ok: true, token };
+    }
+
+    private toFileInfo(p: string, entry: MockFsEntry) {
+        const name = p === "/" ? "/" : p.slice(p.lastIndexOf("/") + 1);
+        return {
+            path: p,
+            name,
+            type:
+                entry.type === "file"
+                    ? FsFileType.FILE
+                    : entry.type === "dir"
+                      ? FsFileType.DIRECTORY
+                      : FsFileType.SYMLINK,
+            size: entry.data?.length ?? 0,
+            mode: entry.mode,
+            modifiedTime: { seconds: entry.mtime, nanos: 0 },
+            symlinkTarget: entry.symlinkTarget ?? "",
+        };
+    }
+
+    public async start(): Promise<string> {
+        const def = createSessionServiceDefinition();
+        this.server.addService(def as unknown as grpc.ServiceDefinition, {
+            Exec: (call: grpc.ServerDuplexStream<ExecClientFrame, ExecServerFrame>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                if (this.failNextExecWith) {
+                    const err = this.failNextExecWith;
+                    this.failNextExecWith = null;
+                    call.emit("error", err);
+                    return;
+                }
+
+                let started: RecordedExecCall | null = null;
+                const stdinChunks: Uint8Array[] = [];
+                let finished = false;
+
+                const runCommand = async (): Promise<void> => {
+                    if (finished || !started) {
+                        return;
+                    }
+                    finished = true;
+                    started.stdin = Buffer.concat(stdinChunks);
+                    const argv = started.argv;
+
+                    // Special case: true probe
+                    if (argv.length === 1 && argv[0] === "true") {
+                        call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                        call.end();
+                        return;
+                    }
+
+                    // Special case: mv fallback for FsRename
+                    if (argv[0] === "mv" && argv[1] === "--" && argv.length === 4) {
+                        const oldP = argv[2];
+                        const newP = argv[3];
+                        const entry = this.fsStore.get(oldP);
+                        if (!entry) {
+                            call.write({
+                                frame: "data",
+                                data: {
+                                    stream: Stream.STDERR,
+                                    chunk: textEncoder.encode("mv: No such file or directory\n"),
+                                },
+                            });
+                            call.write({ frame: "exitCode", exitCode: 1, exitTimedOut: false });
+                            call.end();
+                            return;
+                        }
+                        this.fsStore.delete(oldP);
+                        this.fsStore.set(newP, entry);
+                        call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                        call.end();
+                        return;
+                    }
+
+                    // Special case: cpTo / cpFrom / blob transfer sh -c scripts executed in realFsRoot
+                    if (argv[0] === "sh" && argv[1] === "-c" && this.realFsRoot) {
+                        const script = argv[2];
+                        const scriptArgs = argv.slice(3);
+                        // Remap remote paths starting with /sandbox to realFsRoot
+                        const mappedArgs = scriptArgs.map((a) =>
+                            a.startsWith("/sandbox")
+                                ? path.join(this.realFsRoot as string, a.slice("/sandbox".length))
+                                : a,
+                        );
+                        const child = execFile("sh", ["-c", script, ...mappedArgs], {
+                            env: { ...process.env, ...started.env },
+                            encoding: "buffer",
+                            maxBuffer: 20 * 1024 * 1024,
+                        });
+                        child.stdout?.on("data", (chunk: Buffer) => {
+                            call.write({
+                                frame: "data",
+                                data: { stream: Stream.STDOUT, chunk: new Uint8Array(chunk) },
+                            });
+                        });
+                        child.stderr?.on("data", (chunk: Buffer) => {
+                            call.write({
+                                frame: "data",
+                                data: { stream: Stream.STDERR, chunk: new Uint8Array(chunk) },
+                            });
+                        });
+                        if (started.stdin.length > 0) {
+                            child.stdin?.write(started.stdin);
+                        }
+                        child.stdin?.end();
+                        child.on("close", (code) => {
+                            call.write({ frame: "exitCode", exitCode: code ?? 0, exitTimedOut: false });
+                            call.end();
+                        });
+                        return;
+                    }
+
+                    // Special case: timeout simulation
+                    if (argv[0] === "sleep-timeout") {
+                        call.write({
+                            frame: "data",
+                            data: { stream: Stream.STDOUT, chunk: textEncoder.encode("partial\n") },
+                        });
+                        call.write({ frame: "exitCode", exitCode: 124, exitTimedOut: true });
+                        call.end();
+                        return;
+                    }
+
+                    // Special case: cat / echo stdin
+                    if (argv[0] === "cat") {
+                        if (started.stdin.length > 0) {
+                            call.write({
+                                frame: "data",
+                                data: { stream: Stream.STDOUT, chunk: started.stdin },
+                            });
+                        }
+                        call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                        call.end();
+                        return;
+                    }
+
+                    // Special case: cpFrom corrupt totals test
+                    if (argv[0] === "sh" && argv[1] === "-c" && argv[2].includes("[hedra-cp] totals")) {
+                        const tarData = encodeTarArchive([
+                            {
+                                name: "hello.txt",
+                                type: "file",
+                                mode: 0o644,
+                                mtime: 1_700_000_000,
+                                data: textEncoder.encode("hello from tar"),
+                            },
+                        ]);
+                        const gz = zlib.gzipSync(tarData);
+                        call.write({
+                            frame: "data",
+                            data: { stream: Stream.STDERR, chunk: textEncoder.encode("[hedra-cp] totals\n") },
+                        });
+                        call.write({
+                            frame: "data",
+                            data: { stream: Stream.STDOUT, chunk: new Uint8Array(gz) },
+                        });
+                        call.write({
+                            frame: "data",
+                            data: {
+                                stream: Stream.STDERR,
+                                chunk: textEncoder.encode(`Total bytes written: ${tarData.length} (1KiB)\n`),
+                            },
+                        });
+                        call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                        call.end();
+                        return;
+                    }
+
+                    // Default echo handler returning metadata about the invocation
+                    const payload = JSON.stringify({
+                        argv: started.argv,
+                        tty: started.tty,
+                        env: started.env,
+                        rows: started.rows,
+                        cols: started.cols,
+                        workdir: started.workdir,
+                        timeoutSeconds: started.timeoutSeconds,
+                        secretNames: started.secretNames,
+                        stdinText: textDecoder.decode(started.stdin),
+                        resizes: started.resizes,
+                    });
+                    call.write({
+                        frame: "data",
+                        data: { stream: Stream.STDOUT, chunk: textEncoder.encode(payload) },
+                    });
+                    call.write({
+                        frame: "data",
+                        data: { stream: Stream.STDERR, chunk: textEncoder.encode("stderr-line\n") },
+                    });
+                    call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                    call.end();
+                };
+
+                // Special streaming mode for realFsRoot cpTo (where stdout probe must fire BEFORE stdin arrives!)
+                let liveChild: ReturnType<typeof execFile> | null = null;
+
+                call.on("data", (frame: ExecClientFrame) => {
+                    if (frame.frame === "start") {
+                        started = {
+                            token: auth.token,
+                            argv: [...frame.start.argv],
+                            tty: Boolean(frame.start.tty),
+                            env: { ...(frame.start.env ?? {}) },
+                            rows: frame.start.rows ?? 0,
+                            cols: frame.start.cols ?? 0,
+                            workdir: frame.start.workdir,
+                            timeoutSeconds: frame.start.timeoutSeconds,
+                            secretNames: frame.start.secretNames,
+                            stdin: new Uint8Array(0),
+                            resizes: [],
+                        };
+                        this.recordedExecs.push(started);
+
+                        // Interactive sh -c for cpTo/cpFrom against realFsRoot needs live stdio piping
+                        if (started.argv[0] === "sh" && started.argv[1] === "-c" && this.realFsRoot) {
+                            const script = started.argv[2];
+                            const mappedArgs = started.argv
+                                .slice(3)
+                                .map((a) =>
+                                    a.startsWith("/sandbox")
+                                        ? path.join(this.realFsRoot as string, a.slice("/sandbox".length))
+                                        : a,
+                                );
+                            liveChild = execFile("sh", ["-c", script, ...mappedArgs], {
+                                env: { ...process.env, ...started.env },
+                                encoding: "buffer",
+                                maxBuffer: 20 * 1024 * 1024,
+                            });
+                            liveChild.stdout?.on("data", (chunk: Buffer) => {
+                                call.write({
+                                    frame: "data",
+                                    data: { stream: Stream.STDOUT, chunk: new Uint8Array(chunk) },
+                                });
+                            });
+                            liveChild.stderr?.on("data", (chunk: Buffer) => {
+                                call.write({
+                                    frame: "data",
+                                    data: { stream: Stream.STDERR, chunk: new Uint8Array(chunk) },
+                                });
+                            });
+                            liveChild.on("close", (code) => {
+                                finished = true;
+                                call.write({ frame: "exitCode", exitCode: code ?? 0, exitTimedOut: false });
+                                call.end();
+                            });
+                            return;
+                        }
+
+                        // Interactive process for spawn/tty streaming echo
+                        if (started.argv[0] === "interactive-echo") {
+                            call.write({
+                                frame: "data",
+                                data: { stream: Stream.STDOUT, chunk: textEncoder.encode("ready\n") },
+                            });
+                            return;
+                        }
+                        if (started.argv[0] === "hang-forever") {
+                            call.write({
+                                frame: "data",
+                                data: { stream: Stream.STDOUT, chunk: textEncoder.encode("started\n") },
+                            });
+                            return;
+                        }
+                    } else if (frame.frame === "stdin") {
+                        if (liveChild) {
+                            liveChild.stdin?.write(frame.stdin);
+                        } else if (started?.argv[0] === "interactive-echo") {
+                            call.write({
+                                frame: "data",
+                                data: {
+                                    stream: Stream.STDOUT,
+                                    chunk: textEncoder.encode(`got:${textDecoder.decode(frame.stdin)}`),
+                                },
+                            });
+                        } else {
+                            stdinChunks.push(frame.stdin);
+                        }
+                    } else if (frame.frame === "resize") {
+                        started?.resizes.push(frame.resize);
+                        if (started?.argv[0] === "interactive-echo") {
+                            call.write({
+                                frame: "data",
+                                data: {
+                                    stream: Stream.STDOUT,
+                                    chunk: textEncoder.encode(`resized:${frame.resize.rows}x${frame.resize.cols}\n`),
+                                },
+                            });
+                        }
+                    } else if (frame.frame === "stdinEof") {
+                        if (liveChild) {
+                            liveChild.stdin?.end();
+                        } else if (started?.argv[0] === "interactive-echo") {
+                            call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                            call.end();
+                        } else {
+                            void runCommand();
+                        }
+                    }
+                });
+
+                call.on("end", () => {
+                    if (liveChild) {
+                        liveChild.stdin?.end();
+                    } else if (started?.argv[0] !== "hang-forever" && started?.argv[0] !== "interactive-echo") {
+                        void runCommand();
+                    }
+                });
+
+                call.on("cancelled", () => {
+                    if (liveChild) {
+                        liveChild.kill();
+                    }
+                });
+            },
+
+            PortForward: (call: grpc.ServerDuplexStream<PortClientFrame, PortServerFrame>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                let openedPort = 0;
+                call.on("data", (frame: PortClientFrame) => {
+                    if (frame.frame === "open") {
+                        openedPort = frame.open;
+                    } else if (frame.frame === "data") {
+                        const text = textDecoder.decode(frame.data);
+                        call.write({
+                            frame: "data",
+                            data: textEncoder.encode(`${this.portForwardEchoPrefix}${openedPort}:${text}`),
+                        });
+                    } else if (frame.frame === "eof") {
+                        call.write({ frame: "eof", eof: true });
+                        call.end();
+                    }
+                });
+            },
+
+            FsStat: (
+                call: grpc.ServerUnaryCall<FsStatRequest, FsStatResponse>,
+                cb: grpc.sendUnaryData<FsStatResponse>,
+            ) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    cb(auth.err);
+                    return;
+                }
+                const entry = this.fsStore.get(call.request.path);
+                if (!entry) {
+                    cb({ code: grpc.status.NOT_FOUND, message: "not found" } as grpc.ServiceError);
+                    return;
+                }
+                cb(null, { info: this.toFileInfo(call.request.path, entry) });
+            },
+
+            FsList: (call: grpc.ServerWritableStream<FsListRequest, FsListChunk>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                const root = call.request.path.replace(/\/+$/, "") || "/";
+                const prefix = root === "/" ? "/" : `${root}/`;
+                const items = [];
+                for (const [p, entry] of Array.from(this.fsStore.entries()).sort(([a], [b]) =>
+                    a < b ? -1 : a > b ? 1 : 0,
+                )) {
+                    if (p === root || !p.startsWith(prefix)) {
+                        continue;
+                    }
+                    const rel = p.slice(prefix.length);
+                    if (!call.request.recursive && rel.includes("/")) {
+                        continue;
+                    }
+                    items.push(this.toFileInfo(p, entry));
+                    if (call.request.maxEntries && items.length >= call.request.maxEntries) {
+                        break;
+                    }
+                }
+                call.write({ entries: items });
+                call.end();
+            },
+
+            FsRead: (call: grpc.ServerWritableStream<FsReadRequest, FsReadChunk>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                const entry = this.fsStore.get(call.request.path);
+                if (!entry || entry.type !== "file") {
+                    call.emit("error", { code: grpc.status.NOT_FOUND, message: "file not found" });
+                    return;
+                }
+                const full = entry.data ?? new Uint8Array(0);
+                const start = Math.min(call.request.offset ?? 0, full.length);
+                const end =
+                    call.request.length && call.request.length > 0
+                        ? Math.min(start + call.request.length, full.length)
+                        : full.length;
+                const slice = full.subarray(start, end);
+                if (slice.length > 0) {
+                    call.write({ data: slice, offset: start, totalSize: full.length });
+                }
+                call.end();
+            },
+
+            FsWrite: (
+                call: grpc.ServerReadableStream<FsWriteChunk, FsWriteResponse>,
+                cb: grpc.sendUnaryData<FsWriteResponse>,
+            ) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    cb(auth.err);
+                    return;
+                }
+                let header: { path: string; append?: boolean; mode?: number } | null = null;
+                const chunks: Uint8Array[] = [];
+                call.on("data", (chunk: FsWriteChunk) => {
+                    if (chunk.frame === "header") {
+                        header = chunk.header;
+                    } else if (chunk.frame === "data") {
+                        chunks.push(chunk.data);
+                    }
+                });
+                call.on("end", () => {
+                    if (!header) {
+                        cb({ code: grpc.status.INVALID_ARGUMENT, message: "missing header" } as grpc.ServiceError);
+                        return;
+                    }
+                    const incoming = Buffer.concat(chunks);
+                    const existing = this.fsStore.get(header.path);
+                    const finalData =
+                        header.append && existing?.data
+                            ? new Uint8Array(Buffer.concat([existing.data, incoming]))
+                            : new Uint8Array(incoming);
+                    const entry: MockFsEntry = {
+                        type: "file",
+                        data: finalData,
+                        mode: header.mode || 0o644,
+                        mtime: 1_700_000_000,
+                    };
+                    this.fsStore.set(header.path, entry);
+                    cb(null, {
+                        bytesWritten: incoming.length,
+                        info: this.toFileInfo(header.path, entry),
+                    });
+                });
+            },
+
+            FsMkdir: (
+                call: grpc.ServerUnaryCall<FsMkdirRequest, FsMkdirResponse>,
+                cb: grpc.sendUnaryData<FsMkdirResponse>,
+            ) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    cb(auth.err);
+                    return;
+                }
+                const entry: MockFsEntry = {
+                    type: "dir",
+                    mode: call.request.mode || 0o755,
+                    mtime: 1_700_000_000,
+                };
+                this.fsStore.set(call.request.path, entry);
+                cb(null, { info: this.toFileInfo(call.request.path, entry) });
+            },
+
+            FsRemove: (
+                call: grpc.ServerUnaryCall<FsRemoveRequest, FsRemoveResponse>,
+                cb: grpc.sendUnaryData<FsRemoveResponse>,
+            ) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    cb(auth.err);
+                    return;
+                }
+                const target = call.request.path;
+                if (!this.fsStore.has(target)) {
+                    cb({ code: grpc.status.NOT_FOUND, message: "not found" } as grpc.ServiceError);
+                    return;
+                }
+                this.fsStore.delete(target);
+                if (call.request.recursive) {
+                    const prefix = `${target.replace(/\/+$/, "")}/`;
+                    for (const key of Array.from(this.fsStore.keys())) {
+                        if (key.startsWith(prefix)) {
+                            this.fsStore.delete(key);
+                        }
+                    }
+                }
+                cb(null, {});
+            },
+
+            FsRename: (
+                call: grpc.ServerUnaryCall<FsRenameRequest, FsRenameResponse>,
+                cb: grpc.sendUnaryData<FsRenameResponse>,
+            ) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    cb(auth.err);
+                    return;
+                }
+                if (this.unimplementedRename) {
+                    cb({
+                        code: grpc.status.UNIMPLEMENTED,
+                        message: "FsRename not implemented",
+                    } as grpc.ServiceError);
+                    return;
+                }
+                const entry = this.fsStore.get(call.request.oldPath);
+                if (!entry) {
+                    cb({ code: grpc.status.NOT_FOUND, message: "not found" } as grpc.ServiceError);
+                    return;
+                }
+                this.fsStore.delete(call.request.oldPath);
+                this.fsStore.set(call.request.newPath, entry);
+                cb(null, { info: this.toFileInfo(call.request.newPath, entry) });
+            },
+
+            FsWatch: (call: grpc.ServerWritableStream<FsWatchRequest, FsWatchEventProto>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                call.write({
+                    type: FsWatchEventType.CREATE,
+                    paths: [`${call.request.path}/a.txt`],
+                    at: { seconds: 1_700_000_000, nanos: 0 },
+                });
+                call.write({
+                    type: FsWatchEventType.MODIFY,
+                    paths: [`${call.request.path}/a.txt`],
+                    at: { seconds: 1_700_000_001, nanos: 0 },
+                });
+                call.end();
+            },
+        });
+
+        await new Promise<void>((resolve, reject) => {
+            this.server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, port) => {
+                if (err) {
+                    reject(err);
+                } else {
+                    this.address = `http://127.0.0.1:${port}`;
+                    resolve();
+                }
+            });
+        });
+        return this.address;
+    }
+
+    public async stop(): Promise<void> {
+        await new Promise<void>((resolve) => {
+            this.server.tryShutdown(() => resolve());
+        });
+    }
+}
+
+interface HttpRequestRecord {
+    method: string;
+    path: string;
+    query: URLSearchParams;
+    headers: http.IncomingHttpHeaders;
+    body: unknown;
+}
+
+class MockControlPlane {
+    public server: http.Server;
+    public baseUrl = "";
+    public brokerUrl = "";
+    public requests: HttpRequestRecord[] = [];
+    public uploadedBlobs = new Map<string, Buffer>();
+    public customHandlers = new Map<string, (req: HttpRequestRecord, res: http.ServerResponse) => boolean>();
+    public sandboxes = new Map<string, Record<string, unknown>>();
+    public tunnelsBySandbox = new Map<string, Map<number, Record<string, unknown>>>();
+    public snapshots = new Map<string, Record<string, unknown>>();
+    public builds = new Map<string, { polls: number; record: Record<string, unknown> }>();
+    public sessionMintCount = 0;
+    public nextSessionToken = "tok-valid";
+    public transfersEnabled = true;
+    public reuseBuildContext = false;
+
+    constructor() {
+        this.server = http.createServer((req, res) => {
+            void this.handle(req, res);
+        });
+    }
+
+    public reset(): void {
+        this.requests = [];
+        this.uploadedBlobs.clear();
+        this.customHandlers.clear();
+        this.sandboxes.clear();
+        this.tunnelsBySandbox.clear();
+        this.snapshots.clear();
+        this.builds.clear();
+        this.sessionMintCount = 0;
+        this.nextSessionToken = "tok-valid";
+        this.transfersEnabled = true;
+        this.reuseBuildContext = false;
+    }
+
+    private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+        res.statusCode = status;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(body));
+    }
+
+    private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const rawBody = Buffer.concat(chunks);
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+        // Presigned object-storage endpoints
+        if (url.pathname.startsWith("/blobs/") || url.pathname.startsWith("/v3/blobs/")) {
+            const key = url.pathname.replace(/^\/(?:v3\/)?blobs\//, "");
+            if (req.method === "PUT") {
+                this.uploadedBlobs.set(key, rawBody);
+                res.statusCode = 200;
+                res.end();
+                return;
+            }
+            if (req.method === "GET") {
+                const blob = this.uploadedBlobs.get(key);
+                if (!blob) {
+                    res.statusCode = 404;
+                    res.end();
+                    return;
+                }
+                res.statusCode = 200;
+                res.end(blob);
+                return;
+            }
+        }
+
+        let parsedBody: unknown;
+        if (rawBody.length > 0) {
+            try {
+                parsedBody = JSON.parse(rawBody.toString("utf-8"));
+            } catch {
+                parsedBody = rawBody.toString("utf-8");
+            }
+        }
+
+        const record: HttpRequestRecord = {
+            method: req.method ?? "GET",
+            path: url.pathname,
+            query: url.searchParams,
+            headers: req.headers,
+            body: parsedBody,
+        };
+        this.requests.push(record);
+
+        const customKey = `${record.method} ${record.path}`;
+        const custom = this.customHandlers.get(customKey);
+        if (custom?.(record, res)) {
+            return;
+        }
+
+        const p = url.pathname.replace(/^\/v3/, "");
+
+        // Build contexts
+        if (record.method === "POST" && p === "/sandboxes/builds/contexts") {
+            const b = parsedBody as Record<string, unknown>;
+            const key = `ctx-${String(b.sha256).slice(0, 12)}`;
+            this.sendJson(res, 200, {
+                context_uri: `s3://contexts/${key}.tar.gz`,
+                reused: this.reuseBuildContext,
+                upload_url: this.reuseBuildContext ? null : `${this.baseUrl}/blobs/${key}`,
+                upload_headers: this.reuseBuildContext ? {} : { "x-custom-upload": "1" },
+            });
+            return;
+        }
+
+        // Create build
+        if (record.method === "POST" && p === "/sandboxes/builds") {
+            const id = `bld_${this.builds.size + 1}`;
+            const rec = { id, status: "building", image: null };
+            this.builds.set(id, { polls: 0, record: rec });
+            this.sendJson(res, 201, rec);
+            return;
+        }
+
+        // Get build
+        const buildGetMatch = /^\/sandboxes\/builds\/([^/]+)$/.exec(p);
+        if (record.method === "GET" && buildGetMatch) {
+            const b = this.builds.get(buildGetMatch[1]);
+            if (!b) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "build not found" } });
+                return;
+            }
+            b.polls++;
+            if (b.polls >= 1 && b.record.status === "building") {
+                b.record = { id: b.record.id, status: "succeeded", image: `registry.hedra.local/img:${b.record.id}` };
+            }
+            this.sendJson(res, 200, b.record);
+            return;
+        }
+
+        // Cancel build
+        const buildCancelMatch = /^\/sandboxes\/builds\/([^/]+)\/cancel$/.exec(p);
+        if (record.method === "POST" && buildCancelMatch) {
+            const b = this.builds.get(buildCancelMatch[1]);
+            if (b) {
+                b.record = { id: b.record.id, status: "cancelled" };
+            }
+            this.sendJson(res, 200, b?.record ?? { id: buildCancelMatch[1], status: "cancelled" });
+            return;
+        }
+
+        // Static snapshot routes
+        if (record.method === "GET" && p === "/sandboxes/snapshots") {
+            const items = Array.from(this.snapshots.values());
+            this.sendJson(res, 200, { data: items, next_cursor: null });
+            return;
+        }
+        const snapMatch = /^\/sandboxes\/snapshots\/([^/]+)$/.exec(p);
+        if (snapMatch) {
+            const id = decodeURIComponent(snapMatch[1]);
+            if (record.method === "GET") {
+                const snap = this.snapshots.get(id);
+                if (!snap) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "snapshot not found" } });
+                    return;
+                }
+                if (snap.status === "creating") {
+                    snap.status = "ready";
+                    snap.image = `registry.hedra.local/snap:${id}`;
+                    snap.size_bytes = 4096;
+                }
+                this.sendJson(res, 200, snap);
+                return;
+            }
+            if (record.method === "DELETE") {
+                if (!this.snapshots.has(id)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "snapshot not found" } });
+                    return;
+                }
+                this.snapshots.delete(id);
+                res.statusCode = 204;
+                res.end();
+                return;
+            }
+        }
+
+        // Create sandbox
+        if (record.method === "POST" && p === "/sandboxes") {
+            const body = (parsedBody ?? {}) as Record<string, unknown>;
+            const id = `sandbox_${this.sandboxes.size + 1}`;
+            const sb: Record<string, unknown> = {
+                id,
+                name: body.name ?? `auto-${id}`,
+                status: "active",
+                gpu: body.gpu ?? null,
+                labels: body.labels ?? {},
+                instances: null,
+                url: body.ports ? `https://${id}.sandboxes.hedra.dev` : null,
+                internet_url: null,
+            };
+            this.sandboxes.set(id, sb);
+            this.sendJson(res, 201, sb);
+            return;
+        }
+
+        // List sandboxes
+        if (record.method === "GET" && p === "/sandboxes") {
+            let items = Array.from(this.sandboxes.values());
+            const labels = url.searchParams.getAll("label");
+            if (labels.length > 0) {
+                items = items.filter((sb) => {
+                    const sbLabels = (sb.labels ?? {}) as Record<string, string>;
+                    return labels.every((pair) => {
+                        const [k, v] = pair.split("=", 2);
+                        return sbLabels[k] === v;
+                    });
+                });
+            }
+            const cursor = url.searchParams.get("cursor");
+            if (!cursor && items.length > 1) {
+                this.sendJson(res, 200, { data: [items[0]], next_cursor: "page2" });
+            } else if (cursor === "page2") {
+                this.sendJson(res, 200, { data: items.slice(1), next_cursor: null });
+            } else {
+                this.sendJson(res, 200, { data: items, next_cursor: null });
+            }
+            return;
+        }
+
+        // Per-sandbox subroutes
+        const sessionMatch = /^\/sandboxes\/([^/]+)\/session$/.exec(p);
+        if (record.method === "POST" && sessionMatch) {
+            this.sessionMintCount++;
+            this.sendJson(res, 200, {
+                token: this.nextSessionToken,
+                broker_url: this.brokerUrl,
+                expires_at: new Date(Date.now() + 600_000).toISOString(),
+            });
+            return;
+        }
+
+        const stopMatch = /^\/sandboxes\/([^/]+)\/stop$/.exec(p);
+        if (record.method === "POST" && stopMatch) {
+            const id = decodeURIComponent(stopMatch[1]);
+            const sb = this.sandboxes.get(id);
+            if (!sb) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "sandbox not found" } });
+                return;
+            }
+            sb.status = sb.status === "stopping" ? "ended" : "stopping";
+            sb.end_reason = "caller_stopped";
+            this.sendJson(res, 200, sb);
+            return;
+        }
+
+        const egressMatch = /^\/sandboxes\/([^/]+)\/egress$/.exec(p);
+        if (record.method === "PATCH" && egressMatch) {
+            const id = decodeURIComponent(egressMatch[1]);
+            const sb = this.sandboxes.get(id);
+            if (!sb) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "not found" } });
+                return;
+            }
+            sb.egress = (parsedBody as Record<string, unknown>).egress;
+            this.sendJson(res, 200, sb);
+            return;
+        }
+
+        const connectTokenMatch = /^\/sandboxes\/([^/]+)\/tunnels\/connect-token$/.exec(p);
+        if (record.method === "POST" && connectTokenMatch) {
+            const body = (parsedBody ?? {}) as Record<string, unknown>;
+            this.sendJson(res, 200, {
+                url: `https://tunnel.hedra.dev/${connectTokenMatch[1]}`,
+                token: "ctok_secret_123",
+                expires_at: new Date(Date.now() + 300_000).toISOString(),
+                port: body.port ?? 8080,
+            });
+            return;
+        }
+
+        const tunnelPortMatch = /^\/sandboxes\/([^/]+)\/tunnels\/(\d+)$/.exec(p);
+        if (record.method === "DELETE" && tunnelPortMatch) {
+            const id = decodeURIComponent(tunnelPortMatch[1]);
+            const port = Number(tunnelPortMatch[2]);
+            const tmap = this.tunnelsBySandbox.get(id);
+            if (!tmap?.has(port)) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "tunnel not found" } });
+                return;
+            }
+            tmap.delete(port);
+            res.statusCode = 204;
+            res.end();
+            return;
+        }
+
+        const tunnelsMatch = /^\/sandboxes\/([^/]+)\/tunnels$/.exec(p);
+        if (tunnelsMatch) {
+            const id = decodeURIComponent(tunnelsMatch[1]);
+            let tmap = this.tunnelsBySandbox.get(id);
+            if (!tmap) {
+                tmap = new Map();
+                this.tunnelsBySandbox.set(id, tmap);
+            }
+            if (record.method === "POST") {
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                const port = Number(body.port);
+                const tunnel = {
+                    id: `tun_${port}`,
+                    port,
+                    protocol: body.protocol ?? "encrypted",
+                    auth_mode: body.auth_mode ?? "none",
+                    url: `https://p${port}-${id}.tunnels.hedra.dev`,
+                    inbound_cidr_allowlist: body.inbound_cidr_allowlist ?? [],
+                    created_at: new Date().toISOString(),
+                };
+                tmap.set(port, tunnel);
+                this.sendJson(res, 201, tunnel);
+                return;
+            }
+            if (record.method === "GET") {
+                this.sendJson(res, 200, { data: Array.from(tmap.values()) });
+                return;
+            }
+        }
+
+        const sbSnapMatch = /^\/sandboxes\/([^/]+)\/snapshots$/.exec(p);
+        if (record.method === "POST" && sbSnapMatch) {
+            const snapId = `snap_${this.snapshots.size + 1}`;
+            const snap: Record<string, unknown> = {
+                id: snapId,
+                status: "creating",
+                image: null,
+                created_at: new Date().toISOString(),
+            };
+            this.snapshots.set(snapId, snap);
+            this.sendJson(res, 201, snap);
+            return;
+        }
+
+        const transferMatch = /^\/sandboxes\/([^/]+)\/transfers$/.exec(p);
+        if (record.method === "POST" && transferMatch) {
+            if (!this.transfersEnabled) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "transfers disabled" } });
+                return;
+            }
+            const body = (parsedBody ?? {}) as Record<string, unknown>;
+            const key = `xfer_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+            this.sendJson(res, 201, {
+                reused: false,
+                upload_url: `${this.baseUrl}/blobs/${key}`,
+                upload_headers: {},
+                download_url: `${this.baseUrl}/blobs/${key}`,
+                download_headers: {},
+                direction: body.direction,
+            });
+            return;
+        }
+
+        // Get / Patch sandbox by id or name
+        const sbMatch = /^\/sandboxes\/([^/]+)$/.exec(p);
+        if (sbMatch) {
+            const key = decodeURIComponent(sbMatch[1]);
+            let sb = this.sandboxes.get(key);
+            if (!sb) {
+                for (const candidate of this.sandboxes.values()) {
+                    if (candidate.name === key) {
+                        sb = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!sb) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "sandbox not found" } });
+                return;
+            }
+            if (record.method === "GET") {
+                // Transition stopping -> ended on poll
+                if (sb.status === "stopping") {
+                    sb.status = "ended";
+                }
+                if (sb.status === "active" && sb.instances === null) {
+                    sb.instances = [{ replica: 0, status: "running", restarting: false }];
+                }
+                this.sendJson(res, 200, sb);
+                return;
+            }
+            if (record.method === "PATCH") {
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                if ("ttl_ends_at" in body) {
+                    sb.ttl_ends_at = body.ttl_ends_at;
+                }
+                if ("stop_after_inactive_seconds" in body) {
+                    sb.stop_after_inactive_seconds = body.stop_after_inactive_seconds;
+                }
+                if ("labels" in body) {
+                    sb.labels = body.labels;
+                }
+                this.sendJson(res, 200, sb);
+                return;
+            }
+        }
+
+        this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: `unhandled ${record.method} ${p}` } });
+    }
+
+    public async start(): Promise<string> {
+        await new Promise<void>((resolve) => {
+            this.server.listen(0, "127.0.0.1", () => resolve());
+        });
+        const addr = this.server.address();
+        if (!addr || typeof addr === "string") {
+            throw new Error("failed to bind control plane");
+        }
+        this.baseUrl = `http://127.0.0.1:${addr.port}/v3`;
+        return this.baseUrl;
+    }
+
+    public async stop(): Promise<void> {
+        await new Promise<void>((resolve) => {
+            this.server.close(() => resolve());
+        });
+    }
+}
+
+// ------------------------------------------------------------------ Test Suite
+
+describe("sandbox_stream SDK", () => {
+    const broker = new MockSessionBroker();
+    const api = new MockControlPlane();
+    let client: HedraClient;
+
+    beforeAll(async () => {
+        const brokerUrl = await broker.start();
+        api.brokerUrl = brokerUrl;
+        const baseUrl = await api.start();
+        client = new HedraClient({
+            apiKey: "test-api-key",
+            baseUrl,
+            maxRetries: 0,
+        });
+    });
+
+    afterEach(() => {
+        closeSandboxStreams(client);
+        broker.reset();
+        api.reset();
+    });
+
+    afterAll(async () => {
+        closeSandboxStreams(client);
+        await broker.stop();
+        await api.stop();
+    });
+
+    // -------------------------------------------------------------- Protobuf wire round-trips
+
+    describe("protobuf wire codec", () => {
+        it("round-trips ExecClientFrame and ExecServerFrame including protocol-level-3 fields and negative/zero exit codes", () => {
+            const startFrame: ExecClientFrame = {
+                frame: "start",
+                start: {
+                    argv: ["python3", "-c", "print('ok')"],
+                    tty: true,
+                    env: { FOO: "bar", EMPTY: "" },
+                    rows: 40,
+                    cols: 120,
+                    workdir: "/workspace",
+                    timeoutSeconds: 90,
+                    secretNames: ["OPENAI_API_KEY", "HF_TOKEN"],
+                },
+            };
+            const decodedStart = decodeExecClientFrame(encodeExecClientFrame(startFrame));
+            expect(decodedStart).toEqual(startFrame);
+
+            const resizeFrame: ExecClientFrame = { frame: "resize", resize: { rows: 50, cols: 160 } };
+            expect(decodeExecClientFrame(encodeExecClientFrame(resizeFrame))).toEqual(resizeFrame);
+
+            const eofFrame: ExecClientFrame = { frame: "stdinEof", stdinEof: true };
+            expect(decodeExecClientFrame(encodeExecClientFrame(eofFrame))).toEqual(eofFrame);
+
+            // Exit code 0 must still be encoded on the wire because it is a oneof branch!
+            const exitZero: ExecServerFrame = { frame: "exitCode", exitCode: 0, exitTimedOut: false };
+            const exitZeroBytes = encodeExecServerFrame(exitZero);
+            expect(exitZeroBytes.length).toBeGreaterThan(0);
+            expect(decodeExecServerFrame(exitZeroBytes)).toEqual(exitZero);
+
+            // Negative exit code (-9) + exitTimedOut (field 10)
+            const exitNeg: ExecServerFrame = { frame: "exitCode", exitCode: -9, exitTimedOut: true };
+            expect(decodeExecServerFrame(encodeExecServerFrame(exitNeg))).toEqual(exitNeg);
+
+            // ExecData
+            const dataFrame: ExecServerFrame = {
+                frame: "data",
+                data: { stream: Stream.STDERR, chunk: textEncoder.encode("err!") },
+                exitTimedOut: false,
+            };
+            expect(decodeExecServerFrame(encodeExecServerFrame(dataFrame))).toEqual(dataFrame);
+        });
+
+        it("round-trips PortForward, Fs*, and google.rpc.Status/ErrorInfo messages", () => {
+            expect(decodePortClientFrame(encodePortClientFrame({ frame: "open", open: 8080 }))).toEqual({
+                frame: "open",
+                open: 8080,
+            });
+            expect(
+                decodePortServerFrame(encodePortServerFrame({ frame: "data", data: new Uint8Array([1, 2, 3]) })),
+            ).toEqual({ frame: "data", data: new Uint8Array([1, 2, 3]) });
+
+            const info = {
+                path: "/workspace/link",
+                name: "link",
+                type: FsFileType.SYMLINK,
+                size: 42_000_000_000,
+                mode: 0o777,
+                modifiedTime: { seconds: 1_700_000_123, nanos: 456_000_000 },
+                symlinkTarget: "/workspace/target",
+            };
+            expect(decodeFsFileInfo(encodeFsFileInfo(info))).toEqual(info);
+
+            expect(decodeFsStatRequest(encodeFsStatRequest({ path: "/a" }))).toEqual({ path: "/a" });
+            expect(decodeFsListRequest(encodeFsListRequest({ path: "/a", recursive: true, maxEntries: 50 }))).toEqual({
+                path: "/a",
+                recursive: true,
+                maxEntries: 50,
+            });
+            expect(decodeFsReadRequest(encodeFsReadRequest({ path: "/a", offset: 128, length: 512 }))).toEqual({
+                path: "/a",
+                offset: 128,
+                length: 512,
+            });
+            expect(
+                decodeFsWriteChunk(
+                    encodeFsWriteChunk({
+                        frame: "header",
+                        header: { path: "/a", createParents: true, mode: 0o600, append: true, atomic: true },
+                    }),
+                ),
+            ).toEqual({
+                frame: "header",
+                header: { path: "/a", createParents: true, mode: 0o600, append: true, atomic: true },
+            });
+            expect(
+                decodeFsMkdirRequest(encodeFsMkdirRequest({ path: "/d", createParents: true, mode: 0o750 })),
+            ).toEqual({ path: "/d", createParents: true, mode: 0o750 });
+            expect(decodeFsRemoveRequest(encodeFsRemoveRequest({ path: "/d", recursive: true }))).toEqual({
+                path: "/d",
+                recursive: true,
+            });
+            expect(decodeFsRenameRequest(encodeFsRenameRequest({ oldPath: "/a", newPath: "/b" }))).toEqual({
+                oldPath: "/a",
+                newPath: "/b",
+            });
+            expect(
+                decodeFsWatchRequest(
+                    encodeFsWatchRequest({
+                        path: "/w",
+                        recursive: true,
+                        filter: [FsWatchEventType.CREATE, FsWatchEventType.DELETE],
+                        timeoutSeconds: 30,
+                    }),
+                ),
+            ).toEqual({
+                path: "/w",
+                recursive: true,
+                filter: [FsWatchEventType.CREATE, FsWatchEventType.DELETE],
+                timeoutSeconds: 30,
+            });
+            expect(
+                decodeFsWatchEvent(
+                    encodeFsWatchEvent({
+                        type: FsWatchEventType.RENAME,
+                        paths: ["/w/a", "/w/b"],
+                        at: { seconds: 100, nanos: 5 },
+                    }),
+                ),
+            ).toEqual({
+                type: FsWatchEventType.RENAME,
+                paths: ["/w/a", "/w/b"],
+                at: { seconds: 100, nanos: 5 },
+            });
+
+            // ErrorInfo decoding
+            const errInfoBytes = encodeRpcErrorInfo({
+                reason: "sandbox_disconnected",
+                domain: "sandbox.hedra.dev",
+                metadata: { replica: "0" },
+            });
+            const statusBytes = encodeRpcStatus({
+                code: grpc.status.UNAVAILABLE,
+                message: "gone",
+                details: [{ typeUrl: "type.googleapis.com/google.rpc.ErrorInfo", value: errInfoBytes }],
+            });
+            const decodedStatus = decodeRpcStatus(statusBytes);
+            expect(decodedStatus.details).toHaveLength(1);
+            expect(decodeRpcErrorInfo(decodedStatus.details[0].value)).toEqual({
+                reason: "sandbox_disconnected",
+                domain: "sandbox.hedra.dev",
+                metadata: { replica: "0" },
+            });
+
+            const md = new grpc.Metadata();
+            md.set("grpc-status-details-bin", Buffer.from(statusBytes));
+            const mapped = fromGrpcError({ code: grpc.status.UNAVAILABLE, details: "gone", metadata: md });
+            expect(mapped).toBeInstanceOf(SandboxDisconnectedError);
+            expect(mapped.code).toBe("sandbox_disconnected");
+            expect(mapped.details).toEqual({ replica: "0" });
+        });
+    });
+
+    // -------------------------------------------------------------- Session Manager
+
+    describe("SandboxSessionManager", () => {
+        it("deduplicates concurrent mints (singleflight) and proactively refreshes before expiry", async () => {
+            let nowMs = 1_000_000;
+            let mintCalls = 0;
+            const manager = new SandboxSessionManager(
+                async (_sb, _rep) => {
+                    mintCalls++;
+                    await new Promise((r) => setTimeout(r, 20));
+                    return {
+                        token: `tok-${mintCalls}`,
+                        brokerUrl: broker.address,
+                        expiresAt: new Date(nowMs + 120_000),
+                    };
+                },
+                { clock: () => new Date(nowMs), refreshMarginMs: 60_000 },
+            );
+
+            try {
+                const [s1, s2, s3] = await Promise.all([
+                    manager.getSession("sb_1", 0),
+                    manager.getSession("sb_1", 0),
+                    manager.getSession("sb_1", 0),
+                ]);
+                expect(mintCalls).toBe(1);
+                expect(s1.credentials.token).toBe("tok-1");
+                expect(s2.credentials.token).toBe("tok-1");
+                expect(s3.client).toBe(s1.client);
+
+                // Advance inside refresh margin -> triggers refresh
+                nowMs += 65_000;
+                const s4 = await manager.getSession("sb_1", 0);
+                expect(mintCalls).toBe(2);
+                expect(s4.credentials.token).toBe("tok-2");
+            } finally {
+                manager.close();
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Image Builder
+
+    describe("Image builder", () => {
+        it("renders deterministic Modal-style Dockerfile and skips build for bare registry images", async () => {
+            const bare = Image.fromRegistry("ubuntu:24.04");
+            expect(bare.needsBuild).toBe(false);
+            expect(await bare.build(client)).toBe("ubuntu:24.04");
+            expect(api.requests).toHaveLength(0);
+
+            const img = Image.debianSlim("3.12")
+                .aptInstall("git", "curl", "git")
+                .pipInstall(["numpy", "scipy"], { extraOptions: "--pre" })
+                .uvPipInstall("torch", "transformers")
+                .runCommands("echo hello")
+                .env({ B_KEY: "2", A_KEY: "1" })
+                .workdir("/workspace")
+                .entrypoint("python3")
+                .cmd("-m", "server");
+
+            expect(img.needsBuild).toBe(true);
+            const df = img.toDockerfile();
+            expect(df).toContain("FROM python:3.12-slim\n");
+            expect(df).toContain(
+                "RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl git && rm -rf /var/lib/apt/lists/*\n",
+            );
+            expect(df).toContain("RUN python3 -m pip install --no-cache-dir --pre numpy scipy\n");
+            expect(df).toContain("uv pip install --system --no-cache torch transformers\n");
+            expect(df).toContain("RUN echo hello\n");
+            expect(df).toContain('ENV A_KEY="1" B_KEY="2"\n');
+            expect(df).toContain("WORKDIR /workspace\n");
+            expect(df).toContain('ENTRYPOINT ["python3"]\n');
+            expect(df).toContain('CMD ["-m","server"]\n');
+
+            // Security validations
+            expect(() => img.env({ SANDBOX_FOO: "1" })).toThrow(/reserved/);
+            expect(() => img.runCommands("--mount=type=secret,id=s cat /run/secrets/s")).toThrow();
+            expect(() => img.pipInstall("https://user:pass@example.com/pkg.whl")).toThrow(/credentials/);
+        });
+
+        it("packs contextDir + .dockerignore + addLocalFile/addLocalDir, uploads tar.gz, and polls build", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-img-test-"));
+            try {
+                const ctxDir = path.join(tmp, "ctx");
+                const extraDir = path.join(tmp, "extra");
+                await fs.mkdir(path.join(ctxDir, "ignored_dir"), { recursive: true });
+                await fs.mkdir(extraDir, { recursive: true });
+                await fs.writeFile(path.join(ctxDir, ".dockerignore"), "ignored_dir\n*.log\n!keep.log\n");
+                await fs.writeFile(path.join(ctxDir, "app.py"), "print('hi')\n");
+                await fs.writeFile(path.join(ctxDir, "skip.log"), "no\n");
+                await fs.writeFile(path.join(ctxDir, "keep.log"), "yes\n");
+                await fs.writeFile(path.join(ctxDir, "ignored_dir", "x.txt"), "no\n");
+                await fs.writeFile(path.join(tmp, "Dockerfile"), "FROM python:3.12-slim\nCOPY app.py /app/\n");
+                await fs.writeFile(path.join(tmp, "config.json"), '{"ok":true}');
+                await fs.writeFile(path.join(extraDir, "helper.py"), "x = 1\n");
+                await fs.writeFile(path.join(extraDir, "ignore.tmp"), "skip\n");
+
+                const img = Image.fromDockerfile(path.join(tmp, "Dockerfile"), {
+                    contextDir: ctxDir,
+                    buildArgs: { VERSION: "1.0" },
+                    target: "prod",
+                })
+                    .addLocalFile(path.join(tmp, "config.json"), "/app/config.json")
+                    .addLocalDir(extraDir, "/app/extra", { ignore: ["*.tmp"] });
+
+                const builtRef = await img.build(client, { pollInterval: 0.01 });
+                expect(builtRef).toBe("registry.hedra.local/img:bld_1");
+                expect(api.uploadedBlobs.size).toBe(1);
+
+                // Inspect uploaded tar.gz contents
+                const gz = Array.from(api.uploadedBlobs.values())[0];
+                const tarBytes = zlib.gunzipSync(gz);
+                const members = decodeTarArchive(new Uint8Array(tarBytes)).map((e) => e.name);
+                expect(members).toContain("app.py");
+                expect(members).toContain("keep.log");
+                expect(members).not.toContain("skip.log");
+                expect(members).not.toContain("ignored_dir/x.txt");
+                expect(members).toContain(".hedra_ctx/f0/config.json");
+                expect(members).toContain(".hedra_ctx/d1/helper.py");
+                expect(members).not.toContain(".hedra_ctx/d1/ignore.tmp");
+
+                // Failure path raises SandboxBuildError with buildId and logTail
+                api.customHandlers.set("POST /v3/sandboxes/builds", (_req, res) => {
+                    res.statusCode = 201;
+                    res.setHeader("Content-Type", "application/json");
+                    res.end(
+                        JSON.stringify({
+                            id: "bld_fail",
+                            status: "failed",
+                            failure: { code: "build_failed", message: "RUN exited 1", log_tail: "boom" },
+                        }),
+                    );
+                    return true;
+                });
+                await expect(
+                    Image.fromDockerfileText("FROM alpine:3.20").build(client, { pollInterval: 0.01 }),
+                ).rejects.toMatchObject({
+                    name: "SandboxBuildError",
+                    code: "build_failed",
+                    buildId: "bld_fail",
+                    logTail: "boom",
+                });
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Sandbox Lifecycle
+
+    describe("Sandbox lifecycle, volumes, dind, tunnels, waitUntilActive, leak teardown", () => {
+        it("validates GPU normalization, volumes, dind CPU-only, and opens create-time tunnels", async () => {
+            expect(normalizeGpuShape("H100")).toBe("h100:1");
+            expect(normalizeGpuShape("A100:4")).toBe("a100:4");
+            expect(normalizeVolumes({ "/vol": "state" })).toEqual([{ name: "state", path: "/vol" }]);
+            expect(normalizeVolumes([{ name: "cache", path: "/var/cache" }])).toEqual([
+                { name: "cache", path: "/var/cache" },
+            ]);
+
+            // dind + gpu refused before network call
+            await expect(Sandbox.create(client, { image: "ubuntu:24.04", gpu: "H100", dind: true })).rejects.toThrow(
+                /dind=true/,
+            );
+            expect(api.requests).toHaveLength(0);
+
+            // Duplicate tunnel ports refused up front
+            await expect(
+                Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    encryptedPorts: [8080],
+                    h2Ports: [8080],
+                }),
+            ).rejects.toThrow(/duplicate tunnel port/);
+
+            // Create CPU sandbox with dind, volumes map, encrypted/h2/unencrypted ports
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                name: "dev-box",
+                cpu: 4,
+                memoryGb: 8,
+                dind: true,
+                volumes: { "/vol": "state" },
+                labels: { env: "test" },
+                encryptedPorts: [8080],
+                h2Ports: [9090],
+                inboundCidrAllowlist: ["10.0.0.0/8"],
+                pollInterval: 0.01,
+            });
+
+            const createReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createReq?.body).toMatchObject({
+                image: "ubuntu:24.04",
+                name: "dev-box",
+                dind: true,
+                resources: { cpu: 4, memory_gb: 8 },
+                volumes: [{ name: "state", path: "/vol" }],
+                labels: { env: "test" },
+                idle: true,
+            });
+
+            // Verify ?wait_seconds= was sent on GET /sandboxes/{id}
+            const getReqs = api.requests.filter((r) => r.method === "GET" && r.path === `/v3/sandboxes/${sb.id}`);
+            expect(getReqs.length).toBeGreaterThanOrEqual(1);
+            expect(Number(getReqs[0].query.get("wait_seconds"))).toBeGreaterThan(0);
+
+            // Verify exec(["true"]) readiness probe ran
+            expect(broker.recordedExecs.some((e) => e.argv.length === 1 && e.argv[0] === "true")).toBe(true);
+
+            // Verify tunnels were opened & tunnels({ timeout }) clamps to 50
+            const tuns = await sb.tunnels({ timeout: 120 });
+            expect(tuns[8080]?.protocol).toBe("encrypted");
+            expect(tuns[9090]?.protocol).toBe("h2");
+            const listTunReq = api.requests.find(
+                (r) => r.method === "GET" && r.path === `/v3/sandboxes/${sb.id}/tunnels`,
+            );
+            expect(listTunReq?.query.get("timeout")).toBe("50");
+
+            const tok = await sb.createConnectToken({ port: 8080, ttlSeconds: 120 });
+            expect(tok.token).toBe("ctok_secret_123");
+
+            await sb.closeTunnel(8080);
+            await sb.closeTunnel(8080); // idempotent on 404
+            expect((await sb.tunnels())[8080]).toBeUndefined();
+        });
+
+        it("supports GPU fallback list, fromId, fromName, paginated list, setEgress, setLabels, setTtl, setIdleTimeout, poll, terminate(wait)", async () => {
+            const sb1 = await Sandbox.create(client, {
+                image: "nvidia/cuda:12.4",
+                name: "gpu-one",
+                gpu: ["H100", "A100:2"],
+                volumes: [{ name: "weights", path: "/weights" }],
+                labels: { team: "ml" },
+                wait: false,
+            });
+            const createReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createReq?.body).toMatchObject({
+                gpu: "h100:1",
+                gpu_fallbacks: ["a100:2"],
+                volumes: [{ name: "weights", path: "/weights" }],
+            });
+
+            await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                name: "cpu-two",
+                labels: { team: "ml" },
+                wait: false,
+            });
+
+            const fetchedById = await Sandbox.fromId(client, sb1.id);
+            expect(fetchedById.name).toBe("gpu-one");
+
+            const fetchedByName = await Sandbox.fromName(client, "gpu-one");
+            expect(fetchedByName.id).toBe(sb1.id);
+
+            const listed = await Sandbox.list(client, { labels: { team: "ml" } });
+            expect(listed.map((s) => s.name)).toEqual(["gpu-one", "cpu-two"]);
+
+            await sb1.setEgress({ blockNetwork: true });
+            await sb1.setLabels({ team: "ml", tier: "gold" });
+            expect(sb1.labels).toEqual({ team: "ml", tier: "gold" });
+
+            await sb1.setTtl(3600);
+            await sb1.setTtl(null);
+            await sb1.setIdleTimeout(600);
+
+            // poll() returns null while active
+            expect(await sb1.poll()).toBeNull();
+
+            // terminate({ wait: true }) waits for stopping -> ended
+            await sb1.terminate({ wait: true, pollInterval: 0.01 });
+            expect(sb1.status).toBe("ended");
+            expect(await sb1.poll()).toBe(0);
+        });
+
+        it("terminates leaked sandbox if waitUntilActive or tunnel open fails during create", async () => {
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/tunnels", (_req, res) => {
+                res.statusCode = 500;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "INTERNAL", message: "tunnel boom" } }));
+                return true;
+            });
+
+            await expect(
+                Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    encryptedPorts: [8080],
+                    pollInterval: 0.01,
+                }),
+            ).rejects.toThrow(/tunnel boom/);
+
+            expect(api.requests.some((r) => r.method === "POST" && r.path === "/v3/sandboxes/sandbox_1/stop")).toBe(
+                true,
+            );
+        });
+
+        it("retries transient sandbox_disconnected errors during waitUntilActive exec probe", async () => {
+            const md = new grpc.Metadata();
+            md.set("grpc-status-details-bin", makeErrorInfoStatus("sandbox_disconnected", "sandbox.hedra.dev", {}));
+            broker.failNextExecWith = Object.assign(new Error("gone"), {
+                code: grpc.status.UNAVAILABLE,
+                details: "gone",
+                metadata: md,
+            }) as grpc.ServiceError;
+
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                pollInterval: 0.01,
+            });
+            expect(sb.status).toBe("active");
+            expect(broker.recordedExecs.some((e) => e.argv[0] === "true")).toBe(true);
+        });
+    });
+
+    // -------------------------------------------------------------- Streaming Exec / TTY / Spawn / PortForward
+
+    describe("SandboxStream exec, execTty, spawn, and portForward", () => {
+        it("runs exec with env/workdir/timeout/secrets/stdin/callbacks and retries UNAUTHENTICATED once", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            api.nextSessionToken = "tok-expired";
+            // Next mint after invalidation returns a valid token
+            const origHandle = api.customHandlers;
+            let mintAttempts = 0;
+            origHandle.set(`POST /v3/sandboxes/${sb.id}/session`, (_req, res) => {
+                mintAttempts++;
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        token: mintAttempts === 1 ? "tok-expired" : "tok-refreshed",
+                        broker_url: broker.address,
+                        expires_at: new Date(Date.now() + 600_000).toISOString(),
+                    }),
+                );
+                return true;
+            });
+
+            const outChunks: Uint8Array[] = [];
+            const res = await sb.exec(["python3", "-V"], {
+                env: { MODE: "ci" },
+                workdir: "/app",
+                timeoutSeconds: 30,
+                secretNames: ["MY_SECRET"],
+                stdin: "hello stdin",
+                onStdout: (c) => {
+                    outChunks.push(c);
+                },
+            });
+
+            expect(mintAttempts).toBe(2);
+            expect(res.exitCode).toBe(0);
+            expect(res.stdout.length).toBe(0); // routed to onStdout
+            expect(textDecoder.decode(res.stderr)).toBe("stderr-line\n");
+            const payload = JSON.parse(textDecoder.decode(Buffer.concat(outChunks)));
+            expect(payload).toMatchObject({
+                argv: ["python3", "-V"],
+                env: { MODE: "ci" },
+                workdir: "/app",
+                timeoutSeconds: 30,
+                secretNames: ["MY_SECRET"],
+                stdinText: "hello stdin",
+            });
+
+            // Timeout flag on ExecServerFrame field 10
+            const timedOutRes = await sb.exec(["sleep-timeout"]);
+            expect(timedOutRes.exitCode).toBe(124);
+            expect(timedOutRes.timedOut).toBe(true);
+        });
+
+        it("supports interactive execTty with stdin, resize, eof, and output iteration", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const tty = await sb.execTty(["interactive-echo"], { rows: 30, cols: 100 });
+            try {
+                await tty.sendStdin("ping\n");
+                await tty.resize(40, 120);
+                await tty.sendEof();
+
+                const chunks: string[] = [];
+                for await (const chunk of tty.readOutput()) {
+                    chunks.push(textDecoder.decode(chunk));
+                }
+                const combined = chunks.join("");
+                expect(combined).toContain("ready\n");
+                expect(combined).toContain("got:ping\n");
+                expect(combined).toContain("resized:40x120\n");
+                expect(tty.exitCode).toBe(0);
+            } finally {
+                await tty.close();
+            }
+        });
+
+        it("supports spawn with async-iterable stdout, writeStdin, closeStdin, wait, poll, and kill", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const proc = await sb.spawn(["interactive-echo"]);
+            expect(proc.poll()).toBeNull();
+            await proc.writeStdin("hello");
+            await proc.closeStdin();
+            const text = await proc.stdout.text();
+            expect(text).toContain("got:hello");
+            const rc = await proc.wait();
+            expect(rc).toBe(0);
+            expect(proc.poll()).toBe(0);
+
+            // Kill a hanging process
+            const hanger = await sb.spawn(["hang-forever"]);
+            await hanger.kill();
+            expect(hanger.poll()).toBe(-9);
+            expect(await hanger.wait()).toBe(-9);
+        });
+
+        it("forwards TCP connections via portForward over gRPC", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const pf = await sb.portForward(5432);
+            try {
+                expect(pf.localHost).toBe("127.0.0.1");
+                expect(pf.localPort).toBeGreaterThan(0);
+
+                const response = await new Promise<string>((resolve, reject) => {
+                    const sock = net.createConnection({ host: pf.localHost, port: pf.localPort }, () => {
+                        sock.write("hello-tcp");
+                        sock.end();
+                    });
+                    const chunks: Buffer[] = [];
+                    sock.on("data", (d) => chunks.push(d));
+                    sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+                    sock.on("error", reject);
+                });
+                expect(response).toBe("echo:5432:hello-tcp");
+            } finally {
+                await pf.close();
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Filesystem & Open
+
+    describe("SandboxFilesystem (Fs* RPCs + open + rename fallback)", () => {
+        it("supports stat, list, read, write, mkdir, remove, rename (native & mv fallback), watch, and open()", async () => {
+            const stream: SandboxStream = createSandboxStream(client, "sandbox_fs");
+            const sfs = stream.fs;
+
+            const dir = await sfs.mkdir("/workspace/sub", { createParents: true, mode: 0o755 });
+            expect(dir.isDir).toBe(true);
+
+            const written = await sfs.writeText("/workspace/sub/hello.txt", "hello world");
+            expect(written.isFile).toBe(true);
+            expect(written.size).toBe(11);
+
+            const st = await sfs.stat("/workspace/sub/hello.txt");
+            expect(st.size).toBe(11);
+            expect(st.isFile).toBe(true);
+
+            expect(await sfs.readText("/workspace/sub/hello.txt")).toBe("hello world");
+            const slice = await sfs.read("/workspace/sub/hello.txt", { offset: 6, length: 5 });
+            expect(textDecoder.decode(slice)).toBe("world");
+
+            const list = await sfs.list("/workspace", { recursive: true });
+            expect(list.map((e) => e.path)).toEqual(["/workspace/sub", "/workspace/sub/hello.txt"]);
+
+            // Native FsRename
+            await sfs.rename("/workspace/sub/hello.txt", "/workspace/sub/moved.txt");
+            expect(await sfs.readText("/workspace/sub/moved.txt")).toBe("hello world");
+
+            // Fallback to mv when broker returns UNIMPLEMENTED for FsRename
+            broker.unimplementedRename = true;
+            await sfs.rename("/workspace/sub/moved.txt", "/workspace/sub/moved2.txt");
+            expect(await sfs.readText("/workspace/sub/moved2.txt")).toBe("hello world");
+
+            // File handle open() text & binary read/write/append
+            const wf = await sfs.open("/workspace/file.txt", "w");
+            await wf.write("line1\n");
+            await wf.close();
+
+            const af = await sfs.open("/workspace/file.txt", "a");
+            await af.write("line2\n");
+            await af.close();
+
+            const rf = await sfs.open("/workspace/file.txt", "r");
+            expect(await rf.read(6)).toBe("line1\n");
+            expect(await rf.read()).toBe("line2\n");
+            await rf.close();
+
+            // Watch events
+            const events = [];
+            for await (const ev of sfs.watch("/workspace", { filter: ["create", "modify"] })) {
+                events.push(ev);
+            }
+            expect(events.map((e) => e.eventType)).toEqual(["create", "modify"]);
+
+            // Remove
+            await sfs.remove("/workspace/sub", { recursive: true });
+            await expect(sfs.stat("/workspace/sub/moved2.txt")).rejects.toMatchObject({
+                code: "not_found",
+            });
+        });
+    });
+
+    // -------------------------------------------------------------- cpTo / cpFrom (gRPC + Presigned Blob)
+
+    describe("cpTo / cpFrom (gRPC tar streaming and presigned blob fast path)", () => {
+        it("copies files and directories via gRPC cpTo/cpFrom (gzip & raw)", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-cp-test-"));
+            const remoteRoot = path.join(tmp, "remote");
+            const localSrc = path.join(tmp, "src");
+            const localDst = path.join(tmp, "dst");
+            await fs.mkdir(path.join(remoteRoot, "work"), { recursive: true });
+            await fs.mkdir(path.join(localSrc, "nested"), { recursive: true });
+            await fs.mkdir(localDst, { recursive: true });
+            await fs.writeFile(path.join(localSrc, "a.txt"), "alpha");
+            await fs.writeFile(path.join(localSrc, "nested", "b.txt"), "beta");
+
+            broker.realFsRoot = remoteRoot;
+            try {
+                const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+                await sb.cpTo(localSrc, "/sandbox/work", { compress: true });
+
+                expect(await fs.readFile(path.join(remoteRoot, "work", "src", "a.txt"), "utf-8")).toBe("alpha");
+                expect(await fs.readFile(path.join(remoteRoot, "work", "src", "nested", "b.txt"), "utf-8")).toBe(
+                    "beta",
+                );
+
+                await sb.cpFrom("/sandbox/work/src", localDst, { compress: true });
+                expect(await fs.readFile(path.join(localDst, "src", "a.txt"), "utf-8")).toBe("alpha");
+                expect(await fs.readFile(path.join(localDst, "src", "nested", "b.txt"), "utf-8")).toBe("beta");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("uses hybrid presigned blob transfer fast path and falls back to gRPC when unavailable", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-blob-test-"));
+            const remoteRoot = path.join(tmp, "remote");
+            const localFile = path.join(tmp, "big.bin");
+            const dlFile = path.join(tmp, "downloaded.bin");
+            await fs.mkdir(path.join(remoteRoot, "work"), { recursive: true });
+            const payload = Buffer.alloc(16 * 1024, 0x42);
+            await fs.writeFile(localFile, payload);
+
+            broker.realFsRoot = remoteRoot;
+            try {
+                const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+                // Fast path enabled with low threshold -> uploads via /transfers + presigned PUT
+                await sb.cpTo(localFile, "/sandbox/work/big.bin", {
+                    useBlobTransfer: true,
+                    blobThresholdBytes: 1024,
+                });
+                expect(
+                    api.requests.some((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/transfers`),
+                ).toBe(true);
+                expect(await fs.readFile(path.join(remoteRoot, "work", "big.bin"))).toEqual(payload);
+
+                // Blob cpFrom fast path
+                await sb.cpFrom("/sandbox/work/big.bin", dlFile, { useBlobTransfer: true });
+                expect(await fs.readFile(dlFile)).toEqual(payload);
+
+                // Fallback transparently to gRPC when /transfers returns 404
+                api.transfersEnabled = false;
+                const dlFallback = path.join(tmp, "fallback.bin");
+                await sb.cpFrom("/sandbox/work/big.bin", dlFallback, { useBlobTransfer: true });
+                expect(await fs.readFile(dlFallback)).toEqual(payload);
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Runtime / Lazy-Loading Safety
+
+    describe("runtime compatibility (lazy-loading)", () => {
+        it("has zero top-level runtime imports of @grpc/grpc-js or Node builtins in src/sandbox_stream", async () => {
+            const dir = path.resolve(__dirname, "../../src/sandbox_stream");
+            const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".ts"));
+            expect(files.length).toBeGreaterThanOrEqual(8);
+
+            const staticImportRe =
+                /^\s*import\s+(?!type\b)(?:[^'"]+\s+from\s+)?['"](@grpc\/grpc-js|node:[^'"]+|fs|net|zlib|path|crypto|os|child_process)['"]/m;
+            const requireRe =
+                /\brequire\s*\(\s*['"](@grpc\/grpc-js|node:[^'"]+|fs|net|zlib|path|crypto|os|child_process)['"]\s*\)/;
+
+            for (const file of files) {
+                const content = await fs.readFile(path.join(dir, file), "utf-8");
+                expect(staticImportRe.test(content), `${file} must not statically import Node/gRPC modules`).toBe(
+                    false,
+                );
+                expect(requireRe.test(content), `${file} must not synchronously require Node/gRPC modules`).toBe(false);
+            }
+        });
+    });
+
+    // -------------------------------------------------------------- Snapshots
+
+    describe("Sandbox snapshots", () => {
+        it("creates, polls, converts to Image, lists, and deletes snapshots", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const snap = await sb.snapshotFilesystem({
+                excludePaths: ["/tmp"],
+                pollInterval: 0.01,
+            });
+            expect(snap.status).toBe("ready");
+            expect(snap.image).toBe(`registry.hedra.local/snap:${snap.id}`);
+            expect(snap.toImage().baseImage).toBe(`registry.hedra.local/snap:${snap.id}`);
+
+            const snaps = await Sandbox.listSnapshots(client);
+            expect(snaps.map((s) => s.id)).toContain(snap.id);
+
+            await Sandbox.deleteSnapshot(client, snap.id);
+            await Sandbox.deleteSnapshot(client, snap.id); // idempotent on 404
+            expect(await Sandbox.listSnapshots(client)).toHaveLength(0);
+        });
+    });
+});

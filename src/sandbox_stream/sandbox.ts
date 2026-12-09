@@ -1,0 +1,1741 @@
+/**
+ * Modal-style `Sandbox` lifecycle handle built on `HedraClient` and `SandboxStream`.
+ */
+
+import {
+    SandboxDisconnectedError,
+    SandboxStreamError,
+    SandboxUnreachableError,
+} from "./errors.js";
+import type { FileOpenMode, FileOpenOptions, SandboxFile, SandboxFilesystem } from "./filesystem.js";
+import { apiRequest, asRecord, parseOptionalDate, type SandboxHttpClient } from "./http.js";
+import { Image } from "./image.js";
+import type { SandboxProcess, SpawnOptions } from "./process.js";
+import {
+    getSessionManagerForClient,
+    type SandboxSessionManager,
+    type SandboxSessionManagerOptions,
+} from "./session.js";
+import {
+    type CpOptions,
+    type ExecOptions,
+    type ExecResult,
+    type ExecTtyOptions,
+    type PortForward,
+    type PortForwardOptions,
+    SandboxStream,
+    type TTYSession,
+} from "./stream.js";
+import {
+    extractTarToLocal,
+    gzipBufferDeterministic,
+    maybeGunzipBuffer,
+    normalizePosixPath,
+    packLocalPathToTar,
+    resolveLocalCopyTarget,
+    sha256Hex,
+    validateRemotePath,
+} from "./tar.js";
+
+const TERMINAL_SANDBOX_STATUSES = new Set<string>([
+    "ended",
+    "failed",
+    "stopping",
+    "stopped",
+    "terminated",
+    "error",
+    "deleted",
+]);
+
+const FINAL_STOPPED_STATUSES = new Set<string>([
+    "ended",
+    "failed",
+    "stopped",
+    "terminated",
+    "error",
+    "deleted",
+]);
+
+const TRANSIENT_PROBE_ERROR_CODES = new Set<string>([
+    "sandbox_disconnected",
+    "sandbox_not_ready",
+    "failed_precondition",
+    "broker_unavailable",
+    "pool_unavailable",
+    "unreachable",
+]);
+
+const BLOB_PULL_SCRIPT =
+    'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n' +
+    'elif [ "${1%/}" != "$1" ]; then exit 2\n' +
+    'else target_dir="$2"; mode=new; fi\n' +
+    'cd -- "$target_dir" || exit $?\n' +
+    'errf=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer-err.XXXXXX") || exit 1\n' +
+    "tmp=\n" +
+    'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n' +
+    "fetch_blob() {\n" +
+    '  if command -v python3 >/dev/null 2>&1; then\n' +
+    "    python3 -c 'import json, os, shutil, sys, urllib.request\n" +
+    'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n' +
+    'req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], headers=hdrs, method="GET")\n' +
+    "with urllib.request.urlopen(req) as resp:\n" +
+    "    shutil.copyfileobj(resp, sys.stdout.buffer, 65536)'\n" +
+    '  elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n' +
+    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -K -\n' +
+    "  else\n" +
+    "    return 127\n" +
+    "  fi\n" +
+    "}\n" +
+    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ] || [ "$3" = "." ]; then\n' +
+    '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n' +
+    "  tar_rc=$?\n" +
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n' +
+    '  exit "$tar_rc"\n' +
+    "else\n" +
+    '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n' +
+    '  (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp"\n' +
+    "  tar_rc=$?\n" +
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n' +
+    '  if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n' +
+    '  rm -rf -- "$1" && mv -- "$tmp/$3" "$1"\n' +
+    "fi";
+
+const BLOB_PUSH_SCRIPT =
+    'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n' +
+    'trap \'rm -f "$tmp"\' EXIT\n' +
+    "h=\n" +
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n' +
+    'tar -czf "$tmp" $h -C "$1" -- "$2" || exit $?\n' +
+    'export _HEDRA_TRANSFER_TMP="$tmp"\n' +
+    "if command -v python3 >/dev/null 2>&1; then\n" +
+    "  python3 -c 'import json, os, urllib.request\n" +
+    'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n' +
+    'path = os.environ["_HEDRA_TRANSFER_TMP"]\n' +
+    'hdrs.setdefault("Content-Length", str(os.path.getsize(path)))\n' +
+    'with open(path, "rb") as f:\n' +
+    '    req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], data=f, headers=hdrs, method="PUT")\n' +
+    "    with urllib.request.urlopen(req) as resp:\n" +
+    "        if resp.status >= 400:\n" +
+    "            raise SystemExit(resp.status)'\n" +
+    'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n' +
+    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -X PUT -T "$tmp" -K -\n' +
+    "else\n" +
+    "  exit 127\n" +
+    "fi";
+
+// ------------------------------------------------------------------ Data Models
+
+export interface SandboxVolumeMount {
+    readonly name: string;
+    readonly path: string;
+}
+
+export interface SandboxTunnel {
+    readonly id: string;
+    readonly port: number;
+    readonly protocol: string;
+    readonly authMode: string;
+    readonly url?: string;
+    readonly tlsSocket?: string;
+    readonly tcpSocket?: string;
+    readonly unencryptedHost?: string;
+    readonly unencryptedPort?: number;
+    readonly inboundCidrAllowlist: readonly string[];
+    readonly createdAt?: Date;
+}
+
+export interface SandboxConnectToken {
+    readonly url: string;
+    readonly token: string;
+    readonly expiresAt?: Date;
+    readonly port?: number;
+}
+
+export class SandboxSnapshot {
+    public readonly id: string;
+    public readonly status: string;
+    public readonly image?: string;
+    public readonly sizeBytes?: number;
+    public readonly createdAt?: Date;
+    public readonly completedAt?: Date;
+    public readonly failure?: Record<string, unknown>;
+
+    constructor(init: {
+        id: string;
+        status: string;
+        image?: string;
+        sizeBytes?: number;
+        createdAt?: Date;
+        completedAt?: Date;
+        failure?: Record<string, unknown>;
+    }) {
+        this.id = init.id;
+        this.status = init.status;
+        this.image = init.image;
+        this.sizeBytes = init.sizeBytes;
+        this.createdAt = init.createdAt;
+        this.completedAt = init.completedAt;
+        this.failure = init.failure;
+    }
+
+    public toImage(): Image {
+        if (!this.image) {
+            throw new SandboxStreamError(
+                "sandbox_not_ready",
+                `snapshot ${this.id} has no image reference (status=${JSON.stringify(this.status)})`,
+                { snapshot_id: this.id, status: this.status },
+            );
+        }
+        return Image.fromRegistry(this.image);
+    }
+}
+
+export interface EgressOptions {
+    egress?: Record<string, unknown>;
+    blockNetwork?: boolean;
+    cidrAllowlist?: readonly string[];
+    hostAllowlist?: readonly string[];
+}
+
+export interface SandboxHandleOptions {
+    replica?: number;
+    sessionManager?: SandboxSessionManager;
+    brokerInsecure?: boolean;
+    brokerRootCertificates?: Uint8Array;
+}
+
+export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOptions {
+    image: string | Image;
+    name?: string;
+    gpu?: string | readonly string[];
+    cpu?: number;
+    memoryGb?: number;
+    scratchGb?: number;
+    shmGb?: number;
+    command?: readonly string[];
+    idle?: boolean;
+    env?: Record<string, string | Record<string, string>>;
+    labels?: Record<string, string>;
+    volumes?: Record<string, string> | readonly SandboxVolumeMount[];
+    timeout?: number;
+    idleTimeout?: number;
+    spot?: boolean;
+    dind?: boolean;
+    ports?: readonly Record<string, unknown>[];
+    encryptedPorts?: readonly number[];
+    h2Ports?: readonly number[];
+    unencryptedPorts?: readonly number[];
+    inboundCidrAllowlist?: readonly string[];
+    replicas?: number;
+    wait?: boolean;
+    readyTimeout?: number;
+    pollInterval?: number;
+    waitSeconds?: number;
+    probeExec?: boolean;
+    forceBuild?: boolean;
+    idempotencyKey?: string;
+    signal?: AbortSignal;
+}
+
+export interface SandboxListOptions extends SandboxHandleOptions {
+    labels?: Record<string, string>;
+    name?: string;
+    all?: boolean;
+    members?: boolean;
+}
+
+export interface WaitUntilActiveOptions {
+    timeout?: number;
+    pollInterval?: number;
+    waitSeconds?: number;
+    probeExec?: boolean;
+    signal?: AbortSignal;
+}
+
+export interface SandboxUpdatePatch {
+    ttlEndsAt?: Date | string | null;
+    stopAfterInactiveSeconds?: number | null;
+    labels?: Record<string, string>;
+}
+
+export interface OpenTunnelOptions {
+    protocol?: string;
+    authMode?: string;
+    inboundCidrAllowlist?: readonly string[];
+}
+
+export interface ListTunnelsOptions {
+    timeout?: number;
+}
+
+export interface CreateConnectTokenOptions {
+    port?: number;
+    userMetadata?: string | Record<string, unknown>;
+    ttlSeconds?: number;
+}
+
+export interface SnapshotFilesystemOptions {
+    excludePaths?: readonly string[];
+    wait?: boolean;
+    timeout?: number;
+    pollInterval?: number;
+}
+
+export interface TerminateOptions {
+    wait?: boolean;
+    timeout?: number;
+    pollInterval?: number;
+}
+
+export interface SandboxCpOptions extends CpOptions {
+    useBlobTransfer?: boolean;
+    blobThresholdBytes?: number;
+}
+
+// ------------------------------------------------------------------ Helpers
+
+export function normalizeGpuShape(value: string): string {
+    const cleaned = value.trim().toLowerCase();
+    if (!cleaned) {
+        throw new Error("gpu shape must be a non-empty string");
+    }
+    return cleaned.includes(":") ? cleaned : `${cleaned}:1`;
+}
+
+export function normalizeVolumes(
+    volumes: Record<string, string> | readonly SandboxVolumeMount[],
+): SandboxVolumeMount[] {
+    const out: SandboxVolumeMount[] = [];
+    if (Array.isArray(volumes)) {
+        for (const item of volumes) {
+            if (!item || typeof item.name !== "string" || typeof item.path !== "string") {
+                throw new Error("each volume mount must have string 'name' and 'path'");
+            }
+            out.push({ name: item.name.trim(), path: item.path.trim() });
+        }
+    } else {
+        for (const [mountPath, volName] of Object.entries(volumes)) {
+            if (typeof volName !== "string") {
+                throw new Error(`volume name for ${JSON.stringify(mountPath)} must be a string`);
+            }
+            out.push({ name: volName.trim(), path: mountPath.trim() });
+        }
+    }
+
+    const seenNames = new Set<string>();
+    const seenPaths = new Set<string>();
+    for (const vol of out) {
+        if (!vol.name) {
+            throw new Error("volume name must be a non-empty string");
+        }
+        if (!vol.path.startsWith("/") || vol.path === "/") {
+            throw new Error(`volume path must be an absolute non-root path, got ${JSON.stringify(vol.path)}`);
+        }
+        if (seenNames.has(vol.name)) {
+            throw new Error(`duplicate volume name ${JSON.stringify(vol.name)}`);
+        }
+        if (seenPaths.has(vol.path)) {
+            throw new Error(`duplicate volume mount path ${JSON.stringify(vol.path)}`);
+        }
+        seenNames.add(vol.name);
+        seenPaths.add(vol.path);
+    }
+    return out;
+}
+
+function buildEgressPayload(options: EgressOptions): Record<string, unknown> | undefined {
+    const blockNetwork = options.blockNetwork ?? false;
+    const hasShorthand =
+        blockNetwork || options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined;
+    if (options.egress !== undefined && hasShorthand) {
+        throw new Error("cannot combine egress with blockNetwork, cidrAllowlist, or hostAllowlist");
+    }
+    if (blockNetwork && (options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined)) {
+        throw new Error("cannot combine blockNetwork=true with cidrAllowlist or hostAllowlist");
+    }
+    if (options.egress !== undefined) {
+        return { ...options.egress };
+    }
+    if (blockNetwork) {
+        return { mode: "none" };
+    }
+    if (options.cidrAllowlist !== undefined || options.hostAllowlist !== undefined) {
+        const rules: Record<string, unknown> = {};
+        if (options.cidrAllowlist !== undefined) {
+            rules.cidrs = [...options.cidrAllowlist];
+        }
+        if (options.hostAllowlist !== undefined) {
+            rules.hosts = [...options.hostAllowlist];
+        }
+        const cidrs = rules.cidrs as string[] | undefined;
+        const hosts = rules.hosts as string[] | undefined;
+        if ((!cidrs || cidrs.length === 0) && (!hosts || hosts.length === 0)) {
+            throw new Error(
+                "cidrAllowlist/hostAllowlist must contain at least one entry; use blockNetwork=true to block all egress",
+            );
+        }
+        return rules;
+    }
+    return undefined;
+}
+
+function collectTunnelSpecs(options: {
+    encryptedPorts?: readonly number[];
+    h2Ports?: readonly number[];
+    unencryptedPorts?: readonly number[];
+    inboundCidrAllowlist?: readonly string[];
+}): Array<{ port: number; protocol: string }> {
+    const specs: Array<{ port: number; protocol: string }> = [];
+    const seen = new Set<number>();
+    const groups: Array<[string, readonly number[] | undefined]> = [
+        ["encrypted", options.encryptedPorts],
+        ["h2", options.h2Ports],
+        ["unencrypted", options.unencryptedPorts],
+    ];
+    for (const [protocol, portList] of groups) {
+        if (portList === undefined) {
+            continue;
+        }
+        for (const port of portList) {
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                throw new Error(`${protocol} port must be an integer between 1 and 65535, got ${String(port)}`);
+            }
+            if (seen.has(port)) {
+                throw new Error(`duplicate tunnel port ${port}`);
+            }
+            seen.add(port);
+            specs.push({ port, protocol });
+        }
+    }
+    if (options.inboundCidrAllowlist !== undefined && specs.length === 0) {
+        throw new Error(
+            "inboundCidrAllowlist requires at least one of encryptedPorts, h2Ports, or unencryptedPorts",
+        );
+    }
+    return specs;
+}
+
+function tunnelFromRecord(raw: Record<string, unknown>, defaultPort?: number): SandboxTunnel {
+    const portVal = raw.port ?? defaultPort;
+    if (portVal === undefined || portVal === null) {
+        throw new SandboxStreamError("internal", `tunnel response missing port: ${JSON.stringify(raw)}`);
+    }
+    const cidrsRaw = Array.isArray(raw.inbound_cidr_allowlist) ? raw.inbound_cidr_allowlist : [];
+    return {
+        id: String(raw.id ?? ""),
+        port: Number(portVal),
+        protocol: String(raw.protocol ?? "http"),
+        authMode: String(raw.auth_mode ?? "none"),
+        url: raw.url != null ? String(raw.url) : undefined,
+        tlsSocket: raw.tls_socket != null ? String(raw.tls_socket) : undefined,
+        tcpSocket: raw.tcp_socket != null ? String(raw.tcp_socket) : undefined,
+        unencryptedHost: raw.unencrypted_host != null ? String(raw.unencrypted_host) : undefined,
+        unencryptedPort: raw.unencrypted_port != null ? Number(raw.unencrypted_port) : undefined,
+        inboundCidrAllowlist: cidrsRaw.map((c) => String(c)),
+        createdAt: parseOptionalDate(raw.created_at),
+    };
+}
+
+function connectTokenFromRecord(raw: Record<string, unknown>): SandboxConnectToken {
+    return {
+        url: String(raw.url ?? ""),
+        token: String(raw.token ?? ""),
+        expiresAt: parseOptionalDate(raw.expires_at),
+        port: raw.port != null ? Number(raw.port) : undefined,
+    };
+}
+
+function snapshotFromRecord(raw: Record<string, unknown>): SandboxSnapshot {
+    const imageRaw = raw.image ?? raw.image_ref;
+    const failureRaw = raw.failure;
+    const failure =
+        typeof failureRaw === "object" && failureRaw !== null && !Array.isArray(failureRaw)
+            ? (failureRaw as Record<string, unknown>)
+            : undefined;
+    return new SandboxSnapshot({
+        id: String(raw.id),
+        status: String(raw.status ?? ""),
+        image: imageRaw != null ? String(imageRaw) : undefined,
+        sizeBytes: raw.size_bytes != null ? Number(raw.size_bytes) : undefined,
+        createdAt: parseOptionalDate(raw.created_at),
+        completedAt: parseOptionalDate(raw.completed_at ?? raw.finished_at),
+        failure,
+    });
+}
+
+function extractStrHeaders(raw: unknown): Record<string, string> {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (v !== undefined && v !== null) {
+            out[k] = String(v);
+        }
+    }
+    return out;
+}
+
+function isTransferUnavailable(err: SandboxStreamError): boolean {
+    const httpStatus = err.details.http_status;
+    if (httpStatus === 404 || httpStatus === 405 || httpStatus === 409 || httpStatus === 501) {
+        return true;
+    }
+    return (
+        err.code === "not_found" ||
+        err.code === "conflict" ||
+        err.code === "unimplemented" ||
+        err.code === "failed_precondition"
+    );
+}
+
+async function localPathSize(src: string, stopAt: number): Promise<number> {
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    const st = await fs.stat(src);
+    if (st.isFile()) {
+        return st.size;
+    }
+    let total = 0;
+    async function walk(dir: string): Promise<void> {
+        const entries = await fs.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                await walk(full);
+            } else if (entry.isFile()) {
+                try {
+                    const fst = await fs.lstat(full);
+                    total += fst.size;
+                } catch {
+                    // ignore transient files
+                }
+            }
+            if (stopAt > 0 && total >= stopAt) {
+                return;
+            }
+        }
+    }
+    await walk(src);
+    return total;
+}
+
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) {
+        return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(signal.reason ?? new Error("aborted"));
+            return;
+        }
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            reject(signal?.reason ?? new Error("aborted"));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
+// ------------------------------------------------------------------ Sandbox Class
+
+/**
+ * High-level Modal-style handle for a Hedra sandbox lifecycle and gRPC streams.
+ */
+export class Sandbox {
+    private readonly _client: SandboxHttpClient;
+    private _data: Record<string, unknown>;
+    private readonly _replica: number;
+    private readonly _sessionManager: SandboxSessionManager | undefined;
+    private readonly _sessionManagerOpts: SandboxSessionManagerOptions | undefined;
+    private _stream: SandboxStream | undefined;
+
+    constructor(
+        client: SandboxHttpClient,
+        data: Record<string, unknown>,
+        options?: SandboxHandleOptions,
+    ) {
+        this._client = client;
+        this._data = { ...data };
+        this._replica = options?.replica ?? 0;
+        this._sessionManager = options?.sessionManager;
+        if (
+            options?.brokerInsecure !== undefined ||
+            options?.brokerRootCertificates !== undefined
+        ) {
+            this._sessionManagerOpts = {
+                insecure: options.brokerInsecure,
+                rootCertificates: options.brokerRootCertificates,
+            };
+        }
+    }
+
+    // ------------------------------------------------------------ Static Constructors
+
+    public static async create(
+        client: SandboxHttpClient,
+        options: SandboxCreateOptions,
+    ): Promise<Sandbox> {
+        if (options.dind && options.gpu !== undefined) {
+            throw new Error("dind=true is only supported on CPU MicroVM sandboxes (omit gpu)");
+        }
+
+        const tunnelSpecs = collectTunnelSpecs({
+            encryptedPorts: options.encryptedPorts,
+            h2Ports: options.h2Ports,
+            unencryptedPorts: options.unencryptedPorts,
+            inboundCidrAllowlist: options.inboundCidrAllowlist,
+        });
+
+        const normalizedVolumes =
+            options.volumes !== undefined ? normalizeVolumes(options.volumes) : undefined;
+
+        const egressPayload = buildEgressPayload(options);
+
+        const effectiveIdle =
+            options.idle !== undefined ? options.idle : options.command === undefined;
+        if (options.command !== undefined && effectiveIdle) {
+            throw new Error("cannot specify both command and idle=true");
+        }
+
+        const payload: Record<string, unknown> = {};
+        if (options.name !== undefined) {
+            payload.name = options.name;
+        }
+
+        if (options.gpu !== undefined) {
+            if (typeof options.gpu === "string") {
+                payload.gpu = normalizeGpuShape(options.gpu);
+            } else {
+                const gpuList = options.gpu.map(normalizeGpuShape);
+                if (gpuList.length === 0) {
+                    throw new Error("gpu array must not be empty");
+                }
+                payload.gpu = gpuList[0];
+                if (gpuList.length > 1) {
+                    payload.gpu_fallbacks = gpuList.slice(1);
+                }
+            }
+        }
+
+        const resources: Record<string, number> = {};
+        if (options.cpu !== undefined) {
+            resources.cpu = options.cpu;
+        }
+        if (options.memoryGb !== undefined) {
+            resources.memory_gb = options.memoryGb;
+        }
+        if (options.scratchGb !== undefined) {
+            resources.scratch_gb = options.scratchGb;
+        }
+        if (options.shmGb !== undefined) {
+            resources.shm_gb = options.shmGb;
+        }
+        if (Object.keys(resources).length > 0) {
+            payload.resources = resources;
+        }
+
+        if (options.command !== undefined) {
+            payload.command = [...options.command];
+        }
+        payload.idle = effectiveIdle;
+
+        if (options.env !== undefined) {
+            const envObj: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(options.env)) {
+                envObj[k] = typeof v === "string" ? v : { ...v };
+            }
+            payload.env = envObj;
+        }
+        if (options.labels !== undefined) {
+            payload.labels = { ...options.labels };
+        }
+        if (normalizedVolumes && normalizedVolumes.length > 0) {
+            payload.volumes = normalizedVolumes.map((v) => ({ name: v.name, path: v.path }));
+        }
+        if (options.timeout !== undefined) {
+            payload.ttl_seconds = options.timeout;
+        }
+        if (options.idleTimeout !== undefined) {
+            payload.stop_after_inactive_seconds = options.idleTimeout;
+        }
+        if (egressPayload !== undefined) {
+            payload.egress = egressPayload;
+        }
+        if (options.spot) {
+            payload.spot = {};
+        }
+        if (options.dind) {
+            payload.dind = true;
+        }
+        if (options.ports !== undefined) {
+            payload.ports = options.ports.map((p) => ({ ...p }));
+        }
+        if (options.replicas !== undefined && options.replicas !== 1) {
+            payload.replicas = options.replicas;
+        }
+
+        // Resolve image (building if needed) after all client-side validations pass.
+        let imageRef: string;
+        if (options.image instanceof Image) {
+            imageRef = await options.image.build(client, {
+                force: options.forceBuild,
+                pollInterval: options.pollInterval,
+                signal: options.signal,
+            });
+        } else if (typeof options.image === "string" && options.image.trim()) {
+            imageRef = options.image;
+        } else {
+            throw new Error("image must be a non-empty image reference or an Image instance");
+        }
+        payload.image = imageRef;
+
+        const headers =
+            options.idempotencyKey !== undefined
+                ? { "Idempotency-Key": options.idempotencyKey }
+                : undefined;
+
+        const { data: createdRaw } = await apiRequest(client, "POST", "sandboxes", {
+            json: payload,
+            headers,
+            abortSignal: options.signal,
+        });
+
+        const sandbox = new Sandbox(client, asRecord(createdRaw), {
+            replica: options.replica,
+            sessionManager: options.sessionManager,
+            brokerInsecure: options.brokerInsecure,
+            brokerRootCertificates: options.brokerRootCertificates,
+        });
+
+        const wait = options.wait ?? true;
+        if (wait || tunnelSpecs.length > 0) {
+            try {
+                if (wait) {
+                    await sandbox.waitUntilActive({
+                        timeout: options.readyTimeout ?? 600.0,
+                        pollInterval: options.pollInterval ?? 1.0,
+                        waitSeconds: options.waitSeconds,
+                        probeExec: options.probeExec ?? true,
+                        signal: options.signal,
+                    });
+                }
+                for (const spec of tunnelSpecs) {
+                    await sandbox.openTunnel(spec.port, {
+                        protocol: spec.protocol,
+                        inboundCidrAllowlist: options.inboundCidrAllowlist,
+                    });
+                }
+            } catch (err) {
+                await sandbox.terminate().catch(() => {});
+                throw err;
+            }
+        }
+
+        return sandbox;
+    }
+
+    public static async fromId(
+        client: SandboxHttpClient,
+        sandboxId: string,
+        options?: SandboxHandleOptions,
+    ): Promise<Sandbox> {
+        if (!sandboxId || !sandboxId.trim()) {
+            throw new Error("sandboxId must be a non-empty string");
+        }
+        const { data } = await apiRequest(
+            client,
+            "GET",
+            `sandboxes/${encodeURIComponent(sandboxId)}`,
+        );
+        return new Sandbox(client, asRecord(data), options);
+    }
+
+    public static async fromName(
+        client: SandboxHttpClient,
+        name: string,
+        options?: SandboxHandleOptions,
+    ): Promise<Sandbox> {
+        if (!name || !name.trim()) {
+            throw new Error("name must be a non-empty string");
+        }
+        const { data } = await apiRequest(
+            client,
+            "GET",
+            `sandboxes/${encodeURIComponent(name)}`,
+        );
+        return new Sandbox(client, asRecord(data), options);
+    }
+
+    public static async list(
+        client: SandboxHttpClient,
+        options?: SandboxListOptions,
+    ): Promise<Sandbox[]> {
+        const labelParams = options?.labels
+            ? Object.entries(options.labels).map(([k, v]) => `${k}=${v}`)
+            : undefined;
+        const results: Sandbox[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+
+        while (true) {
+            const params: Record<string, string | number | boolean | readonly string[] | undefined> = {};
+            if (cursor !== undefined) {
+                params.cursor = cursor;
+            }
+            if (labelParams && labelParams.length > 0) {
+                params.label = labelParams;
+            }
+            if (options?.name !== undefined) {
+                params.name = options.name;
+            }
+            if (options?.all !== undefined) {
+                params.all = options.all;
+            }
+            if (options?.members !== undefined) {
+                params.members = options.members;
+            }
+
+            const { data } = await apiRequest(client, "GET", "sandboxes", { params });
+            if (Array.isArray(data)) {
+                for (const item of data) {
+                    results.push(new Sandbox(client, asRecord(item), options));
+                }
+                return results;
+            }
+            const page = asRecord(data);
+            const items = Array.isArray(page.data) ? page.data : [];
+            for (const item of items) {
+                results.push(new Sandbox(client, asRecord(item), options));
+            }
+            const nextCursor = page.next_cursor;
+            if (typeof nextCursor !== "string" || !nextCursor || seenCursors.has(nextCursor)) {
+                return results;
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+        }
+    }
+
+    public static async listSnapshots(client: SandboxHttpClient): Promise<SandboxSnapshot[]> {
+        const results: SandboxSnapshot[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+
+        while (true) {
+            const params = cursor !== undefined ? { cursor } : undefined;
+            const { data } = await apiRequest(client, "GET", "sandboxes/snapshots", { params });
+            if (Array.isArray(data)) {
+                for (const item of data) {
+                    results.push(snapshotFromRecord(asRecord(item)));
+                }
+                return results;
+            }
+            const page = asRecord(data);
+            const items = Array.isArray(page.data) ? page.data : [];
+            for (const item of items) {
+                results.push(snapshotFromRecord(asRecord(item)));
+            }
+            const nextCursor = page.next_cursor;
+            if (typeof nextCursor !== "string" || !nextCursor || seenCursors.has(nextCursor)) {
+                return results;
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+        }
+    }
+
+    public static async deleteSnapshot(
+        client: SandboxHttpClient,
+        snapshotId: string,
+    ): Promise<void> {
+        try {
+            await apiRequest(
+                client,
+                "DELETE",
+                `sandboxes/snapshots/${encodeURIComponent(snapshotId)}`,
+            );
+        } catch (err) {
+            if (
+                err instanceof SandboxStreamError &&
+                (err.code === "not_found" || err.details.http_status === 404)
+            ) {
+                return;
+            }
+            throw err;
+        }
+    }
+
+    // ------------------------------------------------------------ Properties
+
+    public get client(): SandboxHttpClient {
+        return this._client;
+    }
+
+    public get data(): Record<string, unknown> {
+        return this._data;
+    }
+
+    public get id(): string {
+        return String(this._data.id);
+    }
+
+    public get name(): string {
+        return String(this._data.name ?? "");
+    }
+
+    public get status(): string {
+        return String(this._data.status ?? "");
+    }
+
+    public get url(): string | undefined {
+        return this._data.url != null ? String(this._data.url) : undefined;
+    }
+
+    public get internetUrl(): string | undefined {
+        return this._data.internet_url != null ? String(this._data.internet_url) : undefined;
+    }
+
+    public get gpu(): string | undefined {
+        return this._data.gpu != null ? String(this._data.gpu) : undefined;
+    }
+
+    public get replica(): number {
+        return this._replica;
+    }
+
+    public get labels(): Record<string, string> {
+        const raw = this._data.labels;
+        if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+            const out: Record<string, string> = {};
+            for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+                out[k] = String(v);
+            }
+            return out;
+        }
+        return {};
+    }
+
+    public get stream(): SandboxStream {
+        if (!this._stream) {
+            const manager =
+                this._sessionManager ??
+                getSessionManagerForClient(this._client, this._sessionManagerOpts);
+            this._stream = new SandboxStream(manager, this.id, this._replica);
+        }
+        return this._stream;
+    }
+
+    public get fs(): SandboxFilesystem {
+        return this.stream.fs;
+    }
+
+    // ------------------------------------------------------------ Lifecycle
+
+    public async refresh(options?: { waitSeconds?: number; signal?: AbortSignal }): Promise<Sandbox> {
+        const params: Record<string, number | undefined> = {};
+        if (options?.waitSeconds !== undefined && options.waitSeconds > 0) {
+            params.wait_seconds = Math.floor(options.waitSeconds);
+        }
+        const { data } = await apiRequest(
+            this._client,
+            "GET",
+            `sandboxes/${encodeURIComponent(this.id)}`,
+            {
+                params: Object.keys(params).length > 0 ? params : undefined,
+                abortSignal: options?.signal,
+            },
+        );
+        this._data = asRecord(data);
+        return this;
+    }
+
+    public async waitUntilActive(options?: WaitUntilActiveOptions): Promise<Sandbox> {
+        const timeout = options?.timeout ?? 600.0;
+        const pollInterval = options?.pollInterval ?? 1.0;
+        const probeExec = options?.probeExec ?? true;
+        const maxWaitSeconds = options?.waitSeconds ?? 25;
+        const deadlineMs = Date.now() + timeout * 1000;
+        let refreshedOnce = false;
+
+        while (true) {
+            const st = this.status;
+            if (TERMINAL_SANDBOX_STATUSES.has(st)) {
+                const reason = String(this._data.end_reason || "sandbox_not_ready");
+                const endMsg = this._data.end_message;
+                const message = endMsg
+                    ? String(endMsg)
+                    : `sandbox ${this.id} entered status ${JSON.stringify(st)} (${reason})`;
+                throw new SandboxStreamError(reason, message, {
+                    sandbox_id: this.id,
+                    status: st,
+                });
+            }
+
+            if (st === "active") {
+                const instances = this._data.instances;
+                if (instances == null && !refreshedOnce) {
+                    const remainingSec = Math.max(0, (deadlineMs - Date.now()) / 1000);
+                    const ws =
+                        maxWaitSeconds > 0 && remainingSec > 0
+                            ? Math.min(maxWaitSeconds, Math.max(1, Math.ceil(remainingSec)))
+                            : undefined;
+                    await this.refresh({ waitSeconds: ws, signal: options?.signal });
+                    refreshedOnce = true;
+                    continue;
+                }
+                if (instances == null) {
+                    break;
+                }
+                if (Array.isArray(instances) && instances.length > 0) {
+                    let targetInst: Record<string, unknown> | undefined;
+                    for (const entry of instances) {
+                        if (
+                            typeof entry === "object" &&
+                            entry !== null &&
+                            (entry as Record<string, unknown>).replica === this._replica
+                        ) {
+                            targetInst = entry as Record<string, unknown>;
+                            break;
+                        }
+                    }
+                    if (targetInst) {
+                        const instStatus = String(targetInst.status ?? "");
+                        const restarting = Boolean(targetInst.restarting);
+                        if (instStatus === "running" && !restarting) {
+                            break;
+                        }
+                        if (instStatus === "failed" || instStatus === "stopped") {
+                            const reason = String(
+                                targetInst.failure_reason ||
+                                    this._data.end_reason ||
+                                    "sandbox_not_ready",
+                            );
+                            const failMsg = targetInst.failure_message || this._data.end_message;
+                            const message = failMsg
+                                ? String(failMsg)
+                                : `sandbox ${this.id} replica ${this._replica} entered status ${JSON.stringify(instStatus)} (${reason})`;
+                            throw new SandboxStreamError(reason, message, {
+                                sandbox_id: this.id,
+                                replica: this._replica,
+                                status: instStatus,
+                                failure_reason: reason,
+                            });
+                        }
+                    }
+                }
+            }
+
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs <= 0) {
+                throw new SandboxStreamError(
+                    "timeout",
+                    `sandbox ${this.id} did not become ready within ${timeout}s (status=${JSON.stringify(st)})`,
+                    { sandbox_id: this.id, status: st },
+                );
+            }
+
+            const callStart = Date.now();
+            const ws =
+                maxWaitSeconds > 0
+                    ? Math.min(maxWaitSeconds, Math.max(1, Math.ceil(remainingMs / 1000)))
+                    : undefined;
+            await this.refresh({ waitSeconds: ws, signal: options?.signal });
+            refreshedOnce = true;
+
+            // If server returned immediately (e.g. doesn't long-poll), throttle by pollInterval.
+            const elapsedMs = Date.now() - callStart;
+            const pollMs = pollInterval * 1000;
+            if (elapsedMs < pollMs) {
+                const postRemaining = deadlineMs - Date.now();
+                if (postRemaining > 0 && this.status !== "active") {
+                    await sleepMs(Math.min(pollMs - elapsedMs, postRemaining), options?.signal);
+                }
+            }
+        }
+
+        if (probeExec) {
+            let backoffMs = Math.min(250, Math.max(10, pollInterval * 1000));
+            while (true) {
+                const remainingMs = deadlineMs - Date.now();
+                if (remainingMs <= 0) {
+                    throw new SandboxStreamError(
+                        "timeout",
+                        `sandbox ${this.id} exec readiness probe timed out after ${timeout}s`,
+                        { sandbox_id: this.id, replica: this._replica },
+                    );
+                }
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), remainingMs);
+                const onOuterAbort = (): void => controller.abort();
+                options?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+                try {
+                    await this.stream.exec(["true"], { signal: controller.signal });
+                    break;
+                } catch (err) {
+                    if (options?.signal?.aborted) {
+                        throw err;
+                    }
+                    if (controller.signal.aborted) {
+                        throw new SandboxStreamError(
+                            "timeout",
+                            `sandbox ${this.id} exec readiness probe timed out after ${timeout}s`,
+                            { sandbox_id: this.id, replica: this._replica },
+                        );
+                    }
+                    if (
+                        err instanceof SandboxDisconnectedError ||
+                        err instanceof SandboxUnreachableError
+                    ) {
+                        // transient, retry
+                    } else if (
+                        err instanceof SandboxStreamError &&
+                        TRANSIENT_PROBE_ERROR_CODES.has(err.code)
+                    ) {
+                        // transient, retry
+                    } else {
+                        throw err;
+                    }
+                } finally {
+                    clearTimeout(timer);
+                    options?.signal?.removeEventListener("abort", onOuterAbort);
+                }
+
+                const postRemaining = deadlineMs - Date.now();
+                if (postRemaining <= 0) {
+                    throw new SandboxStreamError(
+                        "timeout",
+                        `sandbox ${this.id} exec readiness probe timed out after ${timeout}s`,
+                        { sandbox_id: this.id, replica: this._replica },
+                    );
+                }
+                await sleepMs(Math.min(backoffMs, postRemaining), options?.signal);
+                backoffMs = Math.min(backoffMs * 2, 2000);
+            }
+        }
+
+        return this;
+    }
+
+    public async update(patch: SandboxUpdatePatch): Promise<Sandbox> {
+        const body: Record<string, unknown> = {};
+        if (patch.ttlEndsAt !== undefined) {
+            body.ttl_ends_at =
+                patch.ttlEndsAt === null
+                    ? null
+                    : patch.ttlEndsAt instanceof Date
+                      ? patch.ttlEndsAt.toISOString()
+                      : patch.ttlEndsAt;
+        }
+        if (patch.stopAfterInactiveSeconds !== undefined) {
+            body.stop_after_inactive_seconds = patch.stopAfterInactiveSeconds;
+        }
+        if (patch.labels !== undefined) {
+            body.labels = { ...patch.labels };
+        }
+        if (Object.keys(body).length === 0) {
+            throw new Error("update requires at least one field to update");
+        }
+        const { data } = await apiRequest(
+            this._client,
+            "PATCH",
+            `sandboxes/${encodeURIComponent(this.id)}`,
+            { json: body },
+        );
+        this._data = asRecord(data);
+        return this;
+    }
+
+    public async setTtl(ttl: Date | number | null): Promise<Sandbox> {
+        if (ttl === null) {
+            return this.update({ ttlEndsAt: null });
+        }
+        if (typeof ttl === "number") {
+            if (!Number.isFinite(ttl) || ttl <= 0) {
+                throw new Error(`ttl seconds must be a positive finite number, got ${ttl}`);
+            }
+            return this.update({ ttlEndsAt: new Date(Date.now() + ttl * 1000) });
+        }
+        return this.update({ ttlEndsAt: ttl });
+    }
+
+    public async setIdleTimeout(seconds: number | null): Promise<Sandbox> {
+        return this.update({ stopAfterInactiveSeconds: seconds });
+    }
+
+    public async setLabels(labels: Record<string, string>): Promise<Sandbox> {
+        return this.update({ labels });
+    }
+
+    public async setEgress(options: EgressOptions): Promise<Sandbox> {
+        const egressPayload = buildEgressPayload(options);
+        if (egressPayload === undefined) {
+            throw new Error(
+                "setEgress requires egress, blockNetwork=true, cidrAllowlist, or hostAllowlist",
+            );
+        }
+        const { data } = await apiRequest(
+            this._client,
+            "PATCH",
+            `sandboxes/${encodeURIComponent(this.id)}/egress`,
+            { json: { egress: egressPayload } },
+        );
+        if (typeof data === "object" && data !== null && !Array.isArray(data) && "id" in data) {
+            this._data = { ...(data as Record<string, unknown>) };
+        }
+        return this;
+    }
+
+    public async poll(): Promise<number | null> {
+        await this.refresh();
+        const st = this.status;
+        if (!FINAL_STOPPED_STATUSES.has(st)) {
+            return null;
+        }
+        const instances = this._data.instances;
+        if (Array.isArray(instances)) {
+            for (const entry of instances) {
+                if (
+                    typeof entry === "object" &&
+                    entry !== null &&
+                    (entry as Record<string, unknown>).replica === this._replica
+                ) {
+                    const instExit = (entry as Record<string, unknown>).exit_code;
+                    if (typeof instExit === "number") {
+                        return instExit;
+                    }
+                }
+            }
+        }
+        if (typeof this._data.exit_code === "number") {
+            return this._data.exit_code;
+        }
+        const endReason = this._data.end_reason;
+        if (
+            st === "ended" &&
+            (endReason == null ||
+                endReason === "exited" ||
+                endReason === "caller_stopped" ||
+                endReason === "ttl_expired" ||
+                endReason === "inactive")
+        ) {
+            return 0;
+        }
+        return 1;
+    }
+
+    public async terminate(options?: TerminateOptions): Promise<void> {
+        const wait = options?.wait ?? false;
+        const timeout = options?.timeout ?? 60.0;
+        const pollInterval = options?.pollInterval ?? 0.5;
+        const deadlineMs = Date.now() + timeout * 1000;
+
+        while (true) {
+            try {
+                const { data } = await apiRequest(
+                    this._client,
+                    "POST",
+                    `sandboxes/${encodeURIComponent(this.id)}/stop`,
+                );
+                this._data = asRecord(data);
+                break;
+            } catch (err) {
+                if (err instanceof SandboxStreamError) {
+                    if (err.code === "not_found" || err.details.http_status === 404) {
+                        return;
+                    }
+                    if (
+                        wait &&
+                        (err.details.http_status === 409 || err.code === "already_in_progress") &&
+                        Date.now() < deadlineMs
+                    ) {
+                        await sleepMs(Math.min(pollInterval * 1000, Math.max(0, deadlineMs - Date.now())));
+                        continue;
+                    }
+                }
+                throw err;
+            }
+        }
+
+        if (!wait) {
+            return;
+        }
+
+        while (!FINAL_STOPPED_STATUSES.has(this.status)) {
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs <= 0) {
+                throw new SandboxStreamError(
+                    "timeout",
+                    `sandbox ${this.id} did not terminate within ${timeout}s (status=${JSON.stringify(this.status)})`,
+                    { sandbox_id: this.id, status: this.status },
+                );
+            }
+            await sleepMs(Math.min(pollInterval * 1000, remainingMs));
+            try {
+                await this.refresh();
+            } catch (err) {
+                if (
+                    err instanceof SandboxStreamError &&
+                    (err.code === "not_found" || err.details.http_status === 404)
+                ) {
+                    return;
+                }
+                throw err;
+            }
+        }
+    }
+
+    public async stop(options?: TerminateOptions): Promise<void> {
+        return this.terminate(options);
+    }
+
+    // ------------------------------------------------------------ Tunnels
+
+    public async tunnels(options?: ListTunnelsOptions): Promise<Record<number, SandboxTunnel>> {
+        const params: Record<string, number | undefined> = {};
+        if (this._replica !== 0) {
+            params.replica = this._replica;
+        }
+        if (options?.timeout !== undefined) {
+            if (!Number.isFinite(options.timeout) || options.timeout < 0) {
+                throw new Error(`timeout must be a finite number >= 0, got ${options.timeout}`);
+            }
+            params.timeout = Math.min(options.timeout, 50.0);
+        }
+
+        const { data } = await apiRequest(
+            this._client,
+            "GET",
+            `sandboxes/${encodeURIComponent(this.id)}/tunnels`,
+            { params: Object.keys(params).length > 0 ? params : undefined },
+        );
+
+        const result: Record<number, SandboxTunnel> = {};
+        if (Array.isArray(data)) {
+            for (const item of data) {
+                const t = tunnelFromRecord(asRecord(item));
+                result[t.port] = t;
+            }
+            return result;
+        }
+
+        const dumped = asRecord(data);
+        if (Array.isArray(dumped.data)) {
+            for (const item of dumped.data) {
+                const t = tunnelFromRecord(asRecord(item));
+                result[t.port] = t;
+            }
+            return result;
+        }
+
+        for (const [key, val] of Object.entries(dumped)) {
+            if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+                const parsedPort = Number.parseInt(key, 10);
+                const t = tunnelFromRecord(
+                    val as Record<string, unknown>,
+                    Number.isNaN(parsedPort) ? undefined : parsedPort,
+                );
+                result[t.port] = t;
+            }
+        }
+        return result;
+    }
+
+    public async openTunnel(port: number, options?: OpenTunnelOptions): Promise<SandboxTunnel> {
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error(`port must be between 1 and 65535, got ${port}`);
+        }
+        const payload: Record<string, unknown> = {
+            port,
+            protocol: options?.protocol ?? "encrypted",
+            auth_mode: options?.authMode ?? "none",
+        };
+        if (options?.inboundCidrAllowlist !== undefined) {
+            payload.inbound_cidr_allowlist = [...options.inboundCidrAllowlist];
+        }
+        if (this._replica !== 0) {
+            payload.replica = this._replica;
+        }
+        const { data } = await apiRequest(
+            this._client,
+            "POST",
+            `sandboxes/${encodeURIComponent(this.id)}/tunnels`,
+            { json: payload },
+        );
+        return tunnelFromRecord(asRecord(data), port);
+    }
+
+    public async closeTunnel(port: number): Promise<void> {
+        const params = this._replica !== 0 ? { replica: this._replica } : undefined;
+        try {
+            await apiRequest(
+                this._client,
+                "DELETE",
+                `sandboxes/${encodeURIComponent(this.id)}/tunnels/${port}`,
+                { params },
+            );
+        } catch (err) {
+            if (
+                err instanceof SandboxStreamError &&
+                (err.code === "not_found" || err.details.http_status === 404)
+            ) {
+                return;
+            }
+            throw err;
+        }
+    }
+
+    public async createConnectToken(
+        options?: CreateConnectTokenOptions,
+    ): Promise<SandboxConnectToken> {
+        const payload: Record<string, unknown> = {};
+        if (options?.port !== undefined) {
+            payload.port = options.port;
+        }
+        if (options?.userMetadata !== undefined) {
+            payload.user_metadata =
+                typeof options.userMetadata === "string"
+                    ? options.userMetadata
+                    : { ...options.userMetadata };
+        }
+        if (options?.ttlSeconds !== undefined) {
+            payload.ttl_seconds = options.ttlSeconds;
+        }
+        if (this._replica !== 0) {
+            payload.replica = this._replica;
+        }
+        const { data } = await apiRequest(
+            this._client,
+            "POST",
+            `sandboxes/${encodeURIComponent(this.id)}/tunnels/connect-token`,
+            { json: payload },
+        );
+        return connectTokenFromRecord(asRecord(data));
+    }
+
+    // ------------------------------------------------------------ Snapshots
+
+    public async snapshotFilesystem(
+        options?: SnapshotFilesystemOptions,
+    ): Promise<SandboxSnapshot> {
+        const payload: Record<string, unknown> = {};
+        if (options?.excludePaths !== undefined) {
+            payload.exclude_paths = [...options.excludePaths];
+        }
+        const { data: createdRaw } = await apiRequest(
+            this._client,
+            "POST",
+            `sandboxes/${encodeURIComponent(this.id)}/snapshots`,
+            { json: payload },
+        );
+        let snap = snapshotFromRecord(asRecord(createdRaw));
+        const wait = options?.wait ?? true;
+        if (!wait) {
+            return snap;
+        }
+
+        const timeout = options?.timeout ?? 600.0;
+        const pollInterval = options?.pollInterval ?? 1.0;
+        const deadlineMs = Date.now() + timeout * 1000;
+
+        while (true) {
+            if (snap.status === "ready" || snap.status === "succeeded") {
+                return snap;
+            }
+            if (snap.status === "failed" || snap.status === "cancelled") {
+                const failure = snap.failure ?? {};
+                const code = String(
+                    failure.code || (snap.status === "cancelled" ? "cancelled" : "snapshot_failed"),
+                );
+                const msg = String(failure.message || `snapshot ${snap.id} ${snap.status}`);
+                throw new SandboxStreamError(code, msg, {
+                    snapshot_id: snap.id,
+                    status: snap.status,
+                });
+            }
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs <= 0) {
+                throw new SandboxStreamError(
+                    "timeout",
+                    `snapshot ${snap.id} did not complete within ${timeout}s (status=${JSON.stringify(snap.status)})`,
+                    { snapshot_id: snap.id, status: snap.status },
+                );
+            }
+            await sleepMs(Math.min(pollInterval * 1000, remainingMs));
+            const { data: nextRaw } = await apiRequest(
+                this._client,
+                "GET",
+                `sandboxes/snapshots/${encodeURIComponent(snap.id)}`,
+            );
+            snap = snapshotFromRecord(asRecord(nextRaw));
+        }
+    }
+
+    // ------------------------------------------------------------ Streaming Delegation
+
+    public async exec(argv: string | readonly string[], options?: ExecOptions): Promise<ExecResult> {
+        return this.stream.exec(argv, options);
+    }
+
+    public async execTty(
+        argv: string | readonly string[],
+        options?: ExecTtyOptions,
+    ): Promise<TTYSession> {
+        return this.stream.execTty(argv, options);
+    }
+
+    public async spawn(
+        argv: string | readonly string[],
+        options?: SpawnOptions,
+    ): Promise<SandboxProcess> {
+        return this.stream.spawn(argv, options);
+    }
+
+    public async open(
+        path: string,
+        mode: FileOpenMode = "r",
+        options?: FileOpenOptions,
+    ): Promise<SandboxFile> {
+        return this.fs.open(path, mode, options);
+    }
+
+    public async portForward(
+        remotePort: number,
+        options?: PortForwardOptions,
+    ): Promise<PortForward> {
+        return this.stream.portForward(remotePort, options);
+    }
+
+    public async cpTo(
+        localPath: string,
+        remotePath: string,
+        options?: SandboxCpOptions,
+    ): Promise<void> {
+        if (options?.useBlobTransfer) {
+            const threshold = options.blobThresholdBytes ?? 4 << 20;
+            const transferred = await this.tryBlobCpTo(localPath, remotePath, threshold);
+            if (transferred) {
+                return;
+            }
+        }
+        await this.stream.cpTo(localPath, remotePath, { compress: options?.compress });
+    }
+
+    public async cpFrom(
+        remotePath: string,
+        localPath: string,
+        options?: SandboxCpOptions,
+    ): Promise<void> {
+        if (options?.useBlobTransfer) {
+            const transferred = await this.tryBlobCpFrom(remotePath, localPath);
+            if (transferred) {
+                return;
+            }
+        }
+        await this.stream.cpFrom(remotePath, localPath, { compress: options?.compress });
+    }
+
+    private async tryBlobCpTo(
+        localPath: string,
+        remotePath: string,
+        blobThresholdBytes: number,
+    ): Promise<boolean> {
+        const fs = await import("node:fs/promises");
+        const path = await import("node:path");
+
+        const absLocal = path.resolve(localPath);
+        if (path.dirname(absLocal) === absLocal) {
+            throw new Error("copy what is under the root, not the root itself");
+        }
+        const src = await fs.realpath(absLocal);
+        const st = await fs.stat(src);
+        if (!st.isFile() && !st.isDirectory()) {
+            throw new Error(`${localPath} is not a file or a directory`);
+        }
+        const cleanRemote = validateRemotePath(remotePath);
+        const lastSlash = cleanRemote.lastIndexOf("/");
+        const parentRemote = lastSlash > 0 ? cleanRemote.slice(0, lastSlash) : "/";
+
+        const rawSize = await localPathSize(src, blobThresholdBytes);
+        if (rawSize < blobThresholdBytes) {
+            return false;
+        }
+
+        const strippedLocal = localPath.replace(/[\\/]+$/, "") || localPath;
+        const mergeContents =
+            strippedLocal === "." || strippedLocal.endsWith("/.") || strippedLocal.endsWith(`${path.sep}.`);
+        const topName = mergeContents ? "." : path.basename(absLocal);
+        const targetBasename = cleanRemote.slice(cleanRemote.lastIndexOf("/") + 1);
+
+        const rawTar = await packLocalPathToTar(src, topName, { deterministic: true });
+        const gzTar = await gzipBufferDeterministic(rawTar, 1);
+        const digest = await sha256Hex(gzTar);
+
+        let transfer: Record<string, unknown>;
+        try {
+            const { data } = await apiRequest(
+                this._client,
+                "POST",
+                `sandboxes/${encodeURIComponent(this.id)}/transfers`,
+                {
+                    json: {
+                        direction: "upload",
+                        sha256: digest,
+                        size_bytes: gzTar.length,
+                        replica: this._replica,
+                    },
+                },
+            );
+            transfer = asRecord(data);
+        } catch (err) {
+            if (err instanceof SandboxStreamError && isTransferUnavailable(err)) {
+                return false;
+            }
+            throw err;
+        }
+
+        const reused = Boolean(transfer.reused);
+        const uploadUrl = typeof transfer.upload_url === "string" ? transfer.upload_url : undefined;
+        const uploadHeaders = extractStrHeaders(transfer.upload_headers);
+        const downloadUrl =
+            typeof transfer.download_url === "string" ? transfer.download_url : undefined;
+        const downloadHeaders = extractStrHeaders(transfer.download_headers);
+        if (!downloadUrl) {
+            return false;
+        }
+
+        if (!reused) {
+            if (!uploadUrl) {
+                return false;
+            }
+            try {
+                const bodyBuf = gzTar.buffer.slice(
+                    gzTar.byteOffset,
+                    gzTar.byteOffset + gzTar.byteLength,
+                ) as ArrayBuffer;
+                const resp = await fetch(uploadUrl, {
+                    method: "PUT",
+                    headers: uploadHeaders,
+                    body: bodyBuf,
+                });
+                if (resp.status >= 300) {
+                    return false;
+                }
+            } catch {
+                return false;
+            }
+        }
+
+        const pullEnv: Record<string, string> = { _HEDRA_TRANSFER_URL: downloadUrl };
+        if (Object.keys(downloadHeaders).length > 0) {
+            pullEnv._HEDRA_TRANSFER_HEADERS = JSON.stringify(downloadHeaders);
+        }
+
+        try {
+            const res = await this.stream.exec(
+                ["sh", "-c", BLOB_PULL_SCRIPT, "cp", remotePath, parentRemote, topName, targetBasename],
+                { env: pullEnv },
+            );
+            return res.exitCode === 0;
+        } catch {
+            return false;
+        }
+    }
+
+    private async tryBlobCpFrom(remotePath: string, localPath: string): Promise<boolean> {
+        const cleanRemote = validateRemotePath(remotePath);
+        if (cleanRemote === "/") {
+            throw new Error("cannot cpFrom '/' directly");
+        }
+        const strippedRemote = remotePath.replace(/\/+$/, "") || "/";
+        let parent: string;
+        let base: string;
+        if (strippedRemote.endsWith("/.")) {
+            parent = cleanRemote;
+            base = ".";
+        } else {
+            const norm = normalizePosixPath(cleanRemote);
+            const slash = norm.lastIndexOf("/");
+            parent = slash > 0 ? norm.slice(0, slash) : "/";
+            base = norm.slice(slash + 1);
+        }
+
+        const { destDir, targetName } = await resolveLocalCopyTarget(localPath, base);
+
+        let transfer: Record<string, unknown>;
+        try {
+            const { data } = await apiRequest(
+                this._client,
+                "POST",
+                `sandboxes/${encodeURIComponent(this.id)}/transfers`,
+                {
+                    json: {
+                        direction: "download",
+                        replica: this._replica,
+                    },
+                },
+            );
+            transfer = asRecord(data);
+        } catch (err) {
+            if (err instanceof SandboxStreamError && isTransferUnavailable(err)) {
+                return false;
+            }
+            throw err;
+        }
+
+        const uploadUrl = typeof transfer.upload_url === "string" ? transfer.upload_url : undefined;
+        const uploadHeaders = extractStrHeaders(transfer.upload_headers);
+        const downloadUrl =
+            typeof transfer.download_url === "string" ? transfer.download_url : undefined;
+        const downloadHeaders = extractStrHeaders(transfer.download_headers);
+        if (!uploadUrl || !downloadUrl) {
+            return false;
+        }
+
+        const pushEnv: Record<string, string> = { _HEDRA_TRANSFER_URL: uploadUrl };
+        if (Object.keys(uploadHeaders).length > 0) {
+            pushEnv._HEDRA_TRANSFER_HEADERS = JSON.stringify(uploadHeaders);
+        }
+
+        try {
+            const res = await this.stream.exec(
+                ["sh", "-c", BLOB_PUSH_SCRIPT, "cp", parent, base],
+                { env: pushEnv },
+            );
+            if (res.exitCode !== 0) {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+
+        let rawWire: Uint8Array;
+        try {
+            const resp = await fetch(downloadUrl, {
+                method: "GET",
+                headers: downloadHeaders,
+            });
+            if (resp.status >= 300) {
+                return false;
+            }
+            rawWire = new Uint8Array(await resp.arrayBuffer());
+        } catch {
+            return false;
+        }
+
+        let tarBytes: Uint8Array;
+        try {
+            const decoded = await maybeGunzipBuffer(rawWire);
+            tarBytes = decoded.tarBytes;
+        } catch {
+            return false;
+        }
+
+        await extractTarToLocal(tarBytes, destDir, base, targetName);
+        return true;
+    }
+}

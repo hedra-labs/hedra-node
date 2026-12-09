@@ -55,3 +55,8 @@ biome.json
 # entry is the only thing between the file and deletion on the next
 # regeneration -- a guard against removal, not against overwriting.
 justfile
+
+# Built-in gRPC sandbox streaming SDK, entrypoint re-exports, and custom tests.
+src/sandbox_stream/
+src/index.ts
+tests/custom/

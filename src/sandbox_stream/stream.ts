@@ -1,0 +1,1184 @@
+import type * as grpc from "@grpc/grpc-js";
+import type * as net from "node:net";
+import {
+    fromGrpcError,
+    isGrpcAuthError,
+    SandboxDisconnectedError,
+    SandboxStreamError,
+    SandboxUnreachableError,
+} from "./errors.js";
+import { SandboxFilesystem } from "./filesystem.js";
+import { normalizeInputBytes, SandboxProcess, type SpawnOptions, writeGrpcFrame } from "./process.js";
+import {
+    type ExecClientFrame,
+    type ExecServerFrame,
+    type ExecStart,
+    type PortClientFrame,
+    type PortServerFrame,
+    Stream,
+} from "./proto.js";
+import {
+    getSessionManagerForClient,
+    type SandboxSessionManager,
+    type SandboxSessionManagerOptions,
+} from "./session.js";
+import type { SandboxHttpClient } from "./http.js";
+import {
+    concatUint8Arrays,
+    extractTarToLocal,
+    gzipBuffer,
+    maybeGunzipBuffer,
+    normalizePosixPath,
+    packLocalPathToTar,
+    resolveLocalCopyTarget,
+    validateRemotePath,
+} from "./tar.js";
+
+const STDIN_CHUNK_SIZE = 32 << 10;
+const STDERR_MAX = 64 << 10;
+const PROBE_MAX = 4 << 10;
+
+const UPLOAD_SCRIPT =
+    'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -';
+const UPLOAD_SCRIPT_GZ =
+    'if [ -d "$1" ]; then cd -- "$1" && mode=dir; else cd -- "$2" && mode=new; fi && ' +
+    'if command -v gzip >/dev/null 2>&1; then echo "${mode}:gz" && exec tar -xzf -; ' +
+    'else echo "${mode}:raw" && exec tar -xf -; fi';
+const TOTALS_ANNOUNCED = "[hedra-cp] totals";
+const LOSS_MARKER = "dropped: the broker stopped reading this sandbox's stream";
+const TOTALS_RE = /Total bytes written: (\d+)/;
+const DOWNLOAD_SCRIPT =
+    "export LC_ALL=C\n" +
+    "h=\n" +
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n' +
+    'case "$(tar --version 2>/dev/null)" in\n' +
+    `*GNU*) echo "${TOTALS_ANNOUNCED}" >&2; ` +
+    'exec tar -cf - -b 64 --totals $h -C "$1" -- "$2" ;;\n' +
+    '*) exec tar -cf - $h -C "$1" -- "$2" ;;\n' +
+    "esac";
+const DOWNLOAD_SCRIPT_GZ =
+    "export LC_ALL=C\n" +
+    "h=\n" +
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n' +
+    "gz=0\n" +
+    "if command -v gzip >/dev/null 2>&1; then gz=1; fi\n" +
+    'case "$(tar --version 2>/dev/null)" in\n' +
+    `*GNU*) echo "${TOTALS_ANNOUNCED}" >&2; ` +
+    'if [ "$gz" = 1 ]; then exec tar -cf - -b 64 --totals -I "gzip -1" $h -C "$1" -- "$2"; ' +
+    'else exec tar -cf - -b 64 --totals $h -C "$1" -- "$2"; fi ;;\n' +
+    '*) if [ "$gz" = 1 ]; then exec tar -czf - $h -C "$1" -- "$2"; ' +
+    'else exec tar -cf - $h -C "$1" -- "$2"; fi ;;\n' +
+    "esac";
+const ERR_NO_TAR = "the image has no `tar`; `cp` needs GNU tar and `sh` in the image";
+
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+export type OutputCallback = (chunk: Uint8Array) => void | Promise<void>;
+
+export interface ExecResult {
+    readonly exitCode: number;
+    readonly stdout: Uint8Array;
+    readonly stderr: Uint8Array;
+    readonly timedOut: boolean;
+}
+
+export interface ExecOptions {
+    env?: Record<string, string>;
+    stdin?: Uint8Array | string | AsyncIterable<Uint8Array>;
+    onStdout?: OutputCallback;
+    onStderr?: OutputCallback;
+    workdir?: string;
+    timeoutSeconds?: number;
+    secretNames?: readonly string[];
+    signal?: AbortSignal;
+}
+
+export interface ExecTtyOptions {
+    env?: Record<string, string>;
+    rows?: number;
+    cols?: number;
+    workdir?: string;
+    timeoutSeconds?: number;
+    secretNames?: readonly string[];
+}
+
+export interface PortForwardOptions {
+    localHost?: string;
+    localPort?: number;
+}
+
+export interface CpOptions {
+    compress?: boolean;
+}
+
+export function normalizeArgv(argv: string | readonly string[]): readonly string[] {
+    if (typeof argv === "string") {
+        return ["bash", "-c", argv];
+    }
+    return argv;
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<Uint8Array> {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        Symbol.asyncIterator in value &&
+        typeof (value as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === "function"
+    );
+}
+
+/**
+ * Interactive PTY session opened by `SandboxStream.execTty`.
+ */
+export class TTYSession {
+    private readonly call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
+    private _exitCode: number | null = null;
+    private _timedOut = false;
+    private _closed = false;
+    private writeTail: Promise<void> = Promise.resolve();
+
+    private readonly outputQueue: Uint8Array[] = [];
+    private outputEnded = false;
+    private outputErr: SandboxStreamError | undefined;
+    private outputWaiter: (() => void) | undefined;
+
+    constructor(call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>) {
+        this.call = call;
+        const notify = (): void => {
+            const w = this.outputWaiter;
+            this.outputWaiter = undefined;
+            if (w) {
+                w();
+            }
+        };
+
+        this.call.on("data", (frame: ExecServerFrame) => {
+            if (frame.frame === "data") {
+                if (frame.data.chunk.length > 0) {
+                    this.outputQueue.push(frame.data.chunk);
+                    notify();
+                }
+            } else if (frame.frame === "exitCode") {
+                this._exitCode = frame.exitCode;
+                this._timedOut = Boolean(frame.exitTimedOut);
+            }
+        });
+
+        this.call.on("error", (err: unknown) => {
+            if (!this._closed) {
+                this.outputErr = fromGrpcError(err);
+            }
+            this.outputEnded = true;
+            notify();
+        });
+
+        this.call.on("end", () => {
+            this.outputEnded = true;
+            notify();
+        });
+    }
+
+    public get exitCode(): number | null {
+        return this._exitCode;
+    }
+
+    public get timedOut(): boolean {
+        return this._timedOut;
+    }
+
+    public async sendStdin(data: Uint8Array | string): Promise<void> {
+        const raw = normalizeInputBytes(data);
+        if (raw.length === 0) {
+            return;
+        }
+        const run = async (): Promise<void> => {
+            for (let offset = 0; offset < raw.length; offset += STDIN_CHUNK_SIZE) {
+                const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
+                await writeGrpcFrame(this.call, { frame: "stdin", stdin: slice });
+            }
+        };
+        const next = this.writeTail.then(run, run);
+        this.writeTail = next.catch(() => {});
+        return next;
+    }
+
+    public async sendEof(): Promise<void> {
+        const run = async (): Promise<void> => {
+            await writeGrpcFrame(this.call, { frame: "stdinEof", stdinEof: true });
+            this.call.end();
+        };
+        const next = this.writeTail.then(run, run);
+        this.writeTail = next.catch(() => {});
+        return next;
+    }
+
+    public async resize(rows: number, cols: number): Promise<void> {
+        if (rows <= 0 || cols <= 0) {
+            throw new Error("rows and cols must be positive integers");
+        }
+        const run = async (): Promise<void> => {
+            await writeGrpcFrame(this.call, { frame: "resize", resize: { rows, cols } });
+        };
+        const next = this.writeTail.then(run, run);
+        this.writeTail = next.catch(() => {});
+        return next;
+    }
+
+    public async *readOutput(): AsyncGenerator<Uint8Array> {
+        while (true) {
+            while (this.outputQueue.length > 0) {
+                yield this.outputQueue.shift() as Uint8Array;
+            }
+            if (this.outputEnded) {
+                if (this.outputErr) {
+                    throw this.outputErr;
+                }
+                return;
+            }
+            await new Promise<void>((resolve) => {
+                this.outputWaiter = resolve;
+            });
+        }
+    }
+
+    public async close(): Promise<void> {
+        if (this._closed) {
+            return;
+        }
+        this._closed = true;
+        try {
+            this.call.cancel();
+        } catch {
+            // ignore
+        }
+    }
+}
+
+/**
+ * Local loopback TCP server forwarding connections to a sandbox port via `SessionService.PortForward`.
+ */
+export class PortForward {
+    private readonly manager: SandboxSessionManager;
+    private readonly sandboxId: string;
+    private readonly replica: number;
+    private readonly _remotePort: number;
+    private _localHost: string;
+    private readonly requestedLocalPort: number;
+    private _boundLocalPort: number;
+    private server: net.Server | undefined;
+    private readonly activeSockets: Set<net.Socket> = new Set();
+    private readonly activeCalls: Set<grpc.ClientDuplexStream<PortClientFrame, PortServerFrame>> = new Set();
+    private closed = false;
+
+    constructor(
+        manager: SandboxSessionManager,
+        sandboxId: string,
+        remotePort: number,
+        replica = 0,
+        options?: PortForwardOptions,
+    ) {
+        if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+            throw new Error(`remotePort must be between 1 and 65535, got ${remotePort}`);
+        }
+        const localPort = options?.localPort ?? 0;
+        if (!Number.isInteger(localPort) || localPort < 0 || localPort > 65535) {
+            throw new Error(`localPort must be between 0 and 65535, got ${localPort}`);
+        }
+        this.manager = manager;
+        this.sandboxId = sandboxId;
+        this.replica = replica;
+        this._remotePort = remotePort;
+        this._localHost = options?.localHost ?? "127.0.0.1";
+        this.requestedLocalPort = localPort;
+        this._boundLocalPort = localPort;
+    }
+
+    public get remotePort(): number {
+        return this._remotePort;
+    }
+
+    public get localHost(): string {
+        return this._localHost;
+    }
+
+    public get localPort(): number {
+        return this._boundLocalPort;
+    }
+
+    public get address(): [string, number] {
+        return [this._localHost, this._boundLocalPort];
+    }
+
+    public async start(): Promise<PortForward> {
+        if (this.server) {
+            return this;
+        }
+        this.closed = false;
+        const netMod = await import("node:net");
+        const server = netMod.createServer({ allowHalfOpen: true }, (socket) => {
+            if (this.closed) {
+                socket.destroy();
+                return;
+            }
+            this.activeSockets.add(socket);
+            socket.once("close", () => {
+                this.activeSockets.delete(socket);
+            });
+            void this.bridgeSocket(socket);
+        });
+
+        await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(this.requestedLocalPort, this._localHost, () => {
+                server.removeListener("error", reject);
+                resolve();
+            });
+        });
+
+        this.server = server;
+        const addr = server.address();
+        if (addr && typeof addr !== "string") {
+            this._localHost = addr.address;
+            this._boundLocalPort = addr.port;
+        }
+        return this;
+    }
+
+    private async bridgeSocket(socket: net.Socket): Promise<void> {
+        socket.pause();
+        let staleToken: string | undefined;
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const session = await this.manager.getSession(this.sandboxId, this.replica, {
+                    forceRefresh: attempt > 0,
+                    staleToken,
+                });
+                const call = session.client.PortForward(session.metadata);
+                this.activeCalls.add(call);
+                let transferred = false;
+
+                try {
+                    await writeGrpcFrame(call, { frame: "open", open: this._remotePort });
+                    await new Promise<void>((resolve, reject) => {
+                        let settled = false;
+                        const finish = (err?: unknown): void => {
+                            if (settled) {
+                                return;
+                            }
+                            settled = true;
+                            socket.removeListener("data", onSocketData);
+                            socket.removeListener("end", onSocketEnd);
+                            socket.removeListener("error", onSocketErr);
+                            socket.removeListener("close", onSocketClose);
+                            if (err !== undefined) {
+                                reject(err);
+                            } else {
+                                resolve();
+                            }
+                        };
+
+                        const onSocketData = (chunk: Buffer): void => {
+                            transferred = true;
+                            const ok = call.write({
+                                frame: "data",
+                                data: new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+                            });
+                            if (!ok) {
+                                socket.pause();
+                                call.once("drain", () => {
+                                    if (!socket.destroyed) {
+                                        socket.resume();
+                                    }
+                                });
+                            }
+                        };
+                        const onSocketEnd = (): void => {
+                            try {
+                                call.write({ frame: "eof", eof: true });
+                                call.end();
+                            } catch {
+                                // ignore
+                            }
+                        };
+                        const onSocketErr = (): void => {
+                            try {
+                                call.cancel();
+                            } catch {
+                                // ignore
+                            }
+                            finish();
+                        };
+                        const onSocketClose = (): void => {
+                            try {
+                                call.cancel();
+                            } catch {
+                                // ignore
+                            }
+                            finish();
+                        };
+
+                        call.on("data", (frame: PortServerFrame) => {
+                            if (frame.frame === "data" && frame.data.length > 0) {
+                                transferred = true;
+                                if (!socket.destroyed) {
+                                    socket.write(frame.data);
+                                }
+                            } else if (frame.frame === "eof") {
+                                if (!socket.destroyed) {
+                                    socket.end();
+                                }
+                                finish();
+                            }
+                        });
+                        call.on("error", (err: unknown) => {
+                            if (!transferred) {
+                                finish(err);
+                            } else {
+                                if (!socket.destroyed) {
+                                    socket.end();
+                                }
+                                finish();
+                            }
+                        });
+                        call.on("end", () => {
+                            if (!socket.destroyed) {
+                                socket.end();
+                            }
+                            finish();
+                        });
+
+                        socket.on("data", onSocketData);
+                        socket.on("end", onSocketEnd);
+                        socket.on("error", onSocketErr);
+                        socket.on("close", onSocketClose);
+                        socket.resume();
+                    });
+                    return;
+                } catch (err) {
+                    this.activeCalls.delete(call);
+                    try {
+                        call.cancel();
+                    } catch {
+                        // ignore
+                    }
+                    if (attempt === 0 && !transferred && isGrpcAuthError(err)) {
+                        this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
+                    return;
+                } finally {
+                    this.activeCalls.delete(call);
+                }
+            }
+        } catch {
+            // swallow connection-level errors to keep listener alive
+        } finally {
+            if (!socket.destroyed) {
+                socket.destroy();
+            }
+        }
+    }
+
+    public async close(): Promise<void> {
+        this.closed = true;
+        const server = this.server;
+        this.server = undefined;
+        for (const call of this.activeCalls) {
+            try {
+                call.cancel();
+            } catch {
+                // ignore
+            }
+        }
+        this.activeCalls.clear();
+        for (const sock of this.activeSockets) {
+            try {
+                sock.destroy();
+            } catch {
+                // ignore
+            }
+        }
+        this.activeSockets.clear();
+        if (server) {
+            await new Promise<void>((resolve) => {
+                server.close(() => resolve());
+            });
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Copy helpers
+
+class CopyAbortedError extends Error {}
+
+function isNoTar(code: number, hadOutput: boolean): boolean {
+    return code === 127 || (code === 2 && !hadOutput);
+}
+
+function incompleteError(err: SandboxStreamError, message: string): SandboxStreamError {
+    if (err instanceof SandboxDisconnectedError) {
+        return new SandboxDisconnectedError(message, err.details);
+    }
+    if (err instanceof SandboxUnreachableError) {
+        return new SandboxUnreachableError(message, err.details);
+    }
+    return new SandboxStreamError(err.code, message, err.details);
+}
+
+class CopyStderrParser {
+    private partial = "";
+    private kept = "";
+    public any = false;
+    public gnu = false;
+    public dropped = false;
+    public totals: number | undefined;
+
+    public write(data: Uint8Array): void {
+        if (data.length > 0) {
+            this.any = true;
+        }
+        this.partial += textDecoder.decode(data);
+        while (true) {
+            const idx = this.partial.indexOf("\n");
+            if (idx < 0) {
+                break;
+            }
+            const line = this.partial.slice(0, idx + 1);
+            this.partial = this.partial.slice(idx + 1);
+            this.handleLine(line);
+        }
+        if (this.partial.length > STDERR_MAX) {
+            this.flush();
+        }
+    }
+
+    public flush(): void {
+        if (this.partial.length > 0) {
+            const line = this.partial;
+            this.partial = "";
+            this.handleLine(line);
+        }
+    }
+
+    private handleLine(line: string): void {
+        if (line.includes(TOTALS_ANNOUNCED)) {
+            this.gnu = true;
+            return;
+        }
+        const m = TOTALS_RE.exec(line);
+        if (m) {
+            this.totals = Number.parseInt(m[1], 10);
+            return;
+        }
+        if (line.includes(LOSS_MARKER)) {
+            this.dropped = true;
+        }
+        const room = STDERR_MAX - this.kept.length;
+        if (room > 0) {
+            this.kept += line.slice(0, room);
+        }
+    }
+
+    public text(): string {
+        this.flush();
+        return this.kept.trim();
+    }
+}
+
+/**
+ * Async streaming handle bound to one sandbox replica.
+ */
+export class SandboxStream {
+    private readonly manager: SandboxSessionManager;
+    private readonly _sandboxId: string;
+    private readonly _replica: number;
+    private _fs: SandboxFilesystem | undefined;
+
+    constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0) {
+        this.manager = manager;
+        this._sandboxId = sandboxId;
+        this._replica = replica;
+    }
+
+    public get sandboxId(): string {
+        return this._sandboxId;
+    }
+
+    public get replica(): number {
+        return this._replica;
+    }
+
+    public get fs(): SandboxFilesystem {
+        if (!this._fs) {
+            this._fs = new SandboxFilesystem(
+                this.manager,
+                this._sandboxId,
+                this._replica,
+                async (argv) => {
+                    const res = await this.exec(argv);
+                    return { exitCode: res.exitCode, stderr: res.stderr };
+                },
+            );
+        }
+        return this._fs;
+    }
+
+    public async exec(argv: string | readonly string[], options?: ExecOptions): Promise<ExecResult> {
+        const argvList = normalizeArgv(argv);
+        let stdinBytes: Uint8Array | undefined;
+        let stdinStream: AsyncIterable<Uint8Array> | undefined;
+        if (options?.stdin !== undefined) {
+            if (typeof options.stdin === "string" || options.stdin instanceof Uint8Array) {
+                stdinBytes = normalizeInputBytes(options.stdin);
+            } else if (isAsyncIterable(options.stdin)) {
+                stdinStream = options.stdin;
+            } else {
+                throw new TypeError("stdin must be Uint8Array, string, or AsyncIterable<Uint8Array>");
+            }
+        }
+
+        const start: ExecStart = {
+            argv: [...argvList],
+            tty: false,
+            env: options?.env ? { ...options.env } : {},
+        };
+        if (options?.workdir) {
+            start.workdir = options.workdir;
+        }
+        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
+            start.timeoutSeconds = options.timeoutSeconds;
+        }
+        if (options?.secretNames && options.secretNames.length > 0) {
+            start.secretNames = [...options.secretNames];
+        }
+        const startFrame: ExecClientFrame = { frame: "start", start };
+
+        let staleToken: string | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const session = await this.manager.getSession(this._sandboxId, this._replica, {
+                forceRefresh: attempt > 0,
+                staleToken,
+            });
+            const call = session.client.Exec(session.metadata);
+
+            const outChunks: Uint8Array[] = [];
+            const errChunks: Uint8Array[] = [];
+            let exitCode = -1;
+            let timedOut = false;
+            let receivedAnyFrame = false;
+            let stdinConsumed = false;
+            let stdinError: unknown;
+            let callbackError: unknown;
+
+            const onAbort = (): void => {
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+            };
+            if (options?.signal) {
+                if (options.signal.aborted) {
+                    onAbort();
+                } else {
+                    options.signal.addEventListener("abort", onAbort, { once: true });
+                }
+            }
+
+            const incomingFrames: ExecServerFrame[] = [];
+            let streamEnded = false;
+            let streamError: unknown;
+            let readWaiter: (() => void) | undefined;
+            const wakeReader = (): void => {
+                const w = readWaiter;
+                readWaiter = undefined;
+                if (w) {
+                    w();
+                }
+            };
+
+            call.on("data", (frame: ExecServerFrame) => {
+                incomingFrames.push(frame);
+                wakeReader();
+            });
+            call.on("error", (err: unknown) => {
+                streamError = err;
+                streamEnded = true;
+                wakeReader();
+            });
+            call.on("end", () => {
+                streamEnded = true;
+                wakeReader();
+            });
+
+            const writerDone = (async (): Promise<void> => {
+                try {
+                    await writeGrpcFrame(call, startFrame);
+                    if (stdinBytes !== undefined) {
+                        for (let offset = 0; offset < stdinBytes.length; offset += STDIN_CHUNK_SIZE) {
+                            const slice = stdinBytes.subarray(
+                                offset,
+                                Math.min(offset + STDIN_CHUNK_SIZE, stdinBytes.length),
+                            );
+                            await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
+                        }
+                    } else if (stdinStream !== undefined) {
+                        for await (const rawChunk of stdinStream) {
+                            stdinConsumed = true;
+                            if (rawChunk.length === 0) {
+                                continue;
+                            }
+                            for (let offset = 0; offset < rawChunk.length; offset += STDIN_CHUNK_SIZE) {
+                                const slice = rawChunk.subarray(
+                                    offset,
+                                    Math.min(offset + STDIN_CHUNK_SIZE, rawChunk.length),
+                                );
+                                await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
+                            }
+                        }
+                    }
+                    await writeGrpcFrame(call, { frame: "stdinEof", stdinEof: true });
+                    call.end();
+                } catch (err) {
+                    // Ignore write errors caused by server closing/rejecting the stream.
+                    if (!streamEnded && !(err instanceof SandboxStreamError)) {
+                        stdinError = err;
+                        try {
+                            call.cancel();
+                        } catch {
+                            // ignore
+                        }
+                    }
+                }
+            })();
+
+            let shouldRetry = false;
+            try {
+                while (true) {
+                    while (incomingFrames.length > 0) {
+                        const frame = incomingFrames.shift() as ExecServerFrame;
+                        receivedAnyFrame = true;
+                        if (frame.frame === "data") {
+                            const chunk = frame.data.chunk;
+                            if (frame.data.stream === Stream.STDERR) {
+                                if (options?.onStderr) {
+                                    await options.onStderr(chunk);
+                                } else {
+                                    errChunks.push(chunk);
+                                }
+                            } else if (options?.onStdout) {
+                                await options.onStdout(chunk);
+                            } else {
+                                outChunks.push(chunk);
+                            }
+                        } else if (frame.frame === "exitCode") {
+                            exitCode = frame.exitCode;
+                            timedOut = Boolean(frame.exitTimedOut);
+                        }
+                    }
+                    if (streamEnded) {
+                        break;
+                    }
+                    await new Promise<void>((resolve) => {
+                        readWaiter = resolve;
+                    });
+                }
+            } catch (err) {
+                callbackError = err;
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+            } finally {
+                if (options?.signal) {
+                    options.signal.removeEventListener("abort", onAbort);
+                }
+                await writerDone.catch(() => {});
+            }
+
+            if (callbackError !== undefined) {
+                throw callbackError;
+            }
+            if (stdinError !== undefined) {
+                throw stdinError;
+            }
+            if (streamError !== undefined) {
+                const canRetry =
+                    attempt === 0 &&
+                    isGrpcAuthError(streamError) &&
+                    !receivedAnyFrame &&
+                    (stdinStream === undefined || !stdinConsumed);
+                if (canRetry) {
+                    this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                    staleToken = session.credentials.token;
+                    shouldRetry = true;
+                } else {
+                    throw fromGrpcError(streamError);
+                }
+            }
+            if (shouldRetry) {
+                continue;
+            }
+
+            return {
+                exitCode,
+                stdout: concatUint8Arrays(outChunks),
+                stderr: concatUint8Arrays(errChunks),
+                timedOut,
+            };
+        }
+
+        throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+    }
+
+    public async execTty(argv: string | readonly string[], options?: ExecTtyOptions): Promise<TTYSession> {
+        const rows = options?.rows ?? 24;
+        const cols = options?.cols ?? 80;
+        if (rows <= 0 || cols <= 0) {
+            throw new Error("rows and cols must be positive integers");
+        }
+        const argvList = normalizeArgv(argv);
+        const start: ExecStart = {
+            argv: [...argvList],
+            tty: true,
+            env: options?.env ? { ...options.env } : {},
+            rows,
+            cols,
+        };
+        if (options?.workdir) {
+            start.workdir = options.workdir;
+        }
+        if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
+            start.timeoutSeconds = options.timeoutSeconds;
+        }
+        if (options?.secretNames && options.secretNames.length > 0) {
+            start.secretNames = [...options.secretNames];
+        }
+        const startFrame: ExecClientFrame = { frame: "start", start };
+
+        let staleToken: string | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const session = await this.manager.getSession(this._sandboxId, this._replica, {
+                forceRefresh: attempt > 0,
+                staleToken,
+            });
+            const call = session.client.Exec(session.metadata);
+            let earlyError: unknown;
+            const onEarlyErr = (err: unknown): void => {
+                earlyError = err;
+            };
+            call.on("error", onEarlyErr);
+            try {
+                await writeGrpcFrame(call, startFrame);
+                if (earlyError !== undefined) {
+                    throw earlyError;
+                }
+                call.removeListener("error", onEarlyErr);
+                return new TTYSession(call);
+            } catch (err) {
+                call.removeListener("error", onEarlyErr);
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+                if (attempt === 0 && isGrpcAuthError(err)) {
+                    this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                    staleToken = session.credentials.token;
+                    continue;
+                }
+                throw fromGrpcError(err);
+            }
+        }
+        throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+    }
+
+    public async spawn(argv: string | readonly string[], options?: SpawnOptions): Promise<SandboxProcess> {
+        return SandboxProcess.start(this.manager, this._sandboxId, normalizeArgv(argv), this._replica, options);
+    }
+
+    public async portForward(remotePort: number, options?: PortForwardOptions): Promise<PortForward> {
+        const pf = new PortForward(this.manager, this._sandboxId, remotePort, this._replica, options);
+        return pf.start();
+    }
+
+    public async cpTo(localPath: string, remotePath: string, options?: CpOptions): Promise<void> {
+        const compress = options?.compress ?? true;
+        const fs = await import("node:fs/promises");
+        const path = await import("node:path");
+
+        const absLocal = path.resolve(localPath);
+        if (path.dirname(absLocal) === absLocal) {
+            throw new Error("copy what is under the root, not the root itself");
+        }
+        const src = await fs.realpath(absLocal);
+        const st = await fs.stat(src);
+        if (!st.isFile() && !st.isDirectory()) {
+            throw new Error(`${localPath} is not a file or a directory`);
+        }
+
+        const cleanRemote = validateRemotePath(remotePath);
+        const lastSlash = cleanRemote.lastIndexOf("/");
+        const parentRemote = lastSlash > 0 ? cleanRemote.slice(0, lastSlash) : "/";
+
+        const strippedLocal = localPath.replace(/[\\/]+$/, "") || localPath;
+        const mergeContents =
+            strippedLocal === "." || strippedLocal.endsWith("/.") || strippedLocal.endsWith(`${path.sep}.`);
+        const topName = mergeContents ? "." : path.basename(absLocal);
+
+        const stderr = new CopyStderrParser();
+        let probeBuf = "";
+        let probed = false;
+        let probeErr: SandboxStreamError | undefined;
+        let writerStarted = false;
+        let bytesSent = 0;
+
+        let resolveProbe!: (info: { arcname: string; useGzip: boolean } | null) => void;
+        const probePromise = new Promise<{ arcname: string; useGzip: boolean } | null>((resolve) => {
+            resolveProbe = resolve;
+        });
+
+        async function* stdinChunks(): AsyncGenerator<Uint8Array> {
+            const decision = await probePromise;
+            if (!decision) {
+                return;
+            }
+            writerStarted = true;
+            const tarBytes = await packLocalPathToTar(src, decision.arcname, { deterministic: false });
+            const wireBytes = decision.useGzip ? await gzipBuffer(tarBytes, 1) : tarBytes;
+            for (let offset = 0; offset < wireBytes.length; offset += STDIN_CHUNK_SIZE) {
+                const slice = wireBytes.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, wireBytes.length));
+                bytesSent += slice.length;
+                yield slice;
+            }
+        }
+
+        const onStdout = (chunk: Uint8Array): void => {
+            if (probed) {
+                return;
+            }
+            const text = textDecoder.decode(chunk);
+            const nl = text.indexOf("\n");
+            if (nl >= 0) {
+                probeBuf += text.slice(0, nl);
+                probed = true;
+            } else {
+                probeBuf += text;
+            }
+            if (probeBuf.length > PROBE_MAX) {
+                probeErr = new SandboxStreamError(
+                    "invalid_argument",
+                    "nothing was copied: the sandbox's sh printed more than the one line it was asked for",
+                );
+                resolveProbe(null);
+                throw new CopyAbortedError();
+            }
+            if (!probed) {
+                return;
+            }
+            const rawMode = probeBuf.trim();
+            const colon = rawMode.indexOf(":");
+            const mode = colon >= 0 ? rawMode.slice(0, colon) : rawMode;
+            const enc = colon >= 0 ? rawMode.slice(colon + 1) : "raw";
+            const useGzip = compress && enc === "gz";
+            if (mode === "new") {
+                if (remotePath.endsWith("/")) {
+                    probeErr = new SandboxStreamError(
+                        "invalid_argument",
+                        `nothing was copied: ${remotePath} is not a directory in the sandbox`,
+                    );
+                    resolveProbe(null);
+                    throw new CopyAbortedError();
+                }
+                const targetBase = cleanRemote.slice(cleanRemote.lastIndexOf("/") + 1);
+                resolveProbe({ arcname: targetBase, useGzip });
+            } else {
+                resolveProbe({ arcname: topName, useGzip });
+            }
+        };
+
+        let aborted = false;
+        let result: ExecResult | undefined;
+        let execErr: SandboxStreamError | undefined;
+        const uploadScript = compress ? UPLOAD_SCRIPT_GZ : UPLOAD_SCRIPT;
+
+        try {
+            result = await this.exec(["sh", "-c", uploadScript, "cp", remotePath, parentRemote], {
+                stdin: stdinChunks(),
+                onStdout,
+                onStderr: (chunk) => stderr.write(chunk),
+            });
+        } catch (err) {
+            if (err instanceof CopyAbortedError) {
+                aborted = true;
+            } else if (err instanceof SandboxStreamError) {
+                execErr = err;
+            } else {
+                resolveProbe(null);
+                throw err;
+            }
+        } finally {
+            resolveProbe(null);
+        }
+
+        if (probeErr) {
+            throw probeErr;
+        }
+        if (execErr) {
+            if (writerStarted) {
+                const prefix = bytesSent > 0 ? "the copy is incomplete" : "nothing was copied";
+                throw incompleteError(execErr, `${prefix}: ${execErr.message || execErr.code}`);
+            }
+            throw execErr;
+        }
+        if (!aborted && result && result.exitCode !== 0) {
+            const code = result.exitCode;
+            if (code < 0) {
+                throw new SandboxStreamError("internal", "the exec stream ended without an exit code");
+            }
+            const detail = stderr.text();
+            const suffix = detail ? `: ${detail}` : "";
+            if (!probed) {
+                if (isNoTar(code, probeBuf.length > 0 || stderr.any)) {
+                    throw new SandboxStreamError("invalid_argument", ERR_NO_TAR);
+                }
+                throw new SandboxStreamError(
+                    "not_found",
+                    `nothing was copied: neither ${remotePath} nor its parent is a directory in the sandbox (exit ${code})${suffix}`,
+                );
+            }
+            if (code === 127) {
+                throw new SandboxStreamError("invalid_argument", ERR_NO_TAR);
+            }
+            const prefix = bytesSent > 0 ? "the copy is incomplete" : "nothing was copied";
+            throw new SandboxStreamError(
+                "invalid_argument",
+                `${prefix}: tar in the sandbox exited ${code}${suffix}`,
+            );
+        }
+    }
+
+    public async cpFrom(remotePath: string, localPath: string, options?: CpOptions): Promise<void> {
+        const compress = options?.compress ?? true;
+        const cleanRemote = validateRemotePath(remotePath);
+        if (cleanRemote === "/") {
+            throw new Error("cannot cpFrom '/' directly");
+        }
+        const strippedRemote = remotePath.replace(/\/+$/, "") || "/";
+        let parent: string;
+        let base: string;
+        if (strippedRemote.endsWith("/.")) {
+            parent = cleanRemote;
+            base = ".";
+        } else {
+            const norm = normalizePosixPath(cleanRemote);
+            const slash = norm.lastIndexOf("/");
+            parent = slash > 0 ? norm.slice(0, slash) : "/";
+            base = norm.slice(slash + 1);
+        }
+
+        const { destDir, targetName } = await resolveLocalCopyTarget(localPath, base);
+        const stderr = new CopyStderrParser();
+        const wireChunks: Uint8Array[] = [];
+        let wireBytes = 0;
+
+        let result: ExecResult | undefined;
+        let execErr: SandboxStreamError | undefined;
+        const downloadScript = compress ? DOWNLOAD_SCRIPT_GZ : DOWNLOAD_SCRIPT;
+
+        try {
+            result = await this.exec(["sh", "-c", downloadScript, "cp", parent, base], {
+                onStdout: (chunk) => {
+                    if (chunk.length > 0) {
+                        wireChunks.push(chunk);
+                        wireBytes += chunk.length;
+                    }
+                },
+                onStderr: (chunk) => stderr.write(chunk),
+            });
+        } catch (err) {
+            if (err instanceof SandboxStreamError) {
+                execErr = err;
+            } else {
+                throw err;
+            }
+        }
+
+        stderr.flush();
+
+        if (execErr) {
+            if (wireBytes === 0 && !stderr.any) {
+                throw execErr;
+            }
+            throw incompleteError(execErr, `nothing was copied: ${execErr.message || execErr.code}`);
+        }
+        if (result && result.exitCode !== 0) {
+            const code = result.exitCode;
+            if (code < 0) {
+                throw new SandboxStreamError("internal", "the exec stream ended without an exit code");
+            }
+            const detail = stderr.text();
+            const suffix = detail ? `: ${detail}` : "";
+            if (isNoTar(code, wireBytes > 0 || stderr.any)) {
+                throw new SandboxStreamError("invalid_argument", ERR_NO_TAR);
+            }
+            if (detail.toLowerCase().includes("no such file")) {
+                throw new SandboxStreamError(
+                    "not_found",
+                    `nothing was copied: tar in the sandbox exited ${code}${suffix}`,
+                );
+            }
+            throw new SandboxStreamError(
+                "invalid_argument",
+                `nothing was copied: tar in the sandbox exited ${code}${suffix}`,
+            );
+        }
+        if (stderr.dropped) {
+            throw new SandboxStreamError(
+                "internal",
+                `cpFrom ${remotePath} incomplete: the platform dropped part of the stream`,
+            );
+        }
+
+        const rawWire = concatUint8Arrays(wireChunks);
+        let tarBytes: Uint8Array;
+        try {
+            const decoded = await maybeGunzipBuffer(rawWire);
+            tarBytes = decoded.tarBytes;
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            throw new SandboxStreamError(
+                "internal",
+                `cpFrom ${remotePath} incomplete: corrupt gzip stream: ${msg}`,
+            );
+        }
+
+        if (stderr.gnu) {
+            if (stderr.totals === undefined) {
+                throw new SandboxStreamError(
+                    "internal",
+                    `cpFrom ${remotePath} incomplete: tar in the sandbox did not report bytes written`,
+                );
+            }
+            if (stderr.totals !== tarBytes.length) {
+                throw new SandboxStreamError(
+                    "internal",
+                    `cpFrom ${remotePath} incomplete: tar in the sandbox wrote ${stderr.totals} bytes and ${tarBytes.length} arrived`,
+                );
+            }
+        }
+
+        await extractTarToLocal(tarBytes, destDir, base, targetName);
+    }
+}
+
+export function createSandboxStream(
+    client: SandboxHttpClient,
+    sandboxId: string,
+    options?: { replica?: number; sessionManager?: SandboxSessionManager } & SandboxSessionManagerOptions,
+): SandboxStream {
+    const manager = options?.sessionManager ?? getSessionManagerForClient(client, options);
+    return new SandboxStream(manager, sandboxId, options?.replica ?? 0);
+}
