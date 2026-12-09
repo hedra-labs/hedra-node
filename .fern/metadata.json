@@ -14,10 +14,10 @@
             "packageManager": "pnpm@10.34.5"
         }
     },
-    "originGitCommit": "963ab7728814f008c74b7dff88d419ac477e2b64",
-    "originGitCommitIsDirty": true,
+    "originGitCommit": "14ff4687a82e6940b6b7ed808902162b0e4fd571",
+    "originGitCommitIsDirty": false,
     "invokedBy": "ci",
-    "requestedVersion": "10.0.0",
+    "requestedVersion": "11.0.0-dev",
     "ciProvider": "github",
-    "sdkVersion": "10.0.0"
+    "sdkVersion": "11.0.0-dev"
 }

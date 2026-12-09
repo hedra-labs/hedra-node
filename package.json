@@ -1,6 +1,6 @@
 {
     "name": "@hedra/sdk",
-    "version": "10.0.0",
+    "version": "11.0.0-dev",
     "private": false,
     "repository": {
         "type": "git",
