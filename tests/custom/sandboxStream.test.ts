@@ -2171,12 +2171,13 @@ describe("sandbox_stream SDK", () => {
     // -------------------------------------------------------------- client.sandboxes, createIfNotExists, pause & resume
 
     describe("client.sandboxes namespace, createIfNotExists, pause, and resume", () => {
-        it("exposes client.sandboxes (SandboxesClient) with .raw escape hatch and full lifecycle parity", async () => {
+        it("exposes client.sandboxes (SandboxesClient) cleanly on HedraClient without raw/sandboxesRaw", async () => {
+            expect(client).toBeInstanceOf(GeneratedHedraClient);
             expect(client.sandboxes).toBeInstanceOf(SandboxesClient);
-            expect(client.sandboxes.raw).toBeUndefined();
-            (client as unknown as { sandboxesRaw?: unknown }).sandboxesRaw = { sentinel: true };
-            expect(client.sandboxes.raw).toEqual({ sentinel: true });
-            delete (client as unknown as { sandboxesRaw?: unknown }).sandboxesRaw;
+            expect("raw" in client.sandboxes).toBe(false);
+            expect("sandboxesRaw" in client).toBe(false);
+            expect(client.jobs).toBeDefined();
+            expect(typeof client.fetch).toBe("function");
 
             // createIfNotExists: miss -> creates new sandbox
             const sb1 = await client.sandboxes.createIfNotExists("sticky-dev", {

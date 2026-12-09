@@ -22,19 +22,12 @@ export interface ClientSandboxStreamOptions extends SandboxSessionManagerOptions
 
 /**
  * High-level Modal-ergonomic `client.sandboxes` namespace bound to a `HedraClient`.
- *
- * Exposes `raw` for accessing the Fern-generated `sandboxesRaw` REST client once
- * regenerated via `fern-config`.
  */
 export class SandboxesClient {
     private readonly _client: SandboxHttpClient;
 
     constructor(client: SandboxHttpClient) {
         this._client = client;
-    }
-
-    public get raw(): unknown {
-        return (this._client as { sandboxesRaw?: unknown }).sandboxesRaw;
     }
 
     public async create(options?: SandboxCreateOptions): Promise<Sandbox> {
@@ -95,12 +88,22 @@ export declare namespace HedraClient {
     export interface RequestOptions extends BaseRequestOptions {}
 }
 
+/** @internal */
+export type GeneratedHedraClientWithoutSandboxes = Omit<GeneratedHedraClient, "sandboxes">;
+
+/** @internal */
+export const GeneratedHedraClientBase: new (
+    options?: HedraClient.Options,
+) => GeneratedHedraClientWithoutSandboxes = GeneratedHedraClient as unknown as new (
+    options?: HedraClient.Options,
+) => GeneratedHedraClientWithoutSandboxes;
+
 /**
- * Hand-maintained subclass of the Fern-generated `HedraClient` adding built-in
- * `client.sandboxes` namespace and streaming convenience methods without
- * modifying `src/Client.ts`.
+ * Hand-maintained subclass of the Fern-generated `HedraClient` exposing the
+ * unified `client.sandboxes` namespace and streaming helpers without modifying
+ * `src/Client.ts` or colliding with future Fern-generated `sandboxes` getters.
  */
-export class HedraClient extends GeneratedHedraClient {
+export class HedraClient extends GeneratedHedraClientBase {
     private _sandboxes: SandboxesClient | undefined;
 
     /**
