@@ -1,6 +1,7 @@
 import type * as grpc from "@grpc/grpc-js";
 import { fromGrpcError, isGrpcAuthError, SandboxStreamError } from "./errors.js";
 import { type ExecClientFrame, type ExecServerFrame, type ExecStart, Stream } from "./proto.js";
+import { Secret } from "./secret.js";
 import type { SandboxSessionManager } from "./session.js";
 import { concatUint8Arrays } from "./tar.js";
 
@@ -148,6 +149,61 @@ export class ProcessStream implements AsyncIterable<Uint8Array> {
         const raw = await this.read();
         return textDecoder.decode(raw);
     }
+
+    public async readText(encoding?: string): Promise<string> {
+        const raw = await this.read();
+        if (!encoding || encoding.toLowerCase() === "utf-8" || encoding.toLowerCase() === "utf8") {
+            return textDecoder.decode(raw);
+        }
+        return new TextDecoder(encoding, { fatal: false }).decode(raw);
+    }
+
+    public async *lines(options?: { keepEnds?: boolean }): AsyncGenerator<string> {
+        const keepEnds = options?.keepEnds ?? false;
+        const decoder = new TextDecoder("utf-8", { fatal: false });
+        let carry = "";
+
+        for await (const chunk of this) {
+            carry += decoder.decode(chunk, { stream: true });
+            while (true) {
+                const nl = carry.indexOf("\n");
+                if (nl < 0) {
+                    break;
+                }
+                const rawLine = carry.slice(0, nl + 1);
+                carry = carry.slice(nl + 1);
+                if (keepEnds) {
+                    yield rawLine;
+                } else {
+                    const stripped = rawLine.endsWith("\r\n")
+                        ? rawLine.slice(0, -2)
+                        : rawLine.slice(0, -1);
+                    yield stripped;
+                }
+            }
+        }
+
+        carry += decoder.decode();
+        while (true) {
+            const nl = carry.indexOf("\n");
+            if (nl < 0) {
+                break;
+            }
+            const rawLine = carry.slice(0, nl + 1);
+            carry = carry.slice(nl + 1);
+            if (keepEnds) {
+                yield rawLine;
+            } else {
+                const stripped = rawLine.endsWith("\r\n")
+                    ? rawLine.slice(0, -2)
+                    : rawLine.slice(0, -1);
+                yield stripped;
+            }
+        }
+        if (carry.length > 0) {
+            yield carry;
+        }
+    }
 }
 
 export interface SpawnOptions {
@@ -157,6 +213,50 @@ export interface SpawnOptions {
     timeoutSeconds?: number;
     timeout?: number;
     secretNames?: readonly string[];
+    secrets?: readonly (Secret | string)[];
+}
+
+export function resolveExecSecretsAndEnv(options?: {
+    env?: Record<string, string>;
+    secretNames?: readonly string[];
+    secrets?: readonly (Secret | string)[];
+}): { env: Record<string, string>; secretNames: string[] } {
+    const mergedEnv: Record<string, string> = {};
+    const secretSet = new Set<string>();
+    const secretList: string[] = [];
+
+    const addSecretName = (name: string): void => {
+        if (!secretSet.has(name)) {
+            secretSet.add(name);
+            secretList.push(name);
+        }
+    };
+
+    if (options?.secretNames) {
+        for (const name of options.secretNames) {
+            addSecretName(name);
+        }
+    }
+    if (options?.secrets) {
+        for (const item of options.secrets) {
+            if (typeof item === "string") {
+                addSecretName(item);
+            } else if (item instanceof Secret) {
+                if (item.kind === "ref" && item.name) {
+                    addSecretName(item.name);
+                } else if (item.kind === "dict") {
+                    Object.assign(mergedEnv, item.resolveInlineEntries());
+                }
+            } else {
+                throw new Error("each entry in secrets must be a Secret or string");
+            }
+        }
+    }
+    if (options?.env) {
+        Object.assign(mergedEnv, options.env);
+    }
+
+    return { env: mergedEnv, secretNames: secretList };
 }
 
 export function resolveExecWorkdirAndTimeout(options?: {
@@ -251,10 +351,11 @@ export class SandboxProcess {
         options?: SpawnOptions,
     ): Promise<SandboxProcess> {
         const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
+        const { env, secretNames } = resolveExecSecretsAndEnv(options);
         const start: ExecStart = {
             argv: [...argv],
             tty: false,
-            env: options?.env ? { ...options.env } : {},
+            env,
         };
         if (workdir) {
             start.workdir = workdir;
@@ -262,8 +363,8 @@ export class SandboxProcess {
         if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
             start.timeoutSeconds = timeoutSeconds;
         }
-        if (options?.secretNames && options.secretNames.length > 0) {
-            start.secretNames = [...options.secretNames];
+        if (secretNames.length > 0) {
+            start.secretNames = secretNames;
         }
         const startFrame: ExecClientFrame = { frame: "start", start };
 

@@ -1,0 +1,354 @@
+/**
+ * Modal-style `Secret` value/reference class and workspace secret management
+ * backed by `/v3/sandboxes/environment-variables`.
+ */
+
+import { SandboxStreamError } from "./errors.js";
+import {
+    apiRequest,
+    asRecord,
+    getDefaultSandboxClient,
+    isSandboxHttpClient,
+    parseOptionalDate,
+    type SandboxHttpClient,
+} from "./http.js";
+
+const RESERVED_ENV_PREFIX = "SANDBOX_";
+const INSPECT_CUSTOM_SYMBOL: symbol = Symbol.for("nodejs.util.inspect.custom");
+
+export interface SecretEnvVarInfo {
+    readonly name: string;
+    readonly type: string;
+    readonly createdAt?: Date;
+    readonly updatedAt?: Date;
+}
+
+export interface SecretFromNameOptions {
+    envVar?: string;
+}
+
+export interface SecretFromLocalEnvironOptions {
+    allowMissing?: boolean;
+}
+
+function validateEnvName(name: string, what: string): string {
+    if (typeof name !== "string" || !name.trim()) {
+        throw new Error(`${what} must be a non-empty string`);
+    }
+    if (name.includes("=") || name.includes("\0") || /\s/.test(name)) {
+        throw new Error(`${what} must not contain '=', whitespace, or NUL bytes`);
+    }
+    if (name.startsWith(RESERVED_ENV_PREFIX)) {
+        throw new Error(`${what} ${JSON.stringify(name)} is reserved (starts with ${RESERVED_ENV_PREFIX})`);
+    }
+    return name;
+}
+
+function validateSecretValue(value: unknown, keyName: string): string {
+    if (typeof value !== "string") {
+        throw new Error(`secret value for ${JSON.stringify(keyName)} must be a string`);
+    }
+    if (value.includes("\0")) {
+        throw new Error(`secret value for ${JSON.stringify(keyName)} must not contain NUL bytes`);
+    }
+    return value;
+}
+
+function parseDotenvContent(content: string): Record<string, string> {
+    const result: Record<string, string> = {};
+    const lines = content.split(/\r?\n/);
+
+    for (const rawLine of lines) {
+        let line = rawLine.trim();
+        if (!line || line.startsWith("#")) {
+            continue;
+        }
+        if (line.startsWith("export ") || line.startsWith("export\t")) {
+            line = line.slice("export".length).trim();
+        }
+        const eqIdx = line.indexOf("=");
+        if (eqIdx <= 0) {
+            continue;
+        }
+        const key = line.slice(0, eqIdx).trim();
+        let val = line.slice(eqIdx + 1).trim();
+
+        if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+            val = val
+                .slice(1, -1)
+                .replace(/\\n/g, "\n")
+                .replace(/\\r/g, "\r")
+                .replace(/\\t/g, "\t")
+                .replace(/\\"/g, '"')
+                .replace(/\\\\/g, "\\");
+        } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+            val = val.slice(1, -1);
+        } else {
+            // Strip inline comments preceded by whitespace on unquoted lines.
+            const commentIdx = val.search(/\s+#/);
+            if (commentIdx >= 0) {
+                val = val.slice(0, commentIdx).trim();
+            }
+        }
+
+        result[key] = val;
+    }
+
+    return result;
+}
+
+function envVarInfoFromRecord(raw: Record<string, unknown>): SecretEnvVarInfo {
+    return {
+        name: String(raw.name ?? ""),
+        type: String(raw.type ?? "secret"),
+        createdAt: parseOptionalDate(raw.created_at),
+        updatedAt: parseOptionalDate(raw.updated_at),
+    };
+}
+
+/**
+ * Immutable secret specification for sandboxes and exec calls.
+ *
+ * Secret values are always redacted in `toString()`, `toJSON()`, and Node's
+ * `util.inspect` so credentials never leak into logs or serialized output.
+ */
+export class Secret {
+    private readonly _kind: "ref" | "dict";
+    private readonly _name: string | undefined;
+    private readonly _envVar: string | undefined;
+    private readonly _values: Readonly<Record<string, string>>;
+
+    private constructor(init: {
+        kind: "ref" | "dict";
+        name?: string;
+        envVar?: string;
+        values?: Record<string, string>;
+    }) {
+        this._kind = init.kind;
+        this._name = init.name;
+        this._envVar = init.envVar;
+        this._values = Object.freeze({ ...(init.values ?? {}) });
+    }
+
+    // ------------------------------------------------------------ Static Constructors
+
+    /**
+     * Reference a workspace secret saved under `/v3/sandboxes/environment-variables`.
+     */
+    public static fromName(name: string, options?: SecretFromNameOptions): Secret {
+        const cleanName = validateEnvName(name, "secret name");
+        const envVar =
+            options?.envVar !== undefined
+                ? validateEnvName(options.envVar, "envVar")
+                : cleanName;
+        return new Secret({ kind: "ref", name: cleanName, envVar });
+    }
+
+    /**
+     * Wrap an inline key-value map of secrets (defensively copied).
+     */
+    public static fromDict(values: Record<string, string>): Secret {
+        if (typeof values !== "object" || values === null || Array.isArray(values)) {
+            throw new Error("Secret.fromDict requires an object mapping strings to strings");
+        }
+        const copy: Record<string, string> = {};
+        for (const [k, v] of Object.entries(values)) {
+            const cleanKey = validateEnvName(k, "secret key");
+            copy[cleanKey] = validateSecretValue(v, cleanKey);
+        }
+        return new Secret({ kind: "dict", values: copy });
+    }
+
+    /**
+     * Capture one or more variables from the local process environment (`process.env`).
+     */
+    public static fromLocalEnviron(
+        names: readonly string[],
+        options?: SecretFromLocalEnvironOptions,
+    ): Secret {
+        const allowMissing = options?.allowMissing ?? false;
+        const envSource: Record<string, string | undefined> =
+            typeof process !== "undefined" && process.env ? process.env : {};
+        const found: Record<string, string> = {};
+        const missing: string[] = [];
+
+        for (const rawName of names) {
+            const key = validateEnvName(rawName, "environment variable name");
+            const val = envSource[key];
+            if (val === undefined) {
+                if (!allowMissing) {
+                    missing.push(key);
+                }
+            } else {
+                found[key] = val;
+            }
+        }
+        if (missing.length > 0) {
+            throw new Error(`missing required local environment variable(s): ${missing.join(", ")}`);
+        }
+        return Secret.fromDict(found);
+    }
+
+    /**
+     * Parse a local `.env` file into an inline `Secret` (lazy-loads `node:fs/promises`).
+     */
+    public static async fromDotenv(filePath = ".env"): Promise<Secret> {
+        if (typeof filePath !== "string" || !filePath.trim()) {
+            throw new Error("dotenv path must be a non-empty string");
+        }
+        const fs = await import("node:fs/promises");
+        const content = await fs.readFile(filePath, "utf-8");
+        return Secret.fromDict(parseDotenvContent(content));
+    }
+
+    // ------------------------------------------------------------ Workspace CRUD
+
+    public static set(name: string, value: string): Promise<SecretEnvVarInfo>;
+    public static set(
+        client: SandboxHttpClient,
+        name: string,
+        value: string,
+    ): Promise<SecretEnvVarInfo>;
+    public static async set(
+        clientOrName: SandboxHttpClient | string,
+        nameOrValue: string,
+        maybeValue?: string,
+    ): Promise<SecretEnvVarInfo> {
+        const hasClient = isSandboxHttpClient(clientOrName);
+        const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
+        const name = validateEnvName(hasClient ? nameOrValue : clientOrName, "secret name");
+        const value = validateSecretValue(hasClient ? maybeValue : nameOrValue, name);
+        if (!value) {
+            throw new Error("secret value must be a non-empty string");
+        }
+
+        const { data } = await apiRequest(client, "POST", "sandboxes/environment-variables", {
+            json: { name, type: "secret", value },
+        });
+        return envVarInfoFromRecord(asRecord(data));
+    }
+
+    public static delete(name: string): Promise<void>;
+    public static delete(client: SandboxHttpClient, name: string): Promise<void>;
+    public static async delete(
+        clientOrName: SandboxHttpClient | string,
+        maybeName?: string,
+    ): Promise<void> {
+        const hasClient = isSandboxHttpClient(clientOrName);
+        const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
+        const name = validateEnvName(hasClient ? (maybeName as string) : clientOrName, "secret name");
+
+        try {
+            await apiRequest(
+                client,
+                "DELETE",
+                `sandboxes/environment-variables/${encodeURIComponent(name)}`,
+            );
+        } catch (err) {
+            if (
+                err instanceof SandboxStreamError &&
+                (err.code === "not_found" || err.details.http_status === 404)
+            ) {
+                return;
+            }
+            throw err;
+        }
+    }
+
+    public static async list(client?: SandboxHttpClient): Promise<SecretEnvVarInfo[]> {
+        const resolvedClient = client ?? getDefaultSandboxClient();
+        const results: SecretEnvVarInfo[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+
+        while (true) {
+            const params: Record<string, string | undefined> = { type: "secret" };
+            if (cursor !== undefined) {
+                params.cursor = cursor;
+            }
+            const { data } = await apiRequest(resolvedClient, "GET", "sandboxes/environment-variables", {
+                params,
+            });
+            if (Array.isArray(data)) {
+                for (const item of data) {
+                    results.push(envVarInfoFromRecord(asRecord(item)));
+                }
+                return results;
+            }
+            const page = asRecord(data);
+            const items = Array.isArray(page.data) ? page.data : [];
+            for (const item of items) {
+                results.push(envVarInfoFromRecord(asRecord(item)));
+            }
+            const nextCursor = page.next_cursor;
+            if (typeof nextCursor !== "string" || !nextCursor || seenCursors.has(nextCursor)) {
+                return results;
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+        }
+    }
+
+    // ------------------------------------------------------------ Inspection & Accessors
+
+    public get kind(): "ref" | "dict" {
+        return this._kind;
+    }
+
+    public get name(): string | undefined {
+        return this._name;
+    }
+
+    public get envVar(): string | undefined {
+        return this._envVar;
+    }
+
+    public get keys(): string[] {
+        if (this._kind === "ref") {
+            return this._envVar ? [this._envVar] : [];
+        }
+        return Object.keys(this._values).sort();
+    }
+
+    public toEnvRef(): { ref: string } {
+        if (this._kind !== "ref" || !this._name) {
+            throw new Error(
+                "inline Secret.fromDict() cannot be used as a single env ref; pass it in options.secrets instead",
+            );
+        }
+        return { ref: this._name };
+    }
+
+    public resolveInlineEntries(): Record<string, string> {
+        if (this._kind !== "dict") {
+            return {};
+        }
+        return { ...this._values };
+    }
+
+    public toString(): string {
+        if (this._kind === "ref") {
+            const extra =
+                this._envVar && this._envVar !== this._name
+                    ? `, envVar=${JSON.stringify(this._envVar)}`
+                    : "";
+            return `Secret(ref=${JSON.stringify(this._name)}${extra})`;
+        }
+        return `Secret(keys=[${Object.keys(this._values).sort().join(", ")}])`;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        if (this._kind === "ref") {
+            return { ref: this._name };
+        }
+        return { keys: Object.keys(this._values).sort(), redacted: true };
+    }
+}
+
+Object.defineProperty(Secret.prototype, INSPECT_CUSTOM_SYMBOL, {
+    value(this: Secret): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});

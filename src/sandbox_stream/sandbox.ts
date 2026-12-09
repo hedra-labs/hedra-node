@@ -18,6 +18,7 @@ import {
 } from "./http.js";
 import { Image } from "./image.js";
 import type { SandboxProcess, SpawnOptions } from "./process.js";
+import { Secret } from "./secret.js";
 import {
     getSessionManagerForClient,
     type SandboxSessionManager,
@@ -28,6 +29,7 @@ import {
     type CpOptions,
     type ExecOptions,
     type ExecTtyOptions,
+    type LogsOptions,
     type PortForward,
     type PortForwardOptions,
     SandboxStream,
@@ -43,6 +45,9 @@ import {
     sha256Hex,
     validateRemotePath,
 } from "./tar.js";
+import { type SandboxVolumeMount, Volume } from "./volume.js";
+
+export type { SandboxVolumeMount };
 
 const TERMINAL_SANDBOX_STATUSES = new Set<string>([
     "ended",
@@ -132,11 +137,6 @@ const BLOB_PUSH_SCRIPT =
 
 // ------------------------------------------------------------------ Data Models
 
-export interface SandboxVolumeMount {
-    readonly name: string;
-    readonly path: string;
-}
-
 export interface SandboxTunnel {
     readonly id: string;
     readonly port: number;
@@ -223,9 +223,10 @@ export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOption
     shmGb?: number;
     command?: readonly string[];
     idle?: boolean;
-    env?: Record<string, string | Record<string, string>>;
+    env?: Record<string, string | Record<string, string> | Secret>;
+    secrets?: readonly (Secret | string)[];
     labels?: Record<string, string>;
-    volumes?: Record<string, string> | readonly SandboxVolumeMount[];
+    volumes?: Record<string, string | Volume> | readonly SandboxVolumeMount[];
     timeout?: number;
     idleTimeout?: number;
     spot?: boolean;
@@ -290,6 +291,17 @@ export interface SnapshotFilesystemOptions {
     pollInterval?: number;
 }
 
+export interface PauseOptions {
+    excludePaths?: readonly string[];
+    wait?: boolean;
+    timeout?: number;
+    pollInterval?: number;
+}
+
+export interface SandboxLogsOptions extends LogsOptions {
+    raw?: boolean;
+}
+
 export interface TerminateOptions {
     wait?: boolean;
     timeout?: number;
@@ -312,7 +324,7 @@ export function normalizeGpuShape(value: string): string {
 }
 
 export function normalizeVolumes(
-    volumes: Record<string, string> | readonly SandboxVolumeMount[],
+    volumes: Record<string, string | Volume> | readonly SandboxVolumeMount[],
 ): SandboxVolumeMount[] {
     const out: SandboxVolumeMount[] = [];
     if (Array.isArray(volumes)) {
@@ -323,11 +335,14 @@ export function normalizeVolumes(
             out.push({ name: item.name.trim(), path: item.path.trim() });
         }
     } else {
-        for (const [mountPath, volName] of Object.entries(volumes)) {
-            if (typeof volName !== "string") {
-                throw new Error(`volume name for ${JSON.stringify(mountPath)} must be a string`);
+        for (const [mountPath, volOrName] of Object.entries(volumes)) {
+            if (volOrName instanceof Volume) {
+                out.push(volOrName.mount(mountPath.trim()));
+            } else if (typeof volOrName === "string") {
+                out.push({ name: volOrName.trim(), path: mountPath.trim() });
+            } else {
+                throw new Error(`volume entry for ${JSON.stringify(mountPath)} must be a string or Volume`);
             }
-            out.push({ name: volName.trim(), path: mountPath.trim() });
         }
     }
 
@@ -661,12 +676,43 @@ export class Sandbox {
         }
         payload.idle = effectiveIdle;
 
-        if (options.env !== undefined) {
+        if (options.env !== undefined || options.secrets !== undefined) {
             const envObj: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(options.env)) {
-                envObj[k] = typeof v === "string" ? v : { ...v };
+            if (options.secrets !== undefined) {
+                for (const item of options.secrets) {
+                    if (typeof item === "string") {
+                        const trimmed = item.trim();
+                        if (!trimmed) {
+                            throw new Error("secret name must be a non-empty string");
+                        }
+                        envObj[trimmed] = { ref: trimmed };
+                    } else if (item instanceof Secret) {
+                        if (item.kind === "ref" && item.name) {
+                            envObj[item.envVar ?? item.name] = item.toEnvRef();
+                        } else if (item.kind === "dict") {
+                            for (const [k, v] of Object.entries(item.resolveInlineEntries())) {
+                                envObj[k] = v;
+                            }
+                        }
+                    } else {
+                        throw new Error("each entry in secrets must be a Secret or string");
+                    }
+                }
             }
-            payload.env = envObj;
+            if (options.env !== undefined) {
+                for (const [k, v] of Object.entries(options.env)) {
+                    if (v instanceof Secret) {
+                        envObj[k] = v.toEnvRef();
+                    } else if (typeof v === "string") {
+                        envObj[k] = v;
+                    } else {
+                        envObj[k] = { ...v };
+                    }
+                }
+            }
+            if (Object.keys(envObj).length > 0) {
+                payload.env = envObj;
+            }
         }
         if (options.labels !== undefined) {
             payload.labels = { ...options.labels };
@@ -755,6 +801,133 @@ export class Sandbox {
         }
 
         return sandbox;
+    }
+
+    public static createIfNotExists(
+        name: string,
+        options?: Omit<SandboxCreateOptions, "name">,
+    ): Promise<Sandbox>;
+    public static createIfNotExists(
+        client: SandboxHttpClient,
+        name: string,
+        options?: Omit<SandboxCreateOptions, "name">,
+    ): Promise<Sandbox>;
+    public static async createIfNotExists(
+        clientOrName: SandboxHttpClient | string,
+        nameOrOptions?: string | Omit<SandboxCreateOptions, "name">,
+        maybeOptions?: Omit<SandboxCreateOptions, "name">,
+    ): Promise<Sandbox> {
+        const hasClient = isSandboxHttpClient(clientOrName);
+        const client: SandboxHttpClient = hasClient ? clientOrName : getDefaultSandboxClient();
+        const name = hasClient ? (nameOrOptions as string) : clientOrName;
+        const options = hasClient
+            ? maybeOptions
+            : (nameOrOptions as Omit<SandboxCreateOptions, "name"> | undefined);
+
+        if (!name || !name.trim()) {
+            throw new Error("name must be a non-empty string");
+        }
+
+        const handleOpts: SandboxHandleOptions = {
+            replica: options?.replica,
+            sessionManager: options?.sessionManager,
+            brokerInsecure: options?.brokerInsecure,
+            brokerRootCertificates: options?.brokerRootCertificates,
+        };
+        const shouldWait = options?.wait ?? true;
+
+        try {
+            const existing = await Sandbox.fromName(client, name, handleOpts);
+            if (!TERMINAL_SANDBOX_STATUSES.has(existing.status)) {
+                if (shouldWait) {
+                    await existing.waitUntilActive({
+                        timeout: options?.readyTimeout ?? 600.0,
+                        pollInterval: options?.pollInterval ?? 1.0,
+                        waitSeconds: options?.waitSeconds,
+                        probeExec: options?.probeExec ?? true,
+                        signal: options?.signal,
+                    });
+                }
+                return existing;
+            }
+        } catch (err) {
+            if (
+                !(
+                    err instanceof SandboxStreamError &&
+                    (err.code === "not_found" || err.details.http_status === 404)
+                )
+            ) {
+                throw err;
+            }
+        }
+
+        try {
+            return await Sandbox.create(client, { ...options, name });
+        } catch (err) {
+            if (
+                err instanceof SandboxStreamError &&
+                (err.details.http_status === 409 ||
+                    err.code === "already_exists" ||
+                    err.code === "conflict")
+            ) {
+                const raced = await Sandbox.fromName(client, name, handleOpts);
+                if (shouldWait) {
+                    await raced.waitUntilActive({
+                        timeout: options?.readyTimeout ?? 600.0,
+                        pollInterval: options?.pollInterval ?? 1.0,
+                        waitSeconds: options?.waitSeconds,
+                        probeExec: options?.probeExec ?? true,
+                        signal: options?.signal,
+                    });
+                }
+                return raced;
+            }
+            throw err;
+        }
+    }
+
+    public static resume(
+        snapshot: SandboxSnapshot | string,
+        options?: Omit<SandboxCreateOptions, "image">,
+    ): Promise<Sandbox>;
+    public static resume(
+        client: SandboxHttpClient,
+        snapshot: SandboxSnapshot | string,
+        options?: Omit<SandboxCreateOptions, "image">,
+    ): Promise<Sandbox>;
+    public static async resume(
+        clientOrSnap: SandboxHttpClient | SandboxSnapshot | string,
+        snapOrOptions?: SandboxSnapshot | string | Omit<SandboxCreateOptions, "image">,
+        maybeOptions?: Omit<SandboxCreateOptions, "image">,
+    ): Promise<Sandbox> {
+        const hasClient = isSandboxHttpClient(clientOrSnap);
+        const client: SandboxHttpClient = hasClient ? clientOrSnap : getDefaultSandboxClient();
+        const snapshotArg = hasClient
+            ? (snapOrOptions as SandboxSnapshot | string)
+            : (clientOrSnap as SandboxSnapshot | string);
+        const options = hasClient
+            ? maybeOptions
+            : (snapOrOptions as Omit<SandboxCreateOptions, "image"> | undefined);
+
+        let snap: SandboxSnapshot;
+        if (typeof snapshotArg === "string") {
+            if (!snapshotArg.trim()) {
+                throw new Error("snapshot id must be a non-empty string");
+            }
+            const { data } = await apiRequest(
+                client,
+                "GET",
+                `sandboxes/snapshots/${encodeURIComponent(snapshotArg)}`,
+            );
+            snap = snapshotFromRecord(asRecord(data));
+        } else {
+            snap = snapshotArg;
+        }
+
+        return Sandbox.create(client, {
+            ...options,
+            image: snap.toImage(),
+        });
     }
 
     public static fromId(sandboxId: string, options?: SandboxHandleOptions): Promise<Sandbox>;
@@ -1538,7 +1711,61 @@ export class Sandbox {
         }
     }
 
+    /**
+     * Preserve filesystem state via a snapshot and terminate the live sandbox
+     * so compute billing stops immediately.
+     *
+     * Note: `pause()` preserves disk/filesystem state (resume with
+     * `Sandbox.resume(snapshot)` or `client.sandboxes.resume(snapshot)`);
+     * live RAM and running processes are not preserved until native memory
+     * checkpoints are available.
+     */
+    public async pause(options?: PauseOptions): Promise<SandboxSnapshot> {
+        const snap = await this.snapshotFilesystem({
+            excludePaths: options?.excludePaths,
+            wait: true,
+            timeout: options?.timeout,
+            pollInterval: options?.pollInterval,
+        });
+        await this.terminate({
+            wait: options?.wait ?? true,
+            timeout: options?.timeout,
+            pollInterval: options?.pollInterval,
+        });
+        return snap;
+    }
+
     // ------------------------------------------------------------ Streaming Delegation
+
+    public logs(options: SandboxLogsOptions & { raw: true }): AsyncGenerator<Uint8Array>;
+    public logs(options?: SandboxLogsOptions & { raw?: false }): AsyncGenerator<string>;
+    public async *logs(options?: SandboxLogsOptions): AsyncGenerator<string | Uint8Array> {
+        const rawMode = options?.raw === true;
+        const decoder = rawMode ? undefined : new TextDecoder("utf-8", { fatal: false });
+        for await (const chunk of this.stream.logs({
+            since: options?.since,
+            follow: options?.follow,
+            signal: options?.signal,
+        })) {
+            if (chunk.data.length === 0) {
+                continue;
+            }
+            if (rawMode) {
+                yield chunk.data;
+            } else {
+                const decoded = (decoder as TextDecoder).decode(chunk.data, { stream: true });
+                if (decoded.length > 0) {
+                    yield decoded;
+                }
+            }
+        }
+        if (decoder) {
+            const tail = decoder.decode();
+            if (tail.length > 0) {
+                yield tail;
+            }
+        }
+    }
 
     public async exec(
         argv: string | readonly string[],

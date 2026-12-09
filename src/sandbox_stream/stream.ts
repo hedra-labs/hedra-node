@@ -10,6 +10,7 @@ import {
 import { SandboxFilesystem } from "./filesystem.js";
 import {
     normalizeInputBytes,
+    resolveExecSecretsAndEnv,
     resolveExecWorkdirAndTimeout,
     SandboxProcess,
     type SpawnOptions,
@@ -19,10 +20,14 @@ import {
     type ExecClientFrame,
     type ExecServerFrame,
     type ExecStart,
+    type LogChunk,
+    type LogsRequest,
     type PortClientFrame,
     type PortServerFrame,
+    type ProtoTimestamp,
     Stream,
 } from "./proto.js";
+import type { Secret } from "./secret.js";
 import {
     getSessionManagerForClient,
     type SandboxSessionManager,
@@ -201,6 +206,7 @@ export interface ExecOptions {
     timeoutSeconds?: number;
     timeout?: number;
     secretNames?: readonly string[];
+    secrets?: readonly (Secret | string)[];
     signal?: AbortSignal;
 }
 
@@ -213,6 +219,24 @@ export interface ExecTtyOptions {
     timeoutSeconds?: number;
     timeout?: number;
     secretNames?: readonly string[];
+    secrets?: readonly (Secret | string)[];
+}
+
+export type LogStreamName = "stdout" | "stderr" | "unspecified";
+
+export interface LogChunkEvent {
+    readonly data: Uint8Array;
+    readonly text: string;
+    readonly stream: LogStreamName;
+    readonly at?: Date;
+    readonly sessionId?: string;
+    readonly eof: boolean;
+}
+
+export interface LogsOptions {
+    since?: Date;
+    follow?: boolean;
+    signal?: AbortSignal;
 }
 
 export interface PortForwardOptions {
@@ -752,10 +776,11 @@ export class SandboxStream {
         }
 
         const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
+        const { env, secretNames } = resolveExecSecretsAndEnv(options);
         const start: ExecStart = {
             argv: [...argvList],
             tty: false,
-            env: options?.env ? { ...options.env } : {},
+            env,
         };
         if (workdir) {
             start.workdir = workdir;
@@ -763,8 +788,8 @@ export class SandboxStream {
         if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
             start.timeoutSeconds = timeoutSeconds;
         }
-        if (options?.secretNames && options.secretNames.length > 0) {
-            start.secretNames = [...options.secretNames];
+        if (secretNames.length > 0) {
+            start.secretNames = secretNames;
         }
         const startFrame: ExecClientFrame = { frame: "start", start };
 
@@ -954,11 +979,12 @@ export class SandboxStream {
             throw new Error("rows and cols must be positive integers");
         }
         const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
+        const { env, secretNames } = resolveExecSecretsAndEnv(options);
         const argvList = normalizeArgv(argv);
         const start: ExecStart = {
             argv: [...argvList],
             tty: true,
-            env: options?.env ? { ...options.env } : {},
+            env,
             rows,
             cols,
         };
@@ -968,8 +994,8 @@ export class SandboxStream {
         if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
             start.timeoutSeconds = timeoutSeconds;
         }
-        if (options?.secretNames && options.secretNames.length > 0) {
-            start.secretNames = [...options.secretNames];
+        if (secretNames.length > 0) {
+            start.secretNames = secretNames;
         }
         const startFrame: ExecClientFrame = { frame: "start", start };
 
@@ -1008,6 +1034,128 @@ export class SandboxStream {
             }
         }
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+    }
+
+    public async *logs(options?: LogsOptions): AsyncGenerator<LogChunkEvent> {
+        const req: LogsRequest = {
+            follow: options?.follow ?? false,
+        };
+        if (options?.since !== undefined) {
+            const ms = options.since.getTime();
+            const seconds = Math.floor(ms / 1000);
+            const nanos = Math.round((ms - seconds * 1000) * 1_000_000);
+            req.since = { seconds, nanos };
+        }
+
+        const tsToDate = (ts?: ProtoTimestamp): Date | undefined => {
+            if (!ts || (ts.seconds === 0 && ts.nanos === 0)) {
+                return undefined;
+            }
+            return new Date(ts.seconds * 1000 + ts.nanos / 1_000_000);
+        };
+
+        let staleToken: string | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const session = await this.manager.getSession(this._sandboxId, this._replica, {
+                forceRefresh: attempt > 0,
+                staleToken,
+            });
+            const call = session.client.Logs(req, session.metadata);
+            const buffer: LogChunkEvent[] = [];
+            let ended = false;
+            let streamErr: unknown;
+            let waiter: (() => void) | undefined;
+            const wake = (): void => {
+                const w = waiter;
+                waiter = undefined;
+                if (w) {
+                    w();
+                }
+            };
+
+            call.on("data", (chunk: LogChunk) => {
+                const streamName: LogStreamName =
+                    chunk.stream === Stream.STDOUT
+                        ? "stdout"
+                        : chunk.stream === Stream.STDERR
+                          ? "stderr"
+                          : "unspecified";
+                buffer.push({
+                    data: chunk.data,
+                    text: textDecoder.decode(chunk.data),
+                    stream: streamName,
+                    at: tsToDate(chunk.at),
+                    sessionId: chunk.sessionId || undefined,
+                    eof: chunk.eof,
+                });
+                wake();
+            });
+            call.on("error", (err: unknown) => {
+                streamErr = err;
+                ended = true;
+                wake();
+            });
+            call.on("end", () => {
+                ended = true;
+                wake();
+            });
+
+            const onAbort = (): void => {
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+            };
+            if (options?.signal) {
+                if (options.signal.aborted) {
+                    onAbort();
+                } else {
+                    options.signal.addEventListener("abort", onAbort, { once: true });
+                }
+            }
+
+            let yieldedAny = false;
+            let shouldRetry = false;
+            try {
+                while (true) {
+                    while (buffer.length > 0) {
+                        yieldedAny = true;
+                        yield buffer.shift() as LogChunkEvent;
+                    }
+                    if (ended) {
+                        if (streamErr !== undefined) {
+                            if (attempt === 0 && !yieldedAny && isGrpcAuthError(streamErr)) {
+                                this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                                staleToken = session.credentials.token;
+                                shouldRetry = true;
+                                break;
+                            }
+                            if (options?.signal?.aborted) {
+                                return;
+                            }
+                            throw fromGrpcError(streamErr);
+                        }
+                        return;
+                    }
+                    await new Promise<void>((resolve) => {
+                        waiter = resolve;
+                    });
+                }
+            } finally {
+                if (options?.signal) {
+                    options.signal.removeEventListener("abort", onAbort);
+                }
+                try {
+                    call.cancel();
+                } catch {
+                    // ignore
+                }
+            }
+            if (!shouldRetry) {
+                return;
+            }
+        }
     }
 
     public async spawn(argv: string | readonly string[], options?: SpawnOptions): Promise<SandboxProcess> {

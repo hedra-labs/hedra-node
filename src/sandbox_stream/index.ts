@@ -1,4 +1,4 @@
-export { type ClientSandboxStreamOptions, HedraClient } from "./client.js";
+export { type ClientSandboxStreamOptions, HedraClient, SandboxesClient } from "./client.js";
 export {
     fromGrpcError,
     isGrpcAuthError,
@@ -146,12 +146,14 @@ export {
     normalizeGpuShape,
     normalizeVolumes,
     type OpenTunnelOptions,
+    type PauseOptions,
     Sandbox,
     type SandboxConnectToken,
     type SandboxCpOptions,
     type SandboxCreateOptions,
     type SandboxHandleOptions,
     type SandboxListOptions,
+    type SandboxLogsOptions,
     SandboxSnapshot,
     type SandboxTunnel,
     type SandboxUpdatePatch,
@@ -160,6 +162,12 @@ export {
     type TerminateOptions,
     type WaitUntilActiveOptions,
 } from "./sandbox.js";
+export {
+    Secret,
+    type SecretEnvVarInfo,
+    type SecretFromLocalEnvironOptions,
+    type SecretFromNameOptions,
+} from "./secret.js";
 export {
     type ActiveSession,
     closeSandboxStreams,
@@ -183,9 +191,20 @@ export {
     ExecResult,
     type ExecResultInit,
     type ExecTtyOptions,
+    type LogChunkEvent,
+    type LogsOptions,
+    type LogStreamName,
     type OutputCallback,
     PortForward,
     type PortForwardOptions,
     SandboxStream,
     TTYSession,
 } from "./stream.js";
+export {
+    validateVolumeName,
+    Volume,
+    type VolumeCreateOptions,
+    type VolumeFileEntry,
+    type VolumeInfo,
+    type VolumeListFilesOptions,
+} from "./volume.js";

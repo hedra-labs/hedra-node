@@ -4,6 +4,7 @@ import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as util from "node:util";
 import * as zlib from "node:zlib";
 import * as grpc from "@grpc/grpc-js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -70,15 +71,20 @@ import {
     fromGrpcError,
     HedraClient,
     Image,
+    type LogChunk,
+    type LogsRequest,
     normalizeGpuShape,
     normalizeVolumes,
     type PortClientFrame,
     type PortServerFrame,
     Sandbox,
     SandboxDisconnectedError,
+    SandboxesClient,
     SandboxSessionManager,
     type SandboxStream,
+    Secret,
     Stream,
+    Volume,
 } from "../../src/index.js";
 import { decodeTarArchive, encodeTarArchive } from "../../src/sandbox_stream/tar.js";
 
@@ -431,6 +437,17 @@ class MockSessionBroker {
                             });
                             return;
                         }
+                        if (started.argv[0] === "split-utf8-lines") {
+                            finished = true;
+                            const full = textEncoder.encode("héllo 🌍\r\nline2\npartial");
+                            // Split right inside the 2-byte é and 4-byte 🌍
+                            call.write({ frame: "data", data: { stream: Stream.STDOUT, chunk: full.subarray(0, 2) } });
+                            call.write({ frame: "data", data: { stream: Stream.STDOUT, chunk: full.subarray(2, 9) } });
+                            call.write({ frame: "data", data: { stream: Stream.STDOUT, chunk: full.subarray(9) } });
+                            call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                            call.end();
+                            return;
+                        }
                         if (started.argv[0] === "hang-forever") {
                             call.write({
                                 frame: "data",
@@ -488,6 +505,31 @@ class MockSessionBroker {
                         liveChild.kill();
                     }
                 });
+            },
+
+            Logs: (call: grpc.ServerWritableStream<LogsRequest, LogChunk>) => {
+                const auth = this.checkAuth(call.metadata);
+                if (!auth.ok) {
+                    call.emit("error", auth.err);
+                    return;
+                }
+                const full = textEncoder.encode("hi 🚀\nsecond\n");
+                // Split inside the 4-byte rocket emoji (bytes 3..6)
+                call.write({
+                    data: full.subarray(0, 5),
+                    at: { seconds: 1_700_000_000, nanos: 0 },
+                    sessionId: "sess_1",
+                    eof: false,
+                    stream: Stream.STDOUT,
+                });
+                call.write({
+                    data: full.subarray(5),
+                    at: { seconds: 1_700_000_001, nanos: 0 },
+                    sessionId: "sess_1",
+                    eof: true,
+                    stream: Stream.STDOUT,
+                });
+                call.end();
             },
 
             PortForward: (call: grpc.ServerDuplexStream<PortClientFrame, PortServerFrame>) => {
@@ -754,6 +796,9 @@ class MockControlPlane {
     public tunnelsBySandbox = new Map<string, Map<number, Record<string, unknown>>>();
     public snapshots = new Map<string, Record<string, unknown>>();
     public builds = new Map<string, { polls: number; record: Record<string, unknown> }>();
+    public envVars = new Map<string, Record<string, unknown>>();
+    public volumes = new Map<string, Record<string, unknown>>();
+    public volumesEnabled = true;
     public sessionMintCount = 0;
     public nextSessionToken = "tok-valid";
     public transfersEnabled = true;
@@ -773,6 +818,9 @@ class MockControlPlane {
         this.tunnelsBySandbox.clear();
         this.snapshots.clear();
         this.builds.clear();
+        this.envVars.clear();
+        this.volumes.clear();
+        this.volumesEnabled = true;
         this.sessionMintCount = 0;
         this.nextSessionToken = "tok-valid";
         this.transfersEnabled = true;
@@ -888,6 +936,133 @@ class MockControlPlane {
             }
             this.sendJson(res, 200, b?.record ?? { id: buildCancelMatch[1], status: "cancelled" });
             return;
+        }
+
+        // Workspace environment variables (secrets)
+        if (p === "/sandboxes/environment-variables") {
+            if (record.method === "POST") {
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                const name = String(body.name);
+                const now = new Date().toISOString();
+                const entry = {
+                    name,
+                    type: String(body.type ?? "secret"),
+                    created_at: now,
+                    updated_at: now,
+                };
+                this.envVars.set(name, entry);
+                this.sendJson(res, 200, entry);
+                return;
+            }
+            if (record.method === "GET") {
+                const filterType = url.searchParams.get("type");
+                let items = Array.from(this.envVars.values());
+                if (filterType) {
+                    items = items.filter((item) => item.type === filterType);
+                }
+                this.sendJson(res, 200, { data: items, next_cursor: null });
+                return;
+            }
+        }
+        const envVarDeleteMatch = /^\/sandboxes\/environment-variables\/([^/]+)$/.exec(p);
+        if (record.method === "DELETE" && envVarDeleteMatch) {
+            const name = decodeURIComponent(envVarDeleteMatch[1]);
+            if (!this.envVars.has(name)) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "env var not found" } });
+                return;
+            }
+            this.envVars.delete(name);
+            res.statusCode = 204;
+            res.end();
+            return;
+        }
+
+        // Tigris Volumes routes
+        if (p === "/sandboxes/volumes" || p.startsWith("/sandboxes/volumes/")) {
+            if (!this.volumesEnabled) {
+                this.sendJson(res, 501, { error: { code: "UNIMPLEMENTED", message: "volumes not enabled" } });
+                return;
+            }
+            if (p === "/sandboxes/volumes") {
+                if (record.method === "POST") {
+                    const body = (parsedBody ?? {}) as Record<string, unknown>;
+                    const name = String(body.name);
+                    if (this.volumes.has(name)) {
+                        this.sendJson(res, 409, { error: { code: "ALREADY_EXISTS", message: "volume exists" } });
+                        return;
+                    }
+                    const vol = {
+                        id: `vol_${name}`,
+                        name,
+                        region: body.region ?? "us-east-1",
+                        size_bytes: 0,
+                        status: "ready",
+                        created_at: new Date().toISOString(),
+                        updated_at: new Date().toISOString(),
+                    };
+                    this.volumes.set(name, vol);
+                    this.sendJson(res, 201, vol);
+                    return;
+                }
+                if (record.method === "GET") {
+                    this.sendJson(res, 200, { data: Array.from(this.volumes.values()), next_cursor: null });
+                    return;
+                }
+            }
+            const volForkMatch = /^\/sandboxes\/volumes\/([^/]+)\/fork$/.exec(p);
+            if (record.method === "POST" && volForkMatch) {
+                const src = decodeURIComponent(volForkMatch[1]);
+                if (!this.volumes.has(src)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                const body = (parsedBody ?? {}) as Record<string, unknown>;
+                const target = String(body.name);
+                const forked = {
+                    id: `vol_${target}`,
+                    name: target,
+                    status: "ready",
+                    created_at: new Date().toISOString(),
+                };
+                this.volumes.set(target, forked);
+                this.sendJson(res, 201, forked);
+                return;
+            }
+            const volFilesMatch = /^\/sandboxes\/volumes\/([^/]+)\/files$/.exec(p);
+            if (record.method === "GET" && volFilesMatch) {
+                const name = decodeURIComponent(volFilesMatch[1]);
+                if (!this.volumes.has(name)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                    return;
+                }
+                this.sendJson(res, 200, {
+                    data: [{ path: "/data/model.bin", name: "model.bin", type: "file", size: 1024 }],
+                });
+                return;
+            }
+            const volItemMatch = /^\/sandboxes\/volumes\/([^/]+)$/.exec(p);
+            if (volItemMatch) {
+                const name = decodeURIComponent(volItemMatch[1]);
+                if (record.method === "GET") {
+                    const vol = this.volumes.get(name);
+                    if (!vol) {
+                        this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                        return;
+                    }
+                    this.sendJson(res, 200, vol);
+                    return;
+                }
+                if (record.method === "DELETE") {
+                    if (!this.volumes.has(name)) {
+                        this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "volume not found" } });
+                        return;
+                    }
+                    this.volumes.delete(name);
+                    res.statusCode = 204;
+                    res.end();
+                    return;
+                }
+            }
         }
 
         // Static snapshot routes
@@ -1806,11 +1981,28 @@ describe("sandbox_stream SDK", () => {
             expect(proc.poll()).toBeNull();
             await proc.writeStdin("hello");
             await proc.closeStdin();
-            const text = await proc.stdout.text();
+            const text = await proc.stdout.readText();
             expect(text).toContain("got:hello");
             const rc = await proc.wait();
             expect(rc).toBe(0);
             expect(proc.poll()).toBe(0);
+
+            // ProcessStream.lines() with split multi-byte UTF-8 and CRLF/LF/trailing partial line
+            const utf8Proc = await sb.spawn(["split-utf8-lines"]);
+            const lines: string[] = [];
+            for await (const line of utf8Proc.stdout.lines()) {
+                lines.push(line);
+            }
+            expect(lines).toEqual(["héllo 🌍", "line2", "partial"]);
+            expect(await utf8Proc.wait()).toBe(0);
+
+            const utf8Keep = await sb.spawn(["split-utf8-lines"]);
+            const keptLines: string[] = [];
+            for await (const line of utf8Keep.stdout.lines({ keepEnds: true })) {
+                keptLines.push(line);
+            }
+            expect(keptLines).toEqual(["héllo 🌍\r\n", "line2\n", "partial"]);
+            expect(await utf8Keep.wait()).toBe(0);
 
             // Kill a hanging process
             const hanger = await sb.spawn(["hang-forever"]);
@@ -1973,6 +2165,255 @@ describe("sandbox_stream SDK", () => {
             } finally {
                 await fs.rm(tmp, { recursive: true, force: true });
             }
+        });
+    });
+
+    // -------------------------------------------------------------- client.sandboxes, createIfNotExists, pause & resume
+
+    describe("client.sandboxes namespace, createIfNotExists, pause, and resume", () => {
+        it("exposes client.sandboxes (SandboxesClient) with .raw escape hatch and full lifecycle parity", async () => {
+            expect(client.sandboxes).toBeInstanceOf(SandboxesClient);
+            expect(client.sandboxes.raw).toBeUndefined();
+            (client as unknown as { sandboxesRaw?: unknown }).sandboxesRaw = { sentinel: true };
+            expect(client.sandboxes.raw).toEqual({ sentinel: true });
+            delete (client as unknown as { sandboxesRaw?: unknown }).sandboxesRaw;
+
+            // createIfNotExists: miss -> creates new sandbox
+            const sb1 = await client.sandboxes.createIfNotExists("sticky-dev", {
+                image: "ubuntu:24.04",
+                pollInterval: 0.01,
+            });
+            expect(sb1.name).toBe("sticky-dev");
+
+            // createIfNotExists: hit -> returns existing active sandbox without POST /sandboxes
+            const postsBefore = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").length;
+            const sb1Again = await client.sandboxes.createIfNotExists("sticky-dev", { pollInterval: 0.01 });
+            const postsAfter = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").length;
+            expect(sb1Again.id).toBe(sb1.id);
+            expect(postsAfter).toBe(postsBefore);
+
+            // get() works by id or name
+            expect((await client.sandboxes.get(sb1.id)).name).toBe("sticky-dev");
+            expect((await client.sandboxes.fromName("sticky-dev")).id).toBe(sb1.id);
+
+            // pause() snapshots filesystem + terminates compute; resume() launches from snapshot
+            const snap = await sb1.pause({ excludePaths: ["/tmp"], pollInterval: 0.01 });
+            expect(snap.status).toBe("ready");
+            expect(sb1.status).toBe("ended");
+
+            const resumedFromObj = await client.sandboxes.resume(snap, { pollInterval: 0.01 });
+            const resumeReq = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect(resumeReq?.body).toMatchObject({ image: snap.image });
+            expect(resumedFromObj.status).toBe("active");
+
+            // resume() also accepts snapshot ID string
+            const resumedFromId = await Sandbox.resume(client, snap.id, { wait: false });
+            expect(resumedFromId.id).toBeTruthy();
+
+            // createIfNotExists handles 409 conflict race cleanly
+            let getCount = 0;
+            api.customHandlers.set("GET /v3/sandboxes/raced-box", (_req, res) => {
+                getCount++;
+                if (getCount === 1) {
+                    res.statusCode = 404;
+                    res.setHeader("Content-Type", "application/json");
+                    res.end(JSON.stringify({ error: { code: "NOT_FOUND", message: "not found" } }));
+                    return true;
+                }
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        id: "sandbox_raced",
+                        name: "raced-box",
+                        status: "active",
+                        instances: [{ replica: 0, status: "running", restarting: false }],
+                    }),
+                );
+                return true;
+            });
+            api.customHandlers.set("POST /v3/sandboxes", (_req, res) => {
+                res.statusCode = 409;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "ALREADY_EXISTS", message: "exists" } }));
+                return true;
+            });
+            const raced = await Sandbox.createIfNotExists(client, "raced-box", { pollInterval: 0.01 });
+            expect(raced.id).toBe("sandbox_raced");
+        });
+    });
+
+    // -------------------------------------------------------------- Secret & Volume Classes
+
+    describe("Secret and Volume first-class helpers", () => {
+        it("constructs redacted Secrets, parses .env, manages workspace secrets, and wires into create/exec", async () => {
+            const refSecret = Secret.fromName("OPENAI_API_KEY");
+            const aliasedRef = Secret.fromName("PROD_DB_PASS", { envVar: "DB_PASSWORD" });
+            const inlineSecret = Secret.fromDict({ API_TOKEN: "super-secret-value-123" });
+
+            // Redaction across toString(), JSON.stringify(), and util.inspect()
+            expect(inlineSecret.toString()).not.toContain("super-secret-value-123");
+            expect(JSON.stringify(inlineSecret)).not.toContain("super-secret-value-123");
+            expect(util.inspect(inlineSecret)).not.toContain("super-secret-value-123");
+            expect(refSecret.toJSON()).toEqual({ ref: "OPENAI_API_KEY" });
+
+            // fromLocalEnviron
+            const prevLocal = process.env.TEST_HEDRA_LOCAL_SEC;
+            process.env.TEST_HEDRA_LOCAL_SEC = "local-val";
+            try {
+                const fromEnv = Secret.fromLocalEnviron(["TEST_HEDRA_LOCAL_SEC"]);
+                expect(fromEnv.resolveInlineEntries()).toEqual({ TEST_HEDRA_LOCAL_SEC: "local-val" });
+                expect(() => Secret.fromLocalEnviron(["DEFINITELY_MISSING_HEDRA_VAR"])).toThrow(/missing required/);
+                const allowed = Secret.fromLocalEnviron(["TEST_HEDRA_LOCAL_SEC", "DEFINITELY_MISSING_HEDRA_VAR"], {
+                    allowMissing: true,
+                });
+                expect(allowed.resolveInlineEntries()).toEqual({ TEST_HEDRA_LOCAL_SEC: "local-val" });
+            } finally {
+                if (prevLocal === undefined) {
+                    delete process.env.TEST_HEDRA_LOCAL_SEC;
+                } else {
+                    process.env.TEST_HEDRA_LOCAL_SEC = prevLocal;
+                }
+            }
+
+            // fromDotenv
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-dotenv-"));
+            try {
+                const envFile = path.join(tmp, ".env");
+                await fs.writeFile(
+                    envFile,
+                    [
+                        "# comment line",
+                        "",
+                        "PLAIN=hello # inline comment",
+                        'export DOUBLE="line1\\nline2"',
+                        "SINGLE='literal $val'",
+                    ].join("\n"),
+                );
+                const dotenvSec = await Secret.fromDotenv(envFile);
+                expect(dotenvSec.resolveInlineEntries()).toEqual({
+                    PLAIN: "hello",
+                    DOUBLE: "line1\nline2",
+                    SINGLE: "literal $val",
+                });
+                expect(util.inspect(dotenvSec)).not.toContain("line1");
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+
+            // Workspace Secret CRUD (/sandboxes/environment-variables)
+            const saved = await Secret.set(client, "MY_WORKSPACE_SECRET", "s3cr3t");
+            expect(saved.name).toBe("MY_WORKSPACE_SECRET");
+            expect(saved.type).toBe("secret");
+            const listed = await Secret.list(client);
+            expect(listed.map((s) => s.name)).toEqual(["MY_WORKSPACE_SECRET"]);
+            await Secret.delete(client, "MY_WORKSPACE_SECRET");
+            await Secret.delete(client, "MY_WORKSPACE_SECRET"); // idempotent on 404
+            expect(await Secret.list(client)).toHaveLength(0);
+
+            // Wire Secrets into Sandbox.create and Sandbox.exec
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                secrets: [refSecret, aliasedRef, inlineSecret, "RAW_SECRET"],
+                env: { EXPLICIT: Secret.fromName("OTHER_REF"), API_TOKEN: "explicit-override" },
+                wait: false,
+            });
+            const createReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createReq?.body).toMatchObject({
+                env: {
+                    OPENAI_API_KEY: { ref: "OPENAI_API_KEY" },
+                    DB_PASSWORD: { ref: "PROD_DB_PASS" },
+                    API_TOKEN: "explicit-override",
+                    RAW_SECRET: { ref: "RAW_SECRET" },
+                    EXPLICIT: { ref: "OTHER_REF" },
+                },
+            });
+
+            const execRes = await sb.exec(["echo", "sec"], {
+                secrets: [refSecret, inlineSecret, "EXTRA_SEC"],
+                env: { PLAIN_ENV: "1" },
+            });
+            expect(JSON.parse(execRes.stdout)).toMatchObject({
+                secretNames: ["OPENAI_API_KEY", "EXTRA_SEC"],
+                env: { API_TOKEN: "super-secret-value-123", PLAIN_ENV: "1" },
+            });
+        });
+
+        it("supports Volume.fromName mount, CRUD lifecycle, and unimplemented error on 501/404", async () => {
+            expect(() => Volume.fromName("INVALID_UPPER")).toThrow(/invalid volume name/);
+            const volHandle = Volume.fromName("my-data");
+            expect(volHandle.mount("/data")).toEqual({ name: "my-data", path: "/data" });
+
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                volumes: { "/data": volHandle },
+                wait: false,
+            });
+            const createReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createReq?.body).toMatchObject({
+                volumes: [{ name: "my-data", path: "/data" }],
+            });
+            expect(sb.volumes).toEqual([{ name: "my-data", path: "/data" }]);
+
+            // CRUD against mock /sandboxes/volumes*
+            const ensured = await Volume.ensure(client, "train-cache", { region: "us-west-2" });
+            expect(ensured.name).toBe("train-cache");
+            expect(ensured.info?.region).toBe("us-west-2");
+
+            const fetched = await Volume.get(client, "train-cache");
+            expect(fetched.name).toBe("train-cache");
+
+            const forked = await ensured.fork(client, "train-cache-v2");
+            expect(forked.name).toBe("train-cache-v2");
+
+            const files = await ensured.listFiles(client, { path: "/data", recursive: true });
+            expect(files).toEqual([{ path: "/data/model.bin", name: "model.bin", type: "file", size: 1024 }]);
+
+            const allVols = await Volume.list(client);
+            expect(allVols.map((v) => v.name).sort()).toEqual(["train-cache", "train-cache-v2"]);
+
+            await Volume.delete(client, "train-cache-v2");
+            await Volume.delete(client, "train-cache-v2"); // idempotent
+
+            // When Tigris volumes aren't enabled (501/404) -> SandboxStreamError("unimplemented")
+            api.volumesEnabled = false;
+            await expect(Volume.create(client, "nope")).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "unimplemented",
+            });
+            await expect(Volume.list(client)).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "unimplemented",
+            });
+        });
+    });
+
+    // -------------------------------------------------------------- Logs Streaming
+
+    describe("Sandbox.logs and SandboxStream.logs", () => {
+        it("streams decoded UTF-8 logs across split multi-byte chunks, raw bytes, and LogChunkEvent", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+            const textParts: string[] = [];
+            for await (const chunk of sb.logs({ follow: true, since: new Date(1_700_000_000_000) })) {
+                textParts.push(chunk);
+            }
+            expect(textParts.join("")).toBe("hi 🚀\nsecond\n");
+
+            const rawParts: Uint8Array[] = [];
+            for await (const chunk of sb.logs({ raw: true })) {
+                rawParts.push(chunk);
+            }
+            expect(textDecoder.decode(Buffer.concat(rawParts))).toBe("hi 🚀\nsecond\n");
+
+            const events = [];
+            for await (const ev of sb.stream.logs({ follow: false })) {
+                events.push(ev);
+            }
+            expect(events).toHaveLength(2);
+            expect(events[0].stream).toBe("stdout");
+            expect(events[0].sessionId).toBe("sess_1");
+            expect(events[1].eof).toBe(true);
         });
     });
 
