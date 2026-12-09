@@ -107,24 +107,27 @@ function envVarInfoFromRecord(raw: Record<string, unknown>): SecretEnvVarInfo {
 }
 
 /**
- * Immutable secret specification for sandboxes and exec calls.
+ * Immutable secret or workspace config specification for sandboxes and exec calls.
  *
  * Secret values are always redacted in `toString()`, `toJSON()`, and Node's
  * `util.inspect` so credentials never leak into logs or serialized output.
  */
 export class Secret {
     private readonly _kind: "ref" | "dict";
+    private readonly _refType: "secret" | "config" | undefined;
     private readonly _name: string | undefined;
     private readonly _envVar: string | undefined;
     private readonly _values: Readonly<Record<string, string>>;
 
     private constructor(init: {
         kind: "ref" | "dict";
+        refType?: "secret" | "config";
         name?: string;
         envVar?: string;
         values?: Record<string, string>;
     }) {
         this._kind = init.kind;
+        this._refType = init.refType;
         this._name = init.name;
         this._envVar = init.envVar;
         this._values = Object.freeze({ ...(init.values ?? {}) });
@@ -141,7 +144,21 @@ export class Secret {
             options?.envVar !== undefined
                 ? validateEnvName(options.envVar, "envVar")
                 : cleanName;
-        return new Secret({ kind: "ref", name: cleanName, envVar });
+        return new Secret({ kind: "ref", refType: "secret", name: cleanName, envVar });
+    }
+
+    /**
+     * Reference a non-sensitive workspace config saved under
+     * `/v3/sandboxes/environment-variables` (`type: "config"`). Works on both
+     * CPU MicroVM and GPU sandboxes.
+     */
+    public static fromConfig(name: string, options?: SecretFromNameOptions): Secret {
+        const cleanName = validateEnvName(name, "config name");
+        const envVar =
+            options?.envVar !== undefined
+                ? validateEnvName(options.envVar, "envVar")
+                : cleanName;
+        return new Secret({ kind: "ref", refType: "config", name: cleanName, envVar });
     }
 
     /**
@@ -293,6 +310,14 @@ export class Secret {
 
     public get kind(): "ref" | "dict" {
         return this._kind;
+    }
+
+    /**
+     * For workspace references: `"secret"` (created via `Secret.fromName`) or
+     * `"config"` (created via `Secret.fromConfig`). `undefined` for inline dicts.
+     */
+    public get refType(): "secret" | "config" | undefined {
+        return this._refType;
     }
 
     public get name(): string | undefined {

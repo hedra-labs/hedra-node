@@ -1,4 +1,9 @@
-export { type ClientSandboxStreamOptions, HedraClient, SandboxesClient } from "./client.js";
+export {
+    type ClientSandboxStreamOptions,
+    HedraClient,
+    type ListEnvVarsOptions,
+    SandboxesClient,
+} from "./client.js";
 export {
     fromGrpcError,
     isGrpcAuthError,
@@ -147,10 +152,12 @@ export {
     normalizeVolumes,
     type OpenTunnelOptions,
     type PauseOptions,
+    type RestartOptions,
     Sandbox,
     type SandboxConnectToken,
     type SandboxCpOptions,
     type SandboxCreateOptions,
+    type SandboxEvent,
     type SandboxHandleOptions,
     type SandboxListOptions,
     type SandboxLogsOptions,

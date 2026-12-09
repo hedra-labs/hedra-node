@@ -508,4 +508,10 @@ export class SandboxProcess {
         this._stderr.finish();
         this.resolveDone();
     }
+
+    public async [Symbol.asyncDispose](): Promise<void> {
+        if (this._returncode === null) {
+            await this.kill();
+        }
+    }
 }

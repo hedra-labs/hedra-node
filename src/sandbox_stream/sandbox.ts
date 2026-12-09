@@ -166,6 +166,7 @@ export class SandboxSnapshot {
     public readonly createdAt?: Date;
     public readonly completedAt?: Date;
     public readonly failure?: Record<string, unknown>;
+    public readonly sourceConfig?: Partial<SandboxCreateOptions>;
 
     constructor(init: {
         id: string;
@@ -175,6 +176,7 @@ export class SandboxSnapshot {
         createdAt?: Date;
         completedAt?: Date;
         failure?: Record<string, unknown>;
+        sourceConfig?: Partial<SandboxCreateOptions>;
     }) {
         this.id = init.id;
         this.status = init.status;
@@ -183,6 +185,7 @@ export class SandboxSnapshot {
         this.createdAt = init.createdAt;
         this.completedAt = init.completedAt;
         this.failure = init.failure;
+        this.sourceConfig = init.sourceConfig;
     }
 
     public toImage(): Image {
@@ -291,6 +294,23 @@ export interface SnapshotFilesystemOptions {
     pollInterval?: number;
 }
 
+export interface SandboxEvent {
+    readonly kind: string;
+    readonly at?: Date;
+    readonly message?: string;
+    readonly replica?: number;
+    readonly data: Record<string, unknown>;
+}
+
+export interface RestartOptions {
+    replica?: number;
+    wait?: boolean;
+    timeout?: number;
+    pollInterval?: number;
+    probeExec?: boolean;
+    signal?: AbortSignal;
+}
+
 export interface PauseOptions {
     excludePaths?: readonly string[];
     wait?: boolean;
@@ -300,6 +320,8 @@ export interface PauseOptions {
 
 export interface SandboxLogsOptions extends LogsOptions {
     raw?: boolean;
+    lines?: boolean;
+    keepEnds?: boolean;
 }
 
 export interface TerminateOptions {
@@ -469,7 +491,10 @@ function connectTokenFromRecord(raw: Record<string, unknown>): SandboxConnectTok
     };
 }
 
-function snapshotFromRecord(raw: Record<string, unknown>): SandboxSnapshot {
+function snapshotFromRecord(
+    raw: Record<string, unknown>,
+    sourceConfig?: Partial<SandboxCreateOptions>,
+): SandboxSnapshot {
     const imageRaw = raw.image ?? raw.image_ref;
     const failureRaw = raw.failure;
     const failure =
@@ -484,8 +509,94 @@ function snapshotFromRecord(raw: Record<string, unknown>): SandboxSnapshot {
         createdAt: parseOptionalDate(raw.created_at),
         completedAt: parseOptionalDate(raw.completed_at ?? raw.finished_at),
         failure,
+        sourceConfig,
     });
 }
+
+function eventFromRecord(raw: Record<string, unknown>): SandboxEvent {
+    return {
+        kind: String(raw.kind ?? raw.type ?? raw.event ?? ""),
+        at: parseOptionalDate(raw.at ?? raw.created_at ?? raw.timestamp),
+        message: raw.message != null ? String(raw.message) : undefined,
+        replica: raw.replica != null ? Number(raw.replica) : undefined,
+        data: { ...raw },
+    };
+}
+
+function extractSourceConfig(data: Record<string, unknown>): Partial<SandboxCreateOptions> {
+    const cfg: Partial<SandboxCreateOptions> = {};
+    if (typeof data.gpu === "string" && data.gpu) {
+        cfg.gpu = data.gpu;
+    }
+    const resources = data.resources;
+    if (typeof resources === "object" && resources !== null && !Array.isArray(resources)) {
+        const r = resources as Record<string, unknown>;
+        if (typeof r.cpu === "number") {
+            cfg.cpu = r.cpu;
+        }
+        if (typeof r.memory_gb === "number") {
+            cfg.memoryGb = r.memory_gb;
+        }
+        if (typeof r.scratch_gb === "number") {
+            cfg.scratchGb = r.scratch_gb;
+        }
+        if (typeof r.shm_gb === "number") {
+            cfg.shmGb = r.shm_gb;
+        }
+    }
+    if (typeof data.labels === "object" && data.labels !== null && !Array.isArray(data.labels)) {
+        const labels: Record<string, string> = {};
+        for (const [k, v] of Object.entries(data.labels as Record<string, unknown>)) {
+            labels[k] = String(v);
+        }
+        if (Object.keys(labels).length > 0) {
+            cfg.labels = labels;
+        }
+    }
+    if (data.dind === true) {
+        cfg.dind = true;
+    }
+    if (Array.isArray(data.volumes) && data.volumes.length > 0) {
+        const vols: SandboxVolumeMount[] = [];
+        for (const item of data.volumes) {
+            if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+                const rec = item as Record<string, unknown>;
+                if ("name" in rec && "path" in rec) {
+                    vols.push({ name: String(rec.name), path: String(rec.path) });
+                }
+            }
+        }
+        if (vols.length > 0) {
+            cfg.volumes = vols;
+        }
+    }
+    if (typeof data.idle === "boolean") {
+        cfg.idle = data.idle;
+    }
+    if (Array.isArray(data.command) && data.command.length > 0) {
+        cfg.command = data.command.map((c) => String(c));
+    }
+    if (typeof data.egress === "object" && data.egress !== null && !Array.isArray(data.egress)) {
+        cfg.egress = { ...(data.egress as Record<string, unknown>) };
+    }
+    if (Array.isArray(data.ports) && data.ports.length > 0) {
+        const ports: Record<string, unknown>[] = [];
+        for (const p of data.ports) {
+            if (typeof p === "object" && p !== null && !Array.isArray(p)) {
+                ports.push({ ...(p as Record<string, unknown>) });
+            }
+        }
+        if (ports.length > 0) {
+            cfg.ports = ports;
+        }
+    }
+    return cfg;
+}
+
+const CPU_SECRET_HINT =
+    "Hint: CPU MicroVM sandboxes do not support workspace Secret refs at create time; " +
+    "use Secret.fromConfig(...) for non-sensitive configs, or pass secrets: [Secret.fromName(...)] " +
+    "to sb.exec()/sb.spawn() instead.";
 
 function extractStrHeaders(raw: unknown): Record<string, string> {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -676,6 +787,7 @@ export class Sandbox {
         }
         payload.idle = effectiveIdle;
 
+        let hasNamedWorkspaceSecret = false;
         if (options.env !== undefined || options.secrets !== undefined) {
             const envObj: Record<string, unknown> = {};
             if (options.secrets !== undefined) {
@@ -685,9 +797,13 @@ export class Sandbox {
                         if (!trimmed) {
                             throw new Error("secret name must be a non-empty string");
                         }
+                        hasNamedWorkspaceSecret = true;
                         envObj[trimmed] = { ref: trimmed };
                     } else if (item instanceof Secret) {
                         if (item.kind === "ref" && item.name) {
+                            if (item.refType !== "config") {
+                                hasNamedWorkspaceSecret = true;
+                            }
                             envObj[item.envVar ?? item.name] = item.toEnvRef();
                         } else if (item.kind === "dict") {
                             for (const [k, v] of Object.entries(item.resolveInlineEntries())) {
@@ -702,6 +818,9 @@ export class Sandbox {
             if (options.env !== undefined) {
                 for (const [k, v] of Object.entries(options.env)) {
                     if (v instanceof Secret) {
+                        if (v.kind === "ref" && v.refType !== "config") {
+                            hasNamedWorkspaceSecret = true;
+                        }
                         envObj[k] = v.toEnvRef();
                     } else if (typeof v === "string") {
                         envObj[k] = v;
@@ -763,11 +882,29 @@ export class Sandbox {
                 ? { "Idempotency-Key": options.idempotencyKey }
                 : undefined;
 
-        const { data: createdRaw } = await apiRequest(client, "POST", "sandboxes", {
-            json: payload,
-            headers,
-            abortSignal: options.signal,
-        });
+        let createdRaw: unknown;
+        try {
+            const res = await apiRequest(client, "POST", "sandboxes", {
+                json: payload,
+                headers,
+                abortSignal: options.signal,
+            });
+            createdRaw = res.data;
+        } catch (err) {
+            if (
+                !options.gpu &&
+                hasNamedWorkspaceSecret &&
+                err instanceof SandboxStreamError &&
+                (err.details.http_status === 400 || err.details.http_status === 422)
+            ) {
+                throw new SandboxStreamError(
+                    err.code,
+                    `${err.message}\n${CPU_SECRET_HINT}`,
+                    err.details,
+                );
+            }
+            throw err;
+        }
 
         const sandbox = new Sandbox(client, asRecord(createdRaw), {
             replica: options.replica,
@@ -924,10 +1061,29 @@ export class Sandbox {
             snap = snapshotArg;
         }
 
-        return Sandbox.create(client, {
-            ...options,
+        const mergedOptions: SandboxCreateOptions = {
+            ...(snap.sourceConfig ?? {}),
+            ...(options ?? {}),
             image: snap.toImage(),
-        });
+        };
+        // Avoid passing conflicting command + idle=true if caller overrides one without the other.
+        if (options && "command" in options && options.command !== undefined && !("idle" in options)) {
+            delete mergedOptions.idle;
+        }
+        if (options && "idle" in options && options.idle === true && !("command" in options)) {
+            delete mergedOptions.command;
+        }
+        if (
+            options &&
+            (options.blockNetwork ||
+                options.cidrAllowlist !== undefined ||
+                options.hostAllowlist !== undefined) &&
+            !("egress" in options)
+        ) {
+            delete mergedOptions.egress;
+        }
+
+        return Sandbox.create(client, mergedOptions);
     }
 
     public static fromId(sandboxId: string, options?: SandboxHandleOptions): Promise<Sandbox>;
@@ -1529,6 +1685,45 @@ export class Sandbox {
         return this.terminate(options);
     }
 
+    public async restart(options?: RestartOptions): Promise<Sandbox> {
+        const replica = options?.replica ?? this._replica;
+        const { data } = await apiRequest(
+            this._client,
+            "POST",
+            `sandboxes/${encodeURIComponent(this.id)}/restart`,
+            {
+                params: { replica },
+                abortSignal: options?.signal,
+            },
+        );
+        this._data = asRecord(data);
+        if (options?.wait) {
+            await this.waitUntilActive({
+                timeout: options.timeout ?? 600.0,
+                pollInterval: options.pollInterval ?? 1.0,
+                probeExec: options.probeExec ?? true,
+                signal: options.signal,
+            });
+        }
+        return this;
+    }
+
+    public async events(options?: { replica?: number }): Promise<SandboxEvent[]> {
+        const replica = options?.replica ?? this._replica;
+        const { data } = await apiRequest(
+            this._client,
+            "GET",
+            `sandboxes/${encodeURIComponent(this.id)}/events`,
+            { params: { replica } },
+        );
+        const rawItems = Array.isArray(data)
+            ? data
+            : Array.isArray(asRecord(data).data)
+              ? (asRecord(data).data as unknown[])
+              : [];
+        return rawItems.map((item) => eventFromRecord(asRecord(item)));
+    }
+
     // ------------------------------------------------------------ Tunnels
 
     public async tunnels(options?: ListTunnelsOptions): Promise<Record<number, SandboxTunnel>> {
@@ -1721,6 +1916,7 @@ export class Sandbox {
      * checkpoints are available.
      */
     public async pause(options?: PauseOptions): Promise<SandboxSnapshot> {
+        const sourceConfig = extractSourceConfig(this._data);
         const snap = await this.snapshotFilesystem({
             excludePaths: options?.excludePaths,
             wait: true,
@@ -1732,16 +1928,36 @@ export class Sandbox {
             timeout: options?.timeout,
             pollInterval: options?.pollInterval,
         });
-        return snap;
+        return new SandboxSnapshot({
+            id: snap.id,
+            status: snap.status,
+            image: snap.image,
+            sizeBytes: snap.sizeBytes,
+            createdAt: snap.createdAt,
+            completedAt: snap.completedAt,
+            failure: snap.failure,
+            sourceConfig: Object.keys(sourceConfig).length > 0 ? sourceConfig : undefined,
+        });
+    }
+
+    public async [Symbol.asyncDispose](): Promise<void> {
+        await this.terminate();
     }
 
     // ------------------------------------------------------------ Streaming Delegation
 
-    public logs(options: SandboxLogsOptions & { raw: true }): AsyncGenerator<Uint8Array>;
+    public logs(options: SandboxLogsOptions & { raw: true; lines?: false }): AsyncGenerator<Uint8Array>;
     public logs(options?: SandboxLogsOptions & { raw?: false }): AsyncGenerator<string>;
     public async *logs(options?: SandboxLogsOptions): AsyncGenerator<string | Uint8Array> {
         const rawMode = options?.raw === true;
+        const linesMode = options?.lines === true;
+        if (rawMode && linesMode) {
+            throw new Error("cannot combine logs({ raw: true, lines: true })");
+        }
+        const keepEnds = options?.keepEnds ?? false;
         const decoder = rawMode ? undefined : new TextDecoder("utf-8", { fatal: false });
+        let carry = "";
+
         for await (const chunk of this.stream.logs({
             since: options?.since,
             follow: options?.follow,
@@ -1752,17 +1968,55 @@ export class Sandbox {
             }
             if (rawMode) {
                 yield chunk.data;
-            } else {
-                const decoded = (decoder as TextDecoder).decode(chunk.data, { stream: true });
+                continue;
+            }
+            const decoded = (decoder as TextDecoder).decode(chunk.data, { stream: true });
+            if (!linesMode) {
                 if (decoded.length > 0) {
                     yield decoded;
                 }
+                continue;
+            }
+            carry += decoded;
+            while (true) {
+                const nl = carry.indexOf("\n");
+                if (nl < 0) {
+                    break;
+                }
+                const rawLine = carry.slice(0, nl + 1);
+                carry = carry.slice(nl + 1);
+                if (keepEnds) {
+                    yield rawLine;
+                } else {
+                    yield rawLine.endsWith("\r\n") ? rawLine.slice(0, -2) : rawLine.slice(0, -1);
+                }
             }
         }
+
         if (decoder) {
             const tail = decoder.decode();
-            if (tail.length > 0) {
-                yield tail;
+            if (!linesMode) {
+                if (tail.length > 0) {
+                    yield tail;
+                }
+            } else {
+                carry += tail;
+                while (true) {
+                    const nl = carry.indexOf("\n");
+                    if (nl < 0) {
+                        break;
+                    }
+                    const rawLine = carry.slice(0, nl + 1);
+                    carry = carry.slice(nl + 1);
+                    if (keepEnds) {
+                        yield rawLine;
+                    } else {
+                        yield rawLine.endsWith("\r\n") ? rawLine.slice(0, -2) : rawLine.slice(0, -1);
+                    }
+                }
+                if (carry.length > 0) {
+                    yield carry;
+                }
             }
         }
     }

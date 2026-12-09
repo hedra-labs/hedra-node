@@ -938,18 +938,41 @@ class MockControlPlane {
             return;
         }
 
-        // Workspace environment variables (secrets)
+        // Workspace GPUs, quota, and signing-key rotation
+        if (record.method === "GET" && p === "/sandboxes/gpus") {
+            this.sendJson(res, 200, {
+                data: [
+                    { model: "h100", vram_gb: 80, spot: true },
+                    { model: "a100", vram_gb: 80, spot: false },
+                ],
+            });
+            return;
+        }
+        if (record.method === "GET" && p === "/sandboxes/quota") {
+            this.sendJson(res, 200, { max_active: 10, active: 2 });
+            return;
+        }
+        if (record.method === "POST" && p === "/sandboxes/signing-key/rotate") {
+            this.sendJson(res, 200, { rotated_at: new Date().toISOString(), key_id: "kid_2" });
+            return;
+        }
+
+        // Workspace environment variables (secrets & configs)
         if (p === "/sandboxes/environment-variables") {
             if (record.method === "POST") {
                 const body = (parsedBody ?? {}) as Record<string, unknown>;
                 const name = String(body.name);
+                const type = String(body.type ?? "secret");
                 const now = new Date().toISOString();
-                const entry = {
+                const entry: Record<string, unknown> = {
                     name,
-                    type: String(body.type ?? "secret"),
+                    type,
                     created_at: now,
                     updated_at: now,
                 };
+                if (type === "config") {
+                    entry.value = String(body.value ?? "");
+                }
                 this.envVars.set(name, entry);
                 this.sendJson(res, 200, entry);
                 return;
@@ -964,17 +987,28 @@ class MockControlPlane {
                 return;
             }
         }
-        const envVarDeleteMatch = /^\/sandboxes\/environment-variables\/([^/]+)$/.exec(p);
-        if (record.method === "DELETE" && envVarDeleteMatch) {
-            const name = decodeURIComponent(envVarDeleteMatch[1]);
-            if (!this.envVars.has(name)) {
-                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "env var not found" } });
+        const envVarItemMatch = /^\/sandboxes\/environment-variables\/([^/]+)$/.exec(p);
+        if (envVarItemMatch) {
+            const name = decodeURIComponent(envVarItemMatch[1]);
+            if (record.method === "GET") {
+                const entry = this.envVars.get(name);
+                if (!entry) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "env var not found" } });
+                    return;
+                }
+                this.sendJson(res, 200, entry);
                 return;
             }
-            this.envVars.delete(name);
-            res.statusCode = 204;
-            res.end();
-            return;
+            if (record.method === "DELETE") {
+                if (!this.envVars.has(name)) {
+                    this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "env var not found" } });
+                    return;
+                }
+                this.envVars.delete(name);
+                res.statusCode = 204;
+                res.end();
+                return;
+            }
         }
 
         // Tigris Volumes routes
@@ -1109,8 +1143,11 @@ class MockControlPlane {
                 name: body.name ?? `auto-${id}`,
                 status: "active",
                 gpu: body.gpu ?? null,
+                resources: body.resources ?? null,
                 labels: body.labels ?? {},
                 volumes: body.volumes ?? [],
+                dind: body.dind ?? false,
+                idle: body.idle ?? true,
                 instances: null,
                 url: body.ports ? `https://${id}.sandboxes.hedra.dev` : null,
                 internet_url: null,
@@ -1152,6 +1189,36 @@ class MockControlPlane {
                 token: this.nextSessionToken,
                 broker_url: this.brokerUrl,
                 expires_at: new Date(Date.now() + 600_000).toISOString(),
+            });
+            return;
+        }
+
+        const restartMatch = /^\/sandboxes\/([^/]+)\/restart$/.exec(p);
+        if (record.method === "POST" && restartMatch) {
+            const id = decodeURIComponent(restartMatch[1]);
+            const sb = this.sandboxes.get(id);
+            if (!sb) {
+                this.sendJson(res, 404, { error: { code: "NOT_FOUND", message: "sandbox not found" } });
+                return;
+            }
+            const rep = Number(url.searchParams.get("replica") ?? "0");
+            sb.instances = [{ replica: rep, status: "running", restarting: false }];
+            this.sendJson(res, 200, sb);
+            return;
+        }
+
+        const eventsMatch = /^\/sandboxes\/([^/]+)\/events$/.exec(p);
+        if (record.method === "GET" && eventsMatch) {
+            const rep = Number(url.searchParams.get("replica") ?? "0");
+            this.sendJson(res, 200, {
+                data: [
+                    {
+                        kind: "started",
+                        at: "2026-12-09T15:00:00Z",
+                        message: "container started",
+                        replica: rep,
+                    },
+                ],
             });
             return;
         }
@@ -2060,14 +2127,36 @@ describe("sandbox_stream SDK", () => {
             const list = await sfs.list("/workspace", { recursive: true });
             expect(list.map((e) => e.path)).toEqual(["/workspace/sub", "/workspace/sub/hello.txt"]);
 
-            // Native FsRename
-            await sfs.rename("/workspace/sub/hello.txt", "/workspace/sub/moved.txt");
+            // fs.exists: true when present, false on not_found, re-throws other errors
+            expect(await sfs.exists("/workspace/sub/hello.txt")).toBe(true);
+            expect(await sfs.exists("/workspace/sub/does-not-exist.txt")).toBe(false);
+
+            // Native FsRename returns FileInfo
+            const renamedInfo = await sfs.rename("/workspace/sub/hello.txt", "/workspace/sub/moved.txt");
+            expect(renamedInfo?.path).toBe("/workspace/sub/moved.txt");
+            expect(renamedInfo?.isFile).toBe(true);
             expect(await sfs.readText("/workspace/sub/moved.txt")).toBe("hello world");
 
-            // Fallback to mv when broker returns UNIMPLEMENTED for FsRename
+            // Fallback to mv when broker returns UNIMPLEMENTED for FsRename also returns FileInfo
             broker.unimplementedRename = true;
-            await sfs.rename("/workspace/sub/moved.txt", "/workspace/sub/moved2.txt");
+            const mvInfo = await sfs.rename("/workspace/sub/moved.txt", "/workspace/sub/moved2.txt");
+            expect(mvInfo?.path).toBe("/workspace/sub/moved2.txt");
             expect(await sfs.readText("/workspace/sub/moved2.txt")).toBe("hello world");
+
+            // fs.exists re-throws non-not_found errors (e.g. unauthenticated)
+            const badSessionMgr = new SandboxSessionManager(async () => ({
+                token: "tok-bad",
+                brokerUrl: broker.address,
+                expiresAt: new Date(Date.now() + 600_000),
+            }));
+            try {
+                const badStream = createSandboxStream(client, "sandbox_fs", { sessionManager: badSessionMgr });
+                await expect(badStream.fs.exists("/workspace/sub/moved2.txt")).rejects.toMatchObject({
+                    code: "unauthenticated",
+                });
+            } finally {
+                badSessionMgr.close();
+            }
 
             // File handle open() text & binary read/write/append
             const wf = await sfs.open("/workspace/file.txt", "w");
@@ -2415,6 +2504,181 @@ describe("sandbox_stream SDK", () => {
             expect(events[0].stream).toBe("stdout");
             expect(events[0].sessionId).toBe("sess_1");
             expect(events[1].eof).toBe(true);
+
+            // sb.logs({ lines: true }) increments multi-byte UTF-8 cleanly line-by-line
+            const logLines: string[] = [];
+            for await (const line of sb.logs({ lines: true })) {
+                logLines.push(line);
+            }
+            expect(logLines).toEqual(["hi 🚀", "second"]);
+
+            const keptLogLines: string[] = [];
+            for await (const line of sb.logs({ lines: true, keepEnds: true })) {
+                keptLogLines.push(line);
+            }
+            expect(keptLogLines).toEqual(["hi 🚀\n", "second\n"]);
+
+            // raw + lines conflict throws
+            await expect(async () => {
+                // @ts-expect-error testing runtime guard against invalid combo
+                for await (const _chunk of sb.logs({ raw: true, lines: true })) {
+                    // noop
+                }
+            }).rejects.toThrow(/cannot combine/);
+        });
+    });
+
+    // -------------------------------------------------------------- Section 1 Ergonomics Parity
+
+    describe("Section 1 ergonomics: workspace methods, restart/events, resume sourceConfig, stdin, asyncDispose, Secret.fromConfig", () => {
+        it("exposes workspace endpoints on client.sandboxes", async () => {
+            const gpus = await client.sandboxes.listGpus();
+            expect(gpus.map((g) => g.model)).toEqual(["h100", "a100"]);
+
+            const quota = await client.sandboxes.getQuota();
+            expect(quota).toEqual({ max_active: 10, active: 2 });
+
+            const setCfg = await client.sandboxes.setEnvVar("APP_ENV", "staging", "config");
+            expect(setCfg.name).toBe("APP_ENV");
+            expect(setCfg.type).toBe("config");
+
+            const gotCfg = await client.sandboxes.getEnvVar("APP_ENV");
+            expect(gotCfg.value).toBe("staging");
+
+            const allVars = await client.sandboxes.listEnvVars({ type: "config" });
+            expect(allVars.map((v) => v.name)).toEqual(["APP_ENV"]);
+
+            await client.sandboxes.deleteEnvVar("APP_ENV");
+            expect(await client.sandboxes.listEnvVars()).toHaveLength(0);
+
+            const rot = await client.sandboxes.rotateSigningKey();
+            expect(rot.key_id).toBe("kid_2");
+        });
+
+        it("supports sb.restart(), sb.events(), pause/resume sourceConfig inheritance & override, and exec stdin shorthand", async () => {
+            const gpuSb = await Sandbox.create(client, {
+                image: "nvidia/cuda:12.4",
+                gpu: "H100",
+                cpu: 4,
+                memoryGb: 16,
+                labels: { team: "ml" },
+                volumes: { "/data": Volume.fromName("weights") },
+                wait: false,
+            });
+
+            // restart & events
+            await gpuSb.restart({ wait: true, pollInterval: 0.01 });
+            expect(
+                api.requests.some(
+                    (r) =>
+                        r.method === "POST" &&
+                        r.path === `/v3/sandboxes/${gpuSb.id}/restart` &&
+                        r.query.get("replica") === "0",
+                ),
+            ).toBe(true);
+
+            const evs = await gpuSb.events();
+            expect(evs).toHaveLength(1);
+            expect(evs[0].kind).toBe("started");
+            expect(evs[0].message).toBe("container started");
+            expect(evs[0].replica).toBe(0);
+
+            // exec stdin shorthand streams UTF-8 string + stdinEof over real gRPC
+            const catRes = await gpuSb.exec(["cat"], { stdin: "print(1+1)" });
+            expect(catRes.stdout).toBe("print(1+1)");
+            expect(catRes.ok).toBe(true);
+
+            // pause captures sourceConfig; resume inherits gpu & overrides cleanly
+            const snap = await gpuSb.pause({ pollInterval: 0.01 });
+            expect(snap.sourceConfig).toMatchObject({
+                gpu: "h100:1",
+                cpu: 4,
+                memoryGb: 16,
+                labels: { team: "ml" },
+                volumes: [{ name: "weights", path: "/data" }],
+            });
+
+            await Sandbox.resume(client, snap, { wait: false });
+            const inheritedReq = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect(inheritedReq?.body).toMatchObject({
+                image: snap.image,
+                gpu: "h100:1",
+                resources: { cpu: 4, memory_gb: 16 },
+                labels: { team: "ml" },
+                volumes: [{ name: "weights", path: "/data" }],
+            });
+
+            // Explicit gpu: undefined overrides inherited gpu cleanly to resume on CPU
+            await Sandbox.resume(client, snap, { gpu: undefined, wait: false });
+            const cpuOverrideReq = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
+            expect((cpuOverrideReq?.body as Record<string, unknown>).gpu).toBeUndefined();
+        });
+
+        it("supports Symbol.asyncDispose on Sandbox, SandboxProcess, SandboxFile, and PortForward", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const proc = await sb.spawn(["hang-forever"]);
+            const file = await sb.open("/workspace/disposable.txt", "w");
+            await file.write("flushed-on-dispose");
+            const pf = await sb.portForward(8080);
+
+            await file[Symbol.asyncDispose]();
+            expect(file.closed).toBe(true);
+            expect(await sb.fs.readText("/workspace/disposable.txt")).toBe("flushed-on-dispose");
+
+            await proc[Symbol.asyncDispose]();
+            expect(proc.poll()).toBe(-9);
+
+            await pf[Symbol.asyncDispose]();
+
+            await sb[Symbol.asyncDispose]();
+            expect(api.requests.some((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/stop`)).toBe(
+                true,
+            );
+        });
+
+        it("supports Secret.fromConfig and enriches CPU MicroVM secret refusal errors with actionable hint", async () => {
+            const cfg = Secret.fromConfig("APP_MODE", { envVar: "MODE" });
+            expect(cfg.kind).toBe("ref");
+            expect(cfg.refType).toBe("config");
+            expect(cfg.toEnvRef()).toEqual({ ref: "APP_MODE" });
+
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                secrets: [cfg],
+                wait: false,
+            });
+            expect(sb.id).toBeTruthy();
+            const createReq = api.requests.find((r) => r.method === "POST" && r.path === "/v3/sandboxes");
+            expect(createReq?.body).toMatchObject({ env: { MODE: { ref: "APP_MODE" } } });
+
+            // Simulate 400 refusal on CPU MicroVM create with Secret.fromName
+            api.customHandlers.set("POST /v3/sandboxes", (_req, res) => {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        error: { code: "INVALID_ARGUMENT", message: "secrets unsupported on CPU pool" },
+                    }),
+                );
+                return true;
+            });
+
+            await expect(
+                Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    secrets: [Secret.fromName("OPENAI_API_KEY")],
+                    wait: false,
+                }),
+            ).rejects.toThrow(/Secret\.fromConfig\(\.\.\.\)/);
+
+            // Config-only 400 does NOT attach the workspace-secret hint
+            await expect(
+                Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    secrets: [Secret.fromConfig("APP_MODE")],
+                    wait: false,
+                }),
+            ).rejects.not.toThrow(/Secret\.fromConfig\(\.\.\.\)/);
         });
     });
 

@@ -643,6 +643,10 @@ export class PortForward {
             });
         }
     }
+
+    public async [Symbol.asyncDispose](): Promise<void> {
+        await this.close();
+    }
 }
 
 // ------------------------------------------------------------------ Copy helpers

@@ -11,6 +11,7 @@ import {
     type FsReadRequest,
     type FsRemoveRequest,
     type FsRenameRequest,
+    type FsRenameResponse,
     type FsStatRequest,
     type FsStatResponse,
     type FsWatchEventProto,
@@ -298,6 +299,10 @@ export class SandboxFile {
             this._closed = true;
         }
     }
+
+    public async [Symbol.asyncDispose](): Promise<void> {
+        await this.close();
+    }
 }
 
 export type ExecFallbackFn = (argv: readonly string[]) => Promise<{ exitCode: number; stderr: Uint8Array }>;
@@ -353,6 +358,18 @@ export class SandboxFilesystem {
             }
         }
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
+    }
+
+    public async exists(path: string): Promise<boolean> {
+        try {
+            await this.stat(path);
+            return true;
+        } catch (err) {
+            if (err instanceof SandboxStreamError && err.code === "not_found") {
+                return false;
+            }
+            throw err;
+        }
     }
 
     public async list(path: string, options?: FsListOptions): Promise<FileInfo[]> {
@@ -610,7 +627,7 @@ export class SandboxFilesystem {
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
     }
 
-    public async rename(oldPath: string, newPath: string): Promise<void> {
+    public async rename(oldPath: string, newPath: string): Promise<FileInfo | undefined> {
         const cleanOld = checkAbsPath(oldPath);
         const cleanNew = checkAbsPath(newPath);
         const req: FsRenameRequest = { oldPath: cleanOld, newPath: cleanNew };
@@ -621,16 +638,16 @@ export class SandboxFilesystem {
                 staleToken,
             });
             try {
-                await new Promise<void>((resolve, reject) => {
-                    session.client.FsRename(req, session.metadata, (err) => {
+                const resp = await new Promise<FsRenameResponse>((resolve, reject) => {
+                    session.client.FsRename(req, session.metadata, (err, res) => {
                         if (err) {
                             reject(err);
                         } else {
-                            resolve();
+                            resolve(res ?? {});
                         }
                     });
                 });
-                return;
+                return resp.info ? fileInfoFromProto(resp.info) : undefined;
             } catch (err) {
                 if (attempt === 0 && isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
@@ -647,7 +664,11 @@ export class SandboxFilesystem {
                             detail || `mv ${cleanOld} ${cleanNew} exited ${res.exitCode}`,
                         );
                     }
-                    return;
+                    try {
+                        return await this.stat(cleanNew);
+                    } catch {
+                        return undefined;
+                    }
                 }
                 throw fromGrpcError(err);
             }
