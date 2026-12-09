@@ -1473,7 +1473,7 @@ class MockControlPlane {
             if (record.method === "POST") {
                 const body = (parsedBody ?? {}) as Record<string, unknown>;
                 const port = Number(body.port);
-                const tunnel = {
+                const tunnel: Record<string, unknown> = {
                     id: `tun_${port}`,
                     port,
                     protocol: body.protocol ?? "encrypted",
@@ -1482,6 +1482,9 @@ class MockControlPlane {
                     inbound_cidr_allowlist: body.inbound_cidr_allowlist ?? [],
                     created_at: new Date().toISOString(),
                 };
+                if (typeof body.custom_domain === "string") {
+                    tunnel.custom_domain = body.custom_domain;
+                }
                 tmap.set(port, tunnel);
                 this.sendJson(res, 201, tunnel);
                 return;
@@ -3072,6 +3075,141 @@ describe("sandbox_stream SDK", () => {
             await Sandbox.deleteSnapshot(client, snap.id);
             await Sandbox.deleteSnapshot(client, snap.id); // idempotent on 404
             expect(await Sandbox.listSnapshots(client)).toHaveLength(0);
+        });
+    });
+
+    // -------------------------------------------------------------- Native Pause/Resume & Tunnel customDomain
+
+    describe("Native pause/resume and tunnel customDomain", () => {
+        it("uses native POST /pause and same-ID POST /resume when supported, and falls back to snapshot+terminate on 404", async () => {
+            const sb = await Sandbox.create(client, {
+                image: "ubuntu:24.04",
+                gpu: "H100",
+                pollInterval: 0.01,
+            });
+            expect(sb.status).toBe("active");
+
+            // Register native pause + resume endpoints on mock server
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/pause`, (_req, res) => {
+                const rec = api.sandboxes.get(sb.id);
+                if (rec) {
+                    rec.status = "paused";
+                }
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify(rec ?? { id: sb.id, status: "paused" }));
+                return true;
+            });
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/resume`, (_req, res) => {
+                const rec = api.sandboxes.get(sb.id);
+                if (rec) {
+                    rec.status = "active";
+                    rec.instances = [{ replica: 0, status: "running", restarting: false }];
+                }
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify(rec ?? { id: sb.id, status: "active" }));
+                return true;
+            });
+
+            const createCountBefore = api.requests.filter(
+                (r) => r.method === "POST" && r.path === "/v3/sandboxes",
+            ).length;
+
+            // Default keepMemory=true -> { keep_memory: true }
+            const pausedSnap = await sb.pause();
+            expect(pausedSnap.id).toBe(sb.id);
+            expect(pausedSnap.status).toBe("paused");
+            expect(pausedSnap.sandboxId).toBe(sb.id);
+            expect(pausedSnap.nativePause).toBe(true);
+            expect(pausedSnap.sourceConfig?.gpu).toBe("h100:1");
+            expect(sb.status).toBe("paused");
+            const pauseReq1 = api.requests
+                .filter((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/pause`)
+                .pop();
+            expect(pauseReq1?.body).toEqual({ keep_memory: true });
+
+            // Explicit keepMemory=false -> { keep_memory: false }
+            await sb.pause({ keepMemory: false });
+            const pauseReq2 = api.requests
+                .filter((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/pause`)
+                .pop();
+            expect(pauseReq2?.body).toEqual({ keep_memory: false });
+
+            // Resume via nativePause SandboxSnapshot -> same-ID POST /resume
+            const resumedFromSnap = await client.sandboxes.resume(pausedSnap, { pollInterval: 0.01 });
+            expect(resumedFromSnap.id).toBe(sb.id);
+            expect(resumedFromSnap.status).toBe("active");
+
+            // Resume via Sandbox handle directly (without explicit client) -> same-ID POST /resume
+            const resumedFromHandle = await Sandbox.resume(sb, { pollInterval: 0.01 });
+            expect(resumedFromHandle.id).toBe(sb.id);
+            expect(resumedFromHandle.status).toBe("active");
+
+            // Resume via non-snap_ sandbox ID string -> same-ID POST /resume
+            const resumedFromStringId = await Sandbox.resume(client, sb.id, { wait: false });
+            expect(resumedFromStringId.id).toBe(sb.id);
+
+            // Verify zero new sandboxes were created for native resume calls
+            const createCountAfter = api.requests.filter(
+                (r) => r.method === "POST" && r.path === "/v3/sandboxes",
+            ).length;
+            expect(createCountAfter).toBe(createCountBefore);
+            expect(
+                api.requests.filter((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/resume`),
+            ).toHaveLength(3);
+
+            // Remove native /pause handler -> server returns 404 -> falls back to snapshot + terminate
+            api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/pause`);
+            const fallbackSnap = await sb.pause({ excludePaths: ["/cache"], pollInterval: 0.01 });
+            expect(fallbackSnap.nativePause).toBeUndefined();
+            expect(fallbackSnap.id.startsWith("snap_")).toBe(true);
+            expect(fallbackSnap.status).toBe("ready");
+            expect(sb.status).toBe("ended");
+
+            // Resuming a snap_... ID still takes the snapshot-to-image recreate path
+            const recreated = await Sandbox.resume(client, fallbackSnap.id, { wait: false });
+            expect(recreated.id).not.toBe(sb.id);
+            const createCountAfterFallback = api.requests.filter(
+                (r) => r.method === "POST" && r.path === "/v3/sandboxes",
+            ).length;
+            expect(createCountAfterFallback).toBe(createCountBefore + 1);
+        });
+
+        it("passes customDomain through on openTunnel only when set and parses custom_domain", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+
+            const customTun = await sb.openTunnel(8000, { customDomain: "app.example.com" });
+            expect(customTun.port).toBe(8000);
+            expect(customTun.customDomain).toBe("app.example.com");
+            const customReq = api.requests
+                .filter((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/tunnels`)
+                .pop();
+            expect(customReq?.body).toEqual({
+                port: 8000,
+                protocol: "encrypted",
+                auth_mode: "none",
+                custom_domain: "app.example.com",
+            });
+
+            // Without customDomain, payload stays byte-identical (no custom_domain key)
+            const defaultTun = await sb.openTunnel(8001);
+            expect(defaultTun.port).toBe(8001);
+            expect(defaultTun.customDomain).toBeUndefined();
+            const defaultReq = api.requests
+                .filter((r) => r.method === "POST" && r.path === `/v3/sandboxes/${sb.id}/tunnels`)
+                .pop();
+            expect(defaultReq?.body).toEqual({
+                port: 8001,
+                protocol: "encrypted",
+                auth_mode: "none",
+            });
+            expect("custom_domain" in ((defaultReq?.body as Record<string, unknown>) ?? {})).toBe(false);
+
+            // tunnels() also parses custom_domain on GET
+            const listed = await sb.tunnels();
+            expect(listed[8000]?.customDomain).toBe("app.example.com");
+            expect(listed[8001]?.customDomain).toBeUndefined();
         });
     });
 });

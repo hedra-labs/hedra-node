@@ -143,6 +143,7 @@ export interface SandboxTunnel {
     readonly protocol: string;
     readonly authMode: string;
     readonly url?: string;
+    readonly customDomain?: string;
     readonly tlsSocket?: string;
     readonly tcpSocket?: string;
     readonly unencryptedHost?: string;
@@ -167,6 +168,8 @@ export class SandboxSnapshot {
     public readonly completedAt?: Date;
     public readonly failure?: Record<string, unknown>;
     public readonly sourceConfig?: Partial<SandboxCreateOptions>;
+    public readonly sandboxId?: string;
+    public readonly nativePause?: boolean;
 
     constructor(init: {
         id: string;
@@ -177,6 +180,8 @@ export class SandboxSnapshot {
         completedAt?: Date;
         failure?: Record<string, unknown>;
         sourceConfig?: Partial<SandboxCreateOptions>;
+        sandboxId?: string;
+        nativePause?: boolean;
     }) {
         this.id = init.id;
         this.status = init.status;
@@ -186,6 +191,8 @@ export class SandboxSnapshot {
         this.completedAt = init.completedAt;
         this.failure = init.failure;
         this.sourceConfig = init.sourceConfig;
+        this.sandboxId = init.sandboxId;
+        this.nativePause = init.nativePause;
     }
 
     public toImage(): Image {
@@ -275,6 +282,7 @@ export interface OpenTunnelOptions {
     protocol?: string;
     authMode?: string;
     inboundCidrAllowlist?: readonly string[];
+    customDomain?: string;
 }
 
 export interface ListTunnelsOptions {
@@ -312,6 +320,7 @@ export interface RestartOptions {
 }
 
 export interface PauseOptions {
+    keepMemory?: boolean;
     excludePaths?: readonly string[];
     wait?: boolean;
     timeout?: number;
@@ -473,6 +482,7 @@ function tunnelFromRecord(raw: Record<string, unknown>, defaultPort?: number): S
         protocol: String(raw.protocol ?? "http"),
         authMode: String(raw.auth_mode ?? "none"),
         url: raw.url != null ? String(raw.url) : undefined,
+        customDomain: raw.custom_domain != null ? String(raw.custom_domain) : undefined,
         tlsSocket: raw.tls_socket != null ? String(raw.tls_socket) : undefined,
         tcpSocket: raw.tcp_socket != null ? String(raw.tcp_socket) : undefined,
         unencryptedHost: raw.unencrypted_host != null ? String(raw.unencrypted_host) : undefined,
@@ -1024,41 +1034,103 @@ export class Sandbox {
     }
 
     public static resume(
-        snapshot: SandboxSnapshot | string,
+        snapshot: Sandbox | SandboxSnapshot | string,
         options?: Omit<SandboxCreateOptions, "image">,
     ): Promise<Sandbox>;
     public static resume(
         client: SandboxHttpClient,
-        snapshot: SandboxSnapshot | string,
+        snapshot: Sandbox | SandboxSnapshot | string,
         options?: Omit<SandboxCreateOptions, "image">,
     ): Promise<Sandbox>;
     public static async resume(
-        clientOrSnap: SandboxHttpClient | SandboxSnapshot | string,
-        snapOrOptions?: SandboxSnapshot | string | Omit<SandboxCreateOptions, "image">,
+        clientOrSnap: SandboxHttpClient | Sandbox | SandboxSnapshot | string,
+        snapOrOptions?: Sandbox | SandboxSnapshot | string | Omit<SandboxCreateOptions, "image">,
         maybeOptions?: Omit<SandboxCreateOptions, "image">,
     ): Promise<Sandbox> {
         const hasClient = isSandboxHttpClient(clientOrSnap);
-        const client: SandboxHttpClient = hasClient ? clientOrSnap : getDefaultSandboxClient();
-        const snapshotArg = hasClient
-            ? (snapOrOptions as SandboxSnapshot | string)
-            : (clientOrSnap as SandboxSnapshot | string);
+        const target = hasClient
+            ? (snapOrOptions as Sandbox | SandboxSnapshot | string)
+            : (clientOrSnap as Sandbox | SandboxSnapshot | string);
+        const client: SandboxHttpClient = hasClient
+            ? clientOrSnap
+            : target instanceof Sandbox
+              ? target._client
+              : getDefaultSandboxClient();
         const options = hasClient
             ? maybeOptions
             : (snapOrOptions as Omit<SandboxCreateOptions, "image"> | undefined);
 
-        let snap: SandboxSnapshot;
-        if (typeof snapshotArg === "string") {
-            if (!snapshotArg.trim()) {
-                throw new Error("snapshot id must be a non-empty string");
+        let nativeSandboxId: string | undefined;
+        if (target instanceof Sandbox) {
+            nativeSandboxId = target.id;
+        } else if (target instanceof SandboxSnapshot && target.nativePause) {
+            nativeSandboxId = target.sandboxId ?? target.id;
+        } else if (typeof target === "string") {
+            const trimmed = target.trim();
+            if (!trimmed) {
+                throw new Error("snapshot or sandbox id must be a non-empty string");
             }
+            if (!trimmed.startsWith("snap_")) {
+                nativeSandboxId = trimmed;
+            }
+        }
+
+        if (nativeSandboxId !== undefined) {
+            const { data } = await apiRequest(
+                client,
+                "POST",
+                `sandboxes/${encodeURIComponent(nativeSandboxId)}/resume`,
+                { abortSignal: options?.signal },
+            );
+            const resumedData: Record<string, unknown> =
+                typeof data === "object" && data !== null && !Array.isArray(data)
+                    ? {
+                          ...(target instanceof Sandbox ? target._data : {}),
+                          ...(data as Record<string, unknown>),
+                      }
+                    : target instanceof Sandbox
+                      ? { ...target._data, id: nativeSandboxId }
+                      : { id: nativeSandboxId };
+            if (typeof resumedData.id !== "string" || !resumedData.id) {
+                resumedData.id = nativeSandboxId;
+            }
+            const sandbox = new Sandbox(client, resumedData, {
+                replica: options?.replica ?? (target instanceof Sandbox ? target._replica : undefined),
+                sessionManager:
+                    options?.sessionManager ??
+                    (target instanceof Sandbox ? target._sessionManager : undefined),
+                brokerInsecure:
+                    options?.brokerInsecure ??
+                    (target instanceof Sandbox ? target._sessionManagerOpts?.insecure : undefined),
+                brokerRootCertificates:
+                    options?.brokerRootCertificates ??
+                    (target instanceof Sandbox
+                        ? target._sessionManagerOpts?.rootCertificates
+                        : undefined),
+            });
+            if (options?.wait ?? true) {
+                await sandbox.waitUntilActive({
+                    timeout: options?.readyTimeout ?? 600.0,
+                    pollInterval: options?.pollInterval ?? 1.0,
+                    waitSeconds: options?.waitSeconds,
+                    probeExec: options?.probeExec ?? true,
+                    signal: options?.signal,
+                });
+            }
+            return sandbox;
+        }
+
+        let snap: SandboxSnapshot;
+        if (typeof target === "string") {
+            const trimmed = target.trim();
             const { data } = await apiRequest(
                 client,
                 "GET",
-                `sandboxes/snapshots/${encodeURIComponent(snapshotArg)}`,
+                `sandboxes/snapshots/${encodeURIComponent(trimmed)}`,
             );
             snap = snapshotFromRecord(asRecord(data));
         } else {
-            snap = snapshotArg;
+            snap = target as SandboxSnapshot;
         }
 
         const mergedOptions: SandboxCreateOptions = {
@@ -1788,6 +1860,9 @@ export class Sandbox {
         if (options?.inboundCidrAllowlist !== undefined) {
             payload.inbound_cidr_allowlist = [...options.inboundCidrAllowlist];
         }
+        if (options?.customDomain !== undefined) {
+            payload.custom_domain = options.customDomain;
+        }
         if (this._replica !== 0) {
             payload.replica = this._replica;
         }
@@ -1907,16 +1982,53 @@ export class Sandbox {
     }
 
     /**
-     * Preserve filesystem state via a snapshot and terminate the live sandbox
-     * so compute billing stops immediately.
+     * Pause the sandbox to stop compute billing while preserving state.
      *
-     * Note: `pause()` preserves disk/filesystem state (resume with
-     * `Sandbox.resume(snapshot)` or `client.sandboxes.resume(snapshot)`);
-     * live RAM and running processes are not preserved until native memory
-     * checkpoints are available.
+     * Attempts native server-side pause (`POST /sandboxes/{id}/pause`) first so
+     * the sandbox can be resumed in-place with the same ID (preserving memory
+     * when `keepMemory` is true). If native pause is not enabled on the server
+     * (HTTP 404/405/501), automatically falls back to capturing a filesystem
+     * snapshot and terminating the live sandbox (resume via
+     * `Sandbox.resume(snapshot)` or `client.sandboxes.resume(snapshot)`).
      */
     public async pause(options?: PauseOptions): Promise<SandboxSnapshot> {
         const sourceConfig = extractSourceConfig(this._data);
+        const maybeSourceConfig = Object.keys(sourceConfig).length > 0 ? sourceConfig : undefined;
+
+        try {
+            const { data } = await apiRequest(
+                this._client,
+                "POST",
+                `sandboxes/${encodeURIComponent(this.id)}/pause`,
+                { json: { keep_memory: options?.keepMemory ?? true } },
+            );
+            if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+                this._data = { ...this._data, ...(data as Record<string, unknown>) };
+            }
+            if (typeof this._data.status !== "string" || !this._data.status) {
+                this._data.status = "paused";
+            }
+            return new SandboxSnapshot({
+                id: this.id,
+                status: "paused",
+                sandboxId: this.id,
+                nativePause: true,
+                sourceConfig: maybeSourceConfig,
+            });
+        } catch (err) {
+            if (
+                !(
+                    err instanceof SandboxStreamError &&
+                    (err.details.http_status === 404 ||
+                        err.details.http_status === 405 ||
+                        err.details.http_status === 501 ||
+                        err.code === "unimplemented")
+                )
+            ) {
+                throw err;
+            }
+        }
+
         const snap = await this.snapshotFilesystem({
             excludePaths: options?.excludePaths,
             wait: true,
@@ -1936,7 +2048,7 @@ export class Sandbox {
             createdAt: snap.createdAt,
             completedAt: snap.completedAt,
             failure: snap.failure,
-            sourceConfig: Object.keys(sourceConfig).length > 0 ? sourceConfig : undefined,
+            sourceConfig: maybeSourceConfig,
         });
     }
 

@@ -76,7 +76,7 @@ export class SandboxesClient {
     }
 
     public async resume(
-        snapshot: SandboxSnapshot | string,
+        snapshot: Sandbox | SandboxSnapshot | string,
         options?: Omit<SandboxCreateOptions, "image">,
     ): Promise<Sandbox> {
         return Sandbox.resume(this._client, snapshot, options);
