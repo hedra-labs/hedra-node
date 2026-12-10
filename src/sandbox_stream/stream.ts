@@ -742,6 +742,14 @@ let createPortForwardImpl!: (
  * Mid-stream broker failures abort the local TCP socket with RST (`resetAndDestroy`), and TCP
  * keepalive is enabled on accepted sockets. Note that OS socket buffers on a slow reader may
  * still deliver already-buffered partial bytes before the client observes the reset.
+ *
+ * The two directions are forwarded independently, so client bytes are never held behind download
+ * backpressure. Known limitation: a client that keeps sending while the end of a backpressured
+ * download is still in flight can occasionally get a truncated download; the bridge then resets
+ * the local connection instead of closing it cleanly.
+ *
+ * When the remote closes its side, the bridge closes the local connection's write side and
+ * half-closes the call: bytes the client sends after that are discarded.
  */
 export class PortForward {
     private readonly manager: SandboxSessionManager;
@@ -900,6 +908,8 @@ export class PortForward {
                 }
                 let localEnded: boolean = attempt0LocalEnded;
                 let remoteEnded = false;
+                // Set once this side of the call is half-closed: nothing more can be written to it.
+                let callHalfClosed = localEnded;
 
                 try {
                     await writeGrpcFrame(call, { frame: "open", open: this._remotePort });
@@ -945,7 +955,24 @@ export class PortForward {
                             attempt0Chunks = [];
                         };
 
+                        const halfCloseCall = (): void => {
+                            if (callHalfClosed) {
+                                return;
+                            }
+                            callHalfClosed = true;
+                            try {
+                                call.write({ frame: "eof", eof: true });
+                                call.end();
+                            } catch {
+                                // ignore
+                            }
+                        };
+
                         const onSocketData = (chunk: Buffer): void => {
+                            if (callHalfClosed) {
+                                // The remote sent its eof and the call is half-closed: these bytes have nowhere to go.
+                                return;
+                            }
                             const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
                             if (attempt === 0 && !headersConfirmed && !attempt0ReplayOverflow) {
                                 if (attempt0BufferedBytes + bytes.byteLength <= MAX_AUTH_REPLAY_BYTES) {
@@ -979,12 +1006,7 @@ export class PortForward {
                             if (attempt === 0 && !headersConfirmed) {
                                 attempt0LocalEnded = true;
                             }
-                            try {
-                                call.write({ frame: "eof", eof: true });
-                                call.end();
-                            } catch {
-                                // ignore
-                            }
+                            halfCloseCall();
                             if (remoteEnded) {
                                 finish();
                             }
@@ -1027,6 +1049,9 @@ export class PortForward {
                                 if (!socket.destroyed && !socket.writableEnded) {
                                     socket.end();
                                 }
+                                // Every remote byte has been handed to the socket by now. Half-close our side
+                                // so a broker that waits for it after its own eof can finish the call at once.
+                                halfCloseCall();
                                 if (localEnded) {
                                     finish();
                                 }

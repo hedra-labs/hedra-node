@@ -88,7 +88,12 @@ export interface VolumeListFilesOptions {
 export interface VolumePutOptions {
     mode?: number;
     client?: SandboxHttpClient;
-    /** Idle transfer timeout in seconds for the presigned upload. */
+    /**
+     * Idle transfer timeout in seconds for the presigned upload. The upload fails when
+     * no chunk moves for this long, plus the time the bytes already handed to the OS (at most 4 MiB) need at
+     * 64 KiB/s. Through a custom `fetch`, or on Bun and Deno, progress is not visible, so the
+     * limit covers the whole upload instead: this value plus the payload size at 64 KiB/s.
+     */
     timeoutSeconds?: number;
     /** Maximum buffered payload size in bytes (defaults to 512 MiB). */
     maxBytes?: number;

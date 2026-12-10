@@ -173,6 +173,8 @@ class MockSessionBroker {
     public fsWriteDelayMs = 0;
     public simulateBlobPushSuccess = false;
     public portForwardPingArrivals: number[] = [];
+    /** Port 9991: ms between the broker's eof and the client's half-close (-1: the 5 s wait ran out). */
+    public portForwardHalfCloseDelayMs: number | undefined;
 
     constructor() {
         this.server = new grpc.Server();
@@ -198,6 +200,7 @@ class MockSessionBroker {
         this.fsWriteDelayMs = 0;
         this.simulateBlobPushSuccess = false;
         this.portForwardPingArrivals = [];
+        this.portForwardHalfCloseDelayMs = undefined;
     }
 
     private checkAuth(metadata: grpc.Metadata): { ok: true; token: string } | { ok: false; err: grpc.ServiceError } {
@@ -699,6 +702,8 @@ class MockSessionBroker {
                 let sinkReceivedBytes = 0;
                 const bidirHash = crypto.createHash("sha256");
                 let streamInterval: ReturnType<typeof setInterval> | undefined;
+                let eofSentAt = 0;
+                let halfCloseWait: ReturnType<typeof setTimeout> | undefined;
                 call.on("cancelled", () => {
                     if (streamInterval) {
                         clearInterval(streamInterval);
@@ -773,6 +778,17 @@ class MockSessionBroker {
                                 }
                             };
                             pump();
+                        } else if (openedPort === 9991) {
+                            // Sends its eof, then waits up to 5 s for the client's half-close before
+                            // returning OK (the broker behaviour proposed in R4-hold).
+                            call.write({ frame: "data", data: textEncoder.encode("tail-bytes") });
+                            call.write({ frame: "eof", eof: true });
+                            eofSentAt = Date.now();
+                            halfCloseWait = setTimeout(() => {
+                                halfCloseWait = undefined;
+                                this.portForwardHalfCloseDelayMs = -1;
+                                call.end();
+                            }, 5000);
                         } else if (openedPort === 9992) {
                             // Download flood + ping timestamp recorder (R4-hold starvation test)
                             const totalBytes = 16 * 1024 * 1024;
@@ -839,6 +855,15 @@ class MockSessionBroker {
                             return;
                         }
                         if (openedPort === 9992) {
+                            return;
+                        }
+                        if (openedPort === 9991) {
+                            if (halfCloseWait !== undefined) {
+                                clearTimeout(halfCloseWait);
+                                halfCloseWait = undefined;
+                                this.portForwardHalfCloseDelayMs = Date.now() - eofSentAt;
+                                call.end();
+                            }
                             return;
                         }
                         call.write({ frame: "eof", eof: true });
@@ -6519,6 +6544,107 @@ void check;
             }
         }, 15_000);
 
+        it("PortForward R4-hold: the bridge half-closes the call when the remote eof arrives, so a broker that waits for it finishes at once", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const pf = await sb.portForward(9991);
+            try {
+                // The client reads to the end but keeps its own side open, so only the bridge can half-close the call.
+                const sock = net.createConnection({ host: pf.localHost, port: pf.localPort, allowHalfOpen: true });
+                sock.on("error", () => {});
+                const received: Buffer[] = [];
+                sock.on("data", (chunk: Buffer) => received.push(chunk));
+                await new Promise<void>((resolve) => sock.once("end", resolve));
+                expect(Buffer.concat(received).toString()).toBe("tail-bytes");
+
+                const deadline = Date.now() + 3000;
+                while (broker.portForwardHalfCloseDelayMs === undefined && Date.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                // The broker's own wait is 5 s: an answer inside 3 s can only be the bridge's half-close.
+                expect(broker.portForwardHalfCloseDelayMs).toBeDefined();
+                expect(broker.portForwardHalfCloseDelayMs).toBeGreaterThanOrEqual(0);
+                sock.destroy();
+            } finally {
+                await pf.close();
+            }
+        }, 15_000);
+
+        it("PortForward R4-hold: after the remote eof the call is half-closed once and later client bytes are not written to it", async () => {
+            class EofFakePortCall extends EventEmitter {
+                public writtenFrames: PortClientFrame[] = [];
+                public endCalls = 0;
+                public pause(): this {
+                    return this;
+                }
+                public resume(): this {
+                    return this;
+                }
+                public write(frame: PortClientFrame): boolean {
+                    this.writtenFrames.push(frame);
+                    return true;
+                }
+                public end(): this {
+                    this.endCalls++;
+                    return this;
+                }
+                public cancel(): void {}
+            }
+            let fakeCall!: EofFakePortCall;
+            const fakeManager = {
+                getSession: async () => ({
+                    client: {
+                        PortForward: () => {
+                            fakeCall = new EofFakePortCall();
+                            return fakeCall;
+                        },
+                    },
+                    metadata: new grpc.Metadata(),
+                    credentials: {
+                        token: "tok-fake",
+                        brokerUrl: "127.0.0.1:1",
+                        expiresAt: new Date(Date.now() + 60_000),
+                    },
+                }),
+                invalidate: () => {},
+            } as unknown as SandboxSessionManager;
+            const fakePf = await createSandboxStream(client, "sb_fake_pf_eof", {
+                sessionManager: fakeManager,
+            }).portForward(8080);
+            try {
+                const clientSock = net.createConnection({
+                    host: fakePf.localHost,
+                    port: fakePf.localPort,
+                    allowHalfOpen: true,
+                });
+                clientSock.on("error", () => {});
+                await new Promise<void>((r) => clientSock.once("connect", r));
+                clientSock.write("before-eof");
+                await new Promise((r) => setTimeout(r, 50));
+                expect(fakeCall.writtenFrames.map((f) => f.frame)).toEqual(["open", "data"]);
+                expect(fakeCall.endCalls).toBe(0);
+
+                // Remote eof: the local socket gets its FIN and the call is half-closed with an eof frame.
+                const clientSawEnd = new Promise<void>((r) => clientSock.once("end", r));
+                clientSock.resume();
+                fakeCall.emit("data", { frame: "eof", eof: true });
+                expect(fakeCall.writtenFrames.map((f) => f.frame)).toEqual(["open", "data", "eof"]);
+                expect(fakeCall.endCalls).toBe(1);
+                await clientSawEnd;
+
+                // Bytes and the FIN the client sends afterwards never reach the half-closed call.
+                clientSock.write("after-eof");
+                await new Promise((r) => setTimeout(r, 50));
+                clientSock.end();
+                await new Promise((r) => setTimeout(r, 50));
+                expect(fakeCall.writtenFrames.map((f) => f.frame)).toEqual(["open", "data", "eof"]);
+                expect(fakeCall.endCalls).toBe(1);
+                fakeCall.emit("end");
+                clientSock.destroy();
+            } finally {
+                await fakePf.close();
+            }
+        }, 15_000);
+
         it("Auth retry & invalidation: !headersConfirmed in exec & execTty, post-retry writeStdin/sendStdin continuation, and token invalidation in logs, fs.stat, and fs.rename", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
             await sb.exec(["true"]); // warm tok-valid
@@ -6765,20 +6891,40 @@ void check;
             }
         }, 15_000);
 
-        it("HTTP R4-ci: paced slow uploads succeed via mid-upload and response-wait drain budgets (fails without budget)", async () => {
+        // fetchWithTimeout re-arms its idle timer on every upload pull() with timeoutMs plus the
+        // in-flight drain allowance, so each setTimeout longer than timeoutMs marks one pull.
+        // Servers in these tests schedule with the setTimeout captured before the spy is installed.
+        const trackUploadPulls = (timeoutMs: number): { pullTimes: number[]; restore: () => void } => {
+            const pullTimes: number[] = [];
+            const realSetTimeout = globalThis.setTimeout;
+            const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+                fn: (...args: unknown[]) => void,
+                ms?: number,
+                ...rest: unknown[]
+            ) => {
+                if (typeof ms === "number" && ms > timeoutMs) {
+                    pullTimes.push(Date.now());
+                }
+                return realSetTimeout(fn, ms, ...rest);
+            }) as typeof setTimeout);
+            return { pullTimes, restore: () => spy.mockRestore() };
+        };
+
+        const startPacedUploadServer = async (
+            rateBytesPerSec: number,
+        ): Promise<{ url: string; received: () => number; close: () => void }> => {
+            const nativeSetTimeout = globalThis.setTimeout;
             let receivedBytes = 0;
-            const paceServer = http.createServer((req, res) => {
-                const rateBytesPerSec = req.url === "/slow-160k" ? 160 * 1024 : 1024 * 1024;
+            const server = http.createServer((req, res) => {
                 receivedBytes = 0;
                 const started = Date.now();
                 req.on("data", (ch: Buffer) => {
                     receivedBytes += ch.length;
-                    const targetMs = (receivedBytes / rateBytesPerSec) * 1000;
-                    const lag = targetMs - (Date.now() - started);
+                    const lag = (receivedBytes / rateBytesPerSec) * 1000 - (Date.now() - started);
                     if (lag > 2) {
+                        // Sleep the full lag so the server reads at rateBytesPerSec.
                         req.pause();
-                        // Sleep the FULL lag so the server genuinely paces at rateBytesPerSec
-                        setTimeout(() => req.resume(), Math.ceil(lag));
+                        nativeSetTimeout(() => req.resume(), Math.ceil(lag));
                     }
                 });
                 req.on("end", () => {
@@ -6786,58 +6932,153 @@ void check;
                     res.end("ok");
                 });
             });
-            await new Promise<void>((r) => paceServer.listen(0, "127.0.0.1", r));
-            const pacePort = (paceServer.address() as net.AddressInfo).port;
-            try {
-                // 1. 3 MiB paced at 1 MiB/s (~3.0s) with timeoutInSeconds: 1.0
-                // Observe last pull time by tracking fetchWithTimeout's upload drain timer resets (ms >= 2000)
-                let lastTimerResetAt = 0;
-                const realSetTimeout = globalThis.setTimeout;
-                const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-                    fn: (...args: unknown[]) => void,
-                    ms?: number,
-                    ...rest: unknown[]
-                ) => {
-                    if (typeof ms === "number" && ms >= 2000) {
-                        lastTimerResetAt = Date.now();
-                    }
-                    return realSetTimeout(fn, ms, ...rest);
-                }) as typeof setTimeout);
-                try {
-                    const payload3m = new Uint8Array(3 * 1024 * 1024).fill(0x52);
-                    const t0 = Date.now();
-                    const resp = await fetchWithTimeout(
-                        client,
-                        `http://127.0.0.1:${pacePort}/slow-1m`,
-                        { method: "PUT", body: payload3m, timeoutInSeconds: 1.0 },
-                        "slow drain 3MiB",
-                    );
-                    const finishedAt = Date.now();
-                    expect(resp.status).toBe(200);
-                    expect(receivedBytes).toBe(payload3m.length);
-                    expect(finishedAt - t0).toBeGreaterThan(2500);
-                    expect(lastTimerResetAt).toBeGreaterThan(0);
-                    // Response MUST arrive more than timeoutInSeconds (1000ms) after the last pull!
-                    expect(finishedAt - lastTimerResetAt).toBeGreaterThan(1000);
-                } finally {
-                    spy.mockRestore();
-                }
+            await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+            const port = (server.address() as net.AddressInfo).port;
+            return {
+                url: `http://127.0.0.1:${port}/upload`,
+                received: () => receivedBytes,
+                close: () => server.close(),
+            };
+        };
 
-                // 2. 512 KiB paced at 160 KiB/s (~3.2s) with timeoutInSeconds: 1.0 (4868131727 regression:
-                // would fail if drain allowance scaled with timeoutInSeconds instead of minDrainRate!)
-                const payload512k = new Uint8Array(512 * 1024).fill(0x53);
-                const t512 = Date.now();
-                const resp512 = await fetchWithTimeout(
+        it("HTTP R4-ci: a 3 MiB upload read at 1 MiB/s completes with timeoutInSeconds 1", async () => {
+            const paced = await startPacedUploadServer(1024 * 1024);
+            try {
+                const payload = new Uint8Array(3 * 1024 * 1024).fill(0x52);
+                const t0 = Date.now();
+                const resp = await fetchWithTimeout(
                     client,
-                    `http://127.0.0.1:${pacePort}/slow-160k`,
-                    { method: "PUT", body: payload512k, timeoutInSeconds: 1.0 },
-                    "slow drain 512KiB",
+                    paced.url,
+                    { method: "PUT", body: payload, timeoutInSeconds: 1.0 },
+                    "paced 3MiB upload",
                 );
-                expect(resp512.status).toBe(200);
-                expect(receivedBytes).toBe(payload512k.length);
-                expect(Date.now() - t512).toBeGreaterThan(2500);
+                expect(resp.status).toBe(200);
+                expect(paced.received()).toBe(payload.length);
+                expect(Date.now() - t0).toBeGreaterThan(2500);
             } finally {
-                paceServer.close();
+                paced.close();
+            }
+        }, 20_000);
+
+        it("HTTP R4-ci: a 512 KiB upload read at 160 KiB/s completes with timeoutInSeconds 1", async () => {
+            const paced = await startPacedUploadServer(160 * 1024);
+            try {
+                const payload = new Uint8Array(512 * 1024).fill(0x53);
+                const t0 = Date.now();
+                const resp = await fetchWithTimeout(
+                    client,
+                    paced.url,
+                    { method: "PUT", body: payload, timeoutInSeconds: 1.0 },
+                    "paced 512KiB upload",
+                );
+                expect(resp.status).toBe(200);
+                expect(paced.received()).toBe(payload.length);
+                expect(Date.now() - t0).toBeGreaterThan(2500);
+            } finally {
+                paced.close();
+            }
+        }, 20_000);
+
+        it("HTTP R4-ci: a mid-upload stall longer than timeoutInSeconds survives on the in-flight drain allowance", async () => {
+            // The server decides the timing, so this does not depend on how much the kernel buffers:
+            // it reads 256 KiB, stops reading for 3x the timeout, then reads the rest.
+            const timeoutMs = 500;
+            const stallMs = 1500;
+            const nativeSetTimeout = globalThis.setTimeout;
+            let receivedBytes = 0;
+            let stallEndedAt = 0;
+            const stallServer = http.createServer((req, res) => {
+                let stalled = false;
+                req.on("data", (ch: Buffer) => {
+                    receivedBytes += ch.length;
+                    if (!stalled && receivedBytes >= 256 * 1024) {
+                        stalled = true;
+                        req.pause();
+                        nativeSetTimeout(() => {
+                            stallEndedAt = Date.now();
+                            req.resume();
+                        }, stallMs);
+                    }
+                });
+                req.on("end", () => {
+                    res.statusCode = 200;
+                    res.end("ok");
+                });
+            });
+            await new Promise<void>((r) => stallServer.listen(0, "127.0.0.1", r));
+            const stallPort = (stallServer.address() as net.AddressInfo).port;
+            const pulls = trackUploadPulls(timeoutMs);
+            try {
+                // 32 MiB is more than the socket buffers hold while the server is not reading, so
+                // the client is still mid-upload when the stall starts.
+                const payload = new Uint8Array(32 * 1024 * 1024).fill(0x54);
+                const t0 = Date.now();
+                const resp = await fetchWithTimeout(
+                    client,
+                    `http://127.0.0.1:${stallPort}/stall-mid-upload`,
+                    { method: "PUT", body: payload, timeoutInSeconds: timeoutMs / 1000 },
+                    "stalled mid-upload",
+                );
+                const finishedAt = Date.now();
+                expect(resp.status).toBe(200);
+                expect(receivedBytes).toBe(payload.length);
+                expect(finishedAt - t0).toBeGreaterThanOrEqual(stallMs - 50);
+                expect(pulls.pullTimes.length).toBeGreaterThan(4);
+                // Pulls stopped for longer than timeoutInSeconds and resumed after the stall: with
+                // a bare timeoutMs timer on each pull the upload is aborted during the stall.
+                let longestPullGapMs = 0;
+                for (let i = 1; i < pulls.pullTimes.length; i++) {
+                    longestPullGapMs = Math.max(longestPullGapMs, pulls.pullTimes[i] - pulls.pullTimes[i - 1]);
+                }
+                expect(longestPullGapMs).toBeGreaterThan(timeoutMs);
+                expect(stallEndedAt).toBeGreaterThan(0);
+                expect(pulls.pullTimes[pulls.pullTimes.length - 1]).toBeGreaterThanOrEqual(stallEndedAt);
+            } finally {
+                pulls.restore();
+                stallServer.close();
+            }
+        }, 20_000);
+
+        it("HTTP R4-ci: the response wait after the last pull is sized by the minimum drain rate, not by timeoutInSeconds", async () => {
+            // The server reads the whole body at once and answers holdMs later. 512 KiB at the
+            // 64 KiB/s minimum drain rate allows timeoutMs + 8 s. An allowance scaled with
+            // timeoutInSeconds (round 4: timeoutMs * bytes / 256 KiB = 1.2 s here) or no allowance
+            // (0.4 s) aborts before the response.
+            const timeoutMs = 400;
+            const holdMs = 2500;
+            const nativeSetTimeout = globalThis.setTimeout;
+            let receivedBytes = 0;
+            const holdServer = http.createServer((req, res) => {
+                req.on("data", (ch: Buffer) => {
+                    receivedBytes += ch.length;
+                });
+                req.on("end", () => {
+                    nativeSetTimeout(() => {
+                        res.statusCode = 200;
+                        res.end("ok");
+                    }, holdMs);
+                });
+            });
+            await new Promise<void>((r) => holdServer.listen(0, "127.0.0.1", r));
+            const holdPort = (holdServer.address() as net.AddressInfo).port;
+            const pulls = trackUploadPulls(timeoutMs);
+            try {
+                const payload = new Uint8Array(512 * 1024).fill(0x55);
+                const resp = await fetchWithTimeout(
+                    client,
+                    `http://127.0.0.1:${holdPort}/hold-response`,
+                    { method: "PUT", body: payload, timeoutInSeconds: timeoutMs / 1000 },
+                    "held response",
+                );
+                const finishedAt = Date.now();
+                expect(resp.status).toBe(200);
+                expect(receivedBytes).toBe(payload.length);
+                expect(pulls.pullTimes.length).toBeGreaterThan(0);
+                const lastPullAt = pulls.pullTimes[pulls.pullTimes.length - 1];
+                expect(finishedAt - lastPullAt).toBeGreaterThan(2000);
+            } finally {
+                pulls.restore();
+                holdServer.close();
             }
         }, 20_000);
 
@@ -6866,6 +7107,62 @@ void check;
             expect(capturedBody).not.toBeInstanceOf(ReadableStream);
             expect(capturedDuplex).toBeUndefined();
         });
+
+        it("HTTP S17: an upload through a custom fetch gets timeoutInSeconds plus the body's time at 64 KiB/s, and a one-chunk body the bare timeout", async () => {
+            // A custom fetch reports no upload progress, so the timer covers the whole upload.
+            const customFetchAnsweringAfter = (delayMs: number | null): HedraClient =>
+                new HedraClient({
+                    apiKey: "sk_custom_fetch_slow",
+                    baseUrl: "https://custom-fetch.hedra.test/v3",
+                    maxRetries: 0,
+                    fetch: (_input, init) =>
+                        new Promise<Response>((resolve, reject) => {
+                            const signal = init?.signal;
+                            signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+                            if (delayMs !== null) {
+                                setTimeout(() => resolve(new Response("ok", { status: 200 })), delayMs);
+                            }
+                        }),
+                });
+            const url = "https://custom-fetch.hedra.test/upload";
+
+            // 128 KiB at 64 KiB/s is a 2 s allowance on top of the 0.2 s timeout: 1 s is inside it.
+            const twoChunks = new Uint8Array(128 * 1024).fill(0x43);
+            const resp = await fetchWithTimeout(
+                customFetchAnsweringAfter(1000),
+                url,
+                { method: "PUT", body: twoChunks, timeoutInSeconds: 0.2 },
+                "custom fetch slow upload",
+            );
+            expect(resp.status).toBe(200);
+
+            // One chunk or less gets no allowance: the same 1 s answer misses the bare 0.2 s timeout.
+            const oneChunk = new Uint8Array(64 * 1024).fill(0x44);
+            const tOneChunk = Date.now();
+            await expect(
+                fetchWithTimeout(
+                    customFetchAnsweringAfter(1000),
+                    url,
+                    { method: "PUT", body: oneChunk, timeoutInSeconds: 0.2 },
+                    "custom fetch one-chunk upload",
+                ),
+            ).rejects.toMatchObject({ code: "timeout" });
+            expect(Date.now() - tOneChunk).toBeLessThan(900);
+
+            // The allowance is a bound, not an exemption: a fetch that never answers fails at 2.2 s.
+            const tStalled = Date.now();
+            await expect(
+                fetchWithTimeout(
+                    customFetchAnsweringAfter(null),
+                    url,
+                    { method: "PUT", body: twoChunks, timeoutInSeconds: 0.2 },
+                    "custom fetch stalled upload",
+                ),
+            ).rejects.toMatchObject({ code: "timeout", message: expect.stringMatching(/2\.2s .*64 KiB\/s/) });
+            const stalledMs = Date.now() - tStalled;
+            expect(stalledMs).toBeGreaterThanOrEqual(2150);
+            expect(stalledMs).toBeLessThan(8000);
+        }, 20_000);
 
         it("HTTP B4: apiRequest body stall after headers, AbortError -> cancelled, body-read abort race (200 & 500), and API timer clear", async () => {
             const stallServer = http.createServer((req, res) => {
@@ -7966,7 +8263,7 @@ void check;
             }
             expect(api.requests.length).toBe(reqsBeforeVal);
 
-            // PATCH runs BEFORE resume; if PATCH returns 422 or route-missing 404, resume is NEVER called and 404 maps to unimplemented!
+            // PATCH runs before resume: when it fails, resume is never called. A route-missing 404 maps to unimplemented.
             let resumeHitOnPatchFail = false;
             api.customHandlers.set(`POST /v3/sandboxes/${sbVal.id}/resume`, (_req, res) => {
                 resumeHitOnPatchFail = true;
@@ -7985,6 +8282,21 @@ void check;
                     code: "unimplemented",
                 });
                 expect(resumeHitOnPatchFail).toBe(false);
+
+                // An API that rejects the field (422) and a transient failure (503) stop there too:
+                // the sandbox is never resumed without the caller getting a handle.
+                for (const status of [422, 503]) {
+                    api.customHandlers.set(`PATCH /v3/sandboxes/${sbVal.id}`, (_req, res) => {
+                        res.statusCode = status;
+                        res.setHeader("Content-Type", "application/json");
+                        res.end(JSON.stringify({ error: { code: "rejected", message: `PATCH answered ${status}` } }));
+                        return true;
+                    });
+                    await expect(
+                        Sandbox.resume(client, sbVal, { idleTimeout: 300, wait: false }),
+                    ).rejects.toBeInstanceOf(SandboxStreamError);
+                    expect(resumeHitOnPatchFail).toBe(false);
+                }
             } finally {
                 api.customHandlers.delete(`POST /v3/sandboxes/${sbVal.id}/resume`);
                 api.customHandlers.delete(`PATCH /v3/sandboxes/${sbVal.id}`);

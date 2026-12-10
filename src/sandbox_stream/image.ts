@@ -599,7 +599,12 @@ export interface ImageBuildOptions {
     timeout?: number | null;
     signal?: AbortSignal;
     idempotencyKey?: string;
-    /** Idle transfer timeout in seconds for build context upload. */
+    /**
+     * Idle transfer timeout in seconds for the build context upload. The upload fails when
+     * no chunk moves for this long, plus the time the bytes already handed to the OS (at most 4 MiB) need at
+     * 64 KiB/s. Through a custom `fetch`, or on Bun and Deno, progress is not visible, so the
+     * limit covers the whole upload instead: this value plus the payload size at 64 KiB/s.
+     */
     uploadTimeoutSeconds?: number;
     /** Maximum uncompressed build context size in bytes (defaults to 512 MiB). */
     maxContextBytes?: number;

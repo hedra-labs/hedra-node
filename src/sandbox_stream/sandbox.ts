@@ -378,7 +378,12 @@ export interface TerminateOptions {
 export interface SandboxCpOptions extends CpOptions {
     useBlobTransfer?: boolean;
     blobThresholdBytes?: number;
-    /** Idle transfer timeout in seconds for presigned blob upload/download. */
+    /**
+     * Idle transfer timeout in seconds for presigned blob upload/download. An upload fails when
+     * no chunk moves for this long, plus the time the bytes already handed to the OS (at most 4 MiB) need at
+     * 64 KiB/s. Through a custom `fetch`, or on Bun and Deno, upload progress is not visible, so
+     * the limit covers the whole upload instead: this value plus the payload size at 64 KiB/s.
+     */
     timeoutSeconds?: number;
 }
 

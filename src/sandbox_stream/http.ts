@@ -275,6 +275,11 @@ const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
 const UPLOAD_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 const UPLOAD_MIN_DRAIN_BYTES_PER_SEC = 64 * 1024;
 
+/** Time `bytes` need to reach the server at the slowest upload rate the idle timeout tolerates. */
+function uploadDrainAllowanceMs(bytes: number): number {
+    return Math.round((bytes / UPLOAD_MIN_DRAIN_BYTES_PER_SEC) * 1000);
+}
+
 const NATIVE_NODE_FETCH: typeof fetch | undefined =
     typeof process !== "undefined" &&
     Boolean(process.versions?.node) &&
@@ -352,6 +357,7 @@ export async function fetchWithTimeout(
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutMessage = `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`;
     const resetIdleTimer = (durationMs: number | undefined = timeoutMs): void => {
         if (settled) {
             return;
@@ -363,12 +369,7 @@ export async function fetchWithTimeout(
         if (durationMs !== undefined && !controller.signal.aborted) {
             timer = setTimeout(() => {
                 timedOut = true;
-                controller.abort(
-                    new SandboxStreamError(
-                        "timeout",
-                        `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`,
-                    ),
-                );
+                controller.abort(new SandboxStreamError("timeout", timeoutMessage));
             }, durationMs);
         }
     };
@@ -378,13 +379,19 @@ export async function fetchWithTimeout(
     const finalInit: RequestInit & { duplex?: "half" } = { ...fetchInit, signal: controller.signal };
     const fetchFn = getClientFetch(client);
     const rawBodyBytes = toUint8ArrayBody(fetchInit.body);
-    if (
-        NATIVE_NODE_FETCH !== undefined &&
-        fetchFn === NATIVE_NODE_FETCH &&
-        rawBodyBytes &&
-        rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES &&
-        typeof ReadableStream === "function"
-    ) {
+    const canObserveUploadProgress =
+        NATIVE_NODE_FETCH !== undefined && fetchFn === NATIVE_NODE_FETCH && typeof ReadableStream === "function";
+    if (rawBodyBytes && rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES && !canObserveUploadProgress) {
+        // A custom fetch, Bun or Deno takes the body whole and reports no progress, so one timer
+        // has to cover the entire upload: timeoutMs plus the time the body needs at
+        // UPLOAD_MIN_DRAIN_BYTES_PER_SEC. A bare timeoutMs here would cut a large upload that is
+        // still progressing.
+        if (timeoutMs !== undefined) {
+            const wholeUploadMs = timeoutMs + uploadDrainAllowanceMs(rawBodyBytes.byteLength);
+            timeoutMessage = `${contextLabel} timed out after ${wholeUploadMs / 1000}s (${timeoutInSeconds}s timeout plus the time ${rawBodyBytes.byteLength} bytes need at ${UPLOAD_MIN_DRAIN_BYTES_PER_SEC / 1024} KiB/s)`;
+            resetIdleTimer(wholeUploadMs);
+        }
+    } else if (rawBodyBytes && rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES) {
         // Each pull() hands another chunk to undici / OS socket buffers (up to ~4 MiB in flight on
         // Linux). Arm both mid-upload and response-wait timers with timeoutMs plus the time needed
         // to drain the currently buffered bytes at UPLOAD_MIN_DRAIN_BYTES_PER_SEC so steady uploads
@@ -393,8 +400,7 @@ export async function fetchWithTimeout(
             if (timeoutMs === undefined) {
                 return undefined;
             }
-            const inFlightBytes = Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES);
-            return timeoutMs + Math.round((inFlightBytes / UPLOAD_MIN_DRAIN_BYTES_PER_SEC) * 1000);
+            return timeoutMs + uploadDrainAllowanceMs(Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES));
         };
         let offset = 0;
         const stream = new ReadableStream<Uint8Array>({
@@ -431,7 +437,10 @@ export async function fetchWithTimeout(
         if (callerSignal?.aborted) {
             throw new SandboxStreamError("cancelled", `${contextLabel} aborted`);
         }
-        if (timedOut || err === "timeout" || (err instanceof Error && err.name === "TimeoutError")) {
+        if (timedOut) {
+            throw new SandboxStreamError("timeout", timeoutMessage);
+        }
+        if (err === "timeout" || (err instanceof Error && err.name === "TimeoutError")) {
             throw new SandboxStreamError("timeout", `${contextLabel} timed out after ${timeoutInSeconds}s`);
         }
         if (err instanceof Error && err.name === "AbortError") {
