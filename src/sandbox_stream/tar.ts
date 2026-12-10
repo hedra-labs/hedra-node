@@ -435,15 +435,20 @@ export function resolveMaxBufferLength(constants: { MAX_LENGTH?: number } | unde
     return typeof maxLength === "number" && maxLength > 0 ? maxLength : FALLBACK_MAX_BUFFER_LENGTH;
 }
 
-export function resolveGunzipMaxOutputLength(maxOutputLength: number, maxBufferLength: number): number {
-    return Number.isFinite(maxOutputLength) && maxOutputLength >= 1
-        ? Math.min(Math.floor(maxOutputLength), maxBufferLength)
+/**
+ * The output limit `maybeGunzipBuffer` hands to `gunzipSync`: the caller's cap (512 MiB when
+ * omitted), never above the largest Buffer the runtime can allocate.
+ */
+export function resolveGunzipMaxOutputLength(maxOutputLength: number | undefined, maxBufferLength: number): number {
+    const requested = maxOutputLength ?? MAX_BUFFERED_COPY_BYTES;
+    return Number.isFinite(requested) && requested >= 1
+        ? Math.min(Math.floor(requested), maxBufferLength)
         : maxBufferLength;
 }
 
 export async function maybeGunzipBuffer(
     data: Uint8Array,
-    maxOutputLength: number = MAX_BUFFERED_COPY_BYTES,
+    maxOutputLength?: number,
     maxBufferLengthOverride?: number,
 ): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {

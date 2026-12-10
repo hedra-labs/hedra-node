@@ -1314,13 +1314,18 @@ export class Image {
         const buildId = String(buildData.id);
         const deadlineMs = timeout !== null ? Date.now() + timeout * 1000 : null;
         // Best-effort cancel of a build the caller gave up on; resolves to whether the server took it.
-        const cancelBuild = (): Promise<boolean> =>
-            apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
+        // cancelSent keeps an abort that lands while the deadline cancel is in flight from sending
+        // (and waiting on) a second one.
+        let cancelSent = false;
+        const cancelBuild = (): Promise<boolean> => {
+            cancelSent = true;
+            return apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
                 timeoutInSeconds: CLEANUP_REQUEST_TIMEOUT_SECONDS,
             }).then(
                 () => true,
                 () => false,
             );
+        };
 
         try {
             while (true) {
@@ -1380,7 +1385,7 @@ export class Image {
                 buildData = asRecord(nextRaw);
             }
         } catch (err) {
-            if (options?.signal?.aborted) {
+            if (options?.signal?.aborted && !cancelSent) {
                 const cancelled = await cancelBuild();
                 if (!cancelled && err instanceof SandboxStreamError) {
                     err.details.cleanup_failed = true;

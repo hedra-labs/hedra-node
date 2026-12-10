@@ -470,12 +470,16 @@ export async function fetchWithTimeout(
         // Each pull() hands another chunk to undici / OS socket buffers (up to ~4 MiB in flight on
         // Linux). Arm both mid-upload and response-wait timers with timeoutMs plus the time needed
         // to drain the currently buffered bytes at UPLOAD_MIN_DRAIN_BYTES_PER_SEC so steady uploads
-        // are not cut while the kernel send buffer drains.
+        // are not cut while the kernel send buffer drains. The timeout message names the allowance
+        // of the timer that is armed, not the bare timeoutInSeconds.
         const computeUploadTimerMs = (sentBytes: number): number | undefined => {
             if (timeoutMs === undefined) {
                 return undefined;
             }
-            return timeoutMs + uploadDrainAllowanceMs(Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES));
+            const inFlightBytes = Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES);
+            const timerMs = timeoutMs + uploadDrainAllowanceMs(inFlightBytes);
+            timeoutMessage = `${contextLabel} timed out after ${timerMs / 1000}s of inactivity (${timeoutInSeconds}s timeout plus the time ${inFlightBytes} buffered bytes need at ${UPLOAD_MIN_DRAIN_BYTES_PER_SEC / 1024} KiB/s)`;
+            return timerMs;
         };
         finalInit.body = createUploadBodyStream(
             rawBodyBytes,

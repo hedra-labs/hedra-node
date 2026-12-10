@@ -1123,9 +1123,9 @@ class MockSessionBroker {
     }
 
     public async stop(): Promise<void> {
-        await new Promise<void>((resolve) => {
-            this.server.tryShutdown(() => resolve());
-        });
+        // tryShutdown() waits for every open call to finish, and a stream a test left open keeps
+        // it waiting past the hook timeout; forceShutdown() cancels them.
+        this.server.forceShutdown();
     }
 }
 
@@ -1940,9 +1940,12 @@ class MockControlPlane {
     }
 
     public async stop(): Promise<void> {
-        await new Promise<void>((resolve) => {
+        // close() alone waits for every keep-alive socket to go idle; end them so afterAll does not hang.
+        const closed = new Promise<void>((resolve) => {
             this.server.close(() => resolve());
         });
+        this.server.closeAllConnections();
+        await closed;
     }
 }
 
@@ -7199,6 +7202,35 @@ void check;
             expect(stalledMs).toBeLessThan(8000);
         }, 20_000);
 
+        it("HTTP R4-ci: a stalled native upload's timeout message names the allowance it waited, not the bare timeout", async () => {
+            // The server takes the body into its socket buffers and never answers. After the last
+            // pull the timer is 0.2 s plus 128 KiB at 64 KiB/s = 2.2 s, and the message says so.
+            const silentServer = http.createServer(() => {});
+            await new Promise<void>((r) => silentServer.listen(0, "127.0.0.1", r));
+            const silentPort = (silentServer.address() as net.AddressInfo).port;
+            try {
+                const payload = new Uint8Array(128 * 1024).fill(0x56);
+                const t0 = Date.now();
+                const err = await fetchWithTimeout(
+                    client,
+                    `http://127.0.0.1:${silentPort}/never-answers`,
+                    { method: "PUT", body: payload, timeoutInSeconds: 0.2 },
+                    "silent upload",
+                ).catch((e: unknown) => e);
+                const elapsedMs = Date.now() - t0;
+                expect(err).toMatchObject({
+                    code: "timeout",
+                    message:
+                        "timeout: silent upload timed out after 2.2s of inactivity (0.2s timeout plus the time 131072 buffered bytes need at 64 KiB/s)",
+                });
+                expect(elapsedMs).toBeGreaterThanOrEqual(2150);
+                expect(elapsedMs).toBeLessThan(8000);
+            } finally {
+                silentServer.closeAllConnections();
+                silentServer.close();
+            }
+        }, 20_000);
+
         it("HTTP B4: apiRequest body stall after headers, AbortError -> cancelled, body-read abort race (200 & 500), and API timer clear", async () => {
             const stallServer = http.createServer((req, res) => {
                 if (req.url === "/stall-after-headers") {
@@ -7849,6 +7881,29 @@ void check;
             await Sandbox.resume(client, snap1200, { idleTimeout: undefined, wait: false });
             const lastCreateUndef = api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop();
             expect((lastCreateUndef?.body as Record<string, unknown>)?.stop_after_inactive_seconds).toBe(1200);
+            // The same with the key the caller left undefined also being the snapshot's key, so the
+            // spread overwrites the snapshot value and only the restore after it brings it back.
+            const lastCreateBody = (): Record<string, unknown> =>
+                api.requests.filter((r) => r.method === "POST" && r.path === "/v3/sandboxes").pop()?.body as Record<
+                    string,
+                    unknown
+                >;
+            const snapIdleKey = new SandboxSnapshot({
+                id: "snap_idle_key",
+                status: "completed",
+                image: snap1200.image ?? "ubuntu:24.04",
+                sourceConfig: { idleTimeout: 1500 },
+            });
+            await Sandbox.resume(client, snapIdleKey, { idleTimeout: undefined, wait: false });
+            expect(lastCreateBody().stop_after_inactive_seconds).toBe(1500);
+            const snapStopKey = new SandboxSnapshot({
+                id: "snap_stop_key",
+                status: "completed",
+                image: snap1200.image ?? "ubuntu:24.04",
+                sourceConfig: { stopAfterInactiveSeconds: 1800 },
+            });
+            await Sandbox.resume(client, snapStopKey, { stopAfterInactiveSeconds: undefined, wait: false });
+            expect(lastCreateBody().stop_after_inactive_seconds).toBe(1800);
 
             // Native resume(sb, { idleTimeout: 300 }) and { idleTimeout: null } PATCH stop_after_inactive_seconds BEFORE resume
             const sbNat = await Sandbox.create(client, { image: "ubuntu:24.04", idleTimeout: 1800, wait: false });
@@ -8619,6 +8674,38 @@ void check;
             expect(cancelCalls).toBe(3);
         });
 
+        it("R5-cleanup: an abort while the build-deadline cancel is in flight sends no second cancel", async () => {
+            let cancelCalls = 0;
+            const ac = new AbortController();
+            const buildClient = new HedraClient({
+                apiKey: "sk_build_cancel_once",
+                baseUrl: "https://build-cancel-once.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/builds")) {
+                        return jsonResponse(201, { id: "bld_once", status: "building" });
+                    }
+                    if (url.endsWith("/cancel")) {
+                        cancelCalls++;
+                        // The caller aborts while this cancel is still on the wire.
+                        ac.abort();
+                        await new Promise((r) => setTimeout(r, 200));
+                        return jsonResponse(200, { id: "bld_once", status: "cancelled" });
+                    }
+                    return jsonResponse(200, { id: "bld_once", status: "building" });
+                },
+            });
+            const err = await Image.fromRegistry("alpine:3.20")
+                .runCommands("echo once")
+                .build(buildClient, { timeout: 0.05, pollInterval: 0.02, signal: ac.signal })
+                .catch((e: unknown) => e);
+            expect(err).toMatchObject({ code: "timeout" });
+            expect((err as SandboxStreamError).details.cleanup_failed).toBeUndefined();
+            expect(ac.signal.aborted).toBe(true);
+            expect(cancelCalls).toBe(1);
+        });
+
         it("B4: create and update() validate idleTimeout / stopAfterInactiveSeconds before any HTTP call", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
             const before = api.requests.length;
@@ -8680,6 +8767,28 @@ void check;
                 message: expect.stringContaining("decompressed download"),
                 details: { size_bytes: 8, max_bytes: 0 },
             });
+
+            // The gunzip limit is the caller's cap (512 MiB when omitted), clamped to the largest Buffer.
+            // Node 22+ reports a MAX_LENGTH far above any cap, so these pass a small buffer bound to
+            // show both the default and the clamp.
+            const hugeBufferBound = 2 ** 40;
+            expect(resolveGunzipMaxOutputLength(undefined, hugeBufferBound)).toBe(MAX_BUFFERED_COPY_BYTES);
+            expect(resolveGunzipMaxOutputLength(undefined, 1024)).toBe(1024);
+            expect(resolveGunzipMaxOutputLength(4096.7, hugeBufferBound)).toBe(4096);
+            expect(resolveGunzipMaxOutputLength(4096, 1024)).toBe(1024);
+            expect(resolveGunzipMaxOutputLength(Number.POSITIVE_INFINITY, 1024)).toBe(1024);
+            expect(resolveGunzipMaxOutputLength(0.5, 1024)).toBe(1024);
+            // A finite cap above the buffer bound fails at the bound, and the error names the bound.
+            const twoMiBGz = new Uint8Array(zlib.gzipSync(Buffer.alloc(2 * 1024 * 1024)));
+            await expect(maybeGunzipBuffer(twoMiBGz, 4 * 1024 * 1024, 1024 * 1024)).rejects.toMatchObject({
+                code: "invalid_argument",
+                message: expect.stringContaining("exceeds the 1 MiB buffered transfer limit"),
+                details: { max_bytes: 1024 * 1024 },
+            });
+            // With no cap the 512 MiB default applies: a 2 MiB output passes under a 4 MiB buffer bound.
+            expect((await maybeGunzipBuffer(twoMiBGz, undefined, 4 * 1024 * 1024)).tarBytes.byteLength).toBe(
+                2 * 1024 * 1024,
+            );
 
             // A 404 whose message has no "not found" is a missing route even when it names the domain.
             const noNotFound = new SandboxStreamError("not_found", "volume missing", { http_status: 404 });
@@ -8830,6 +8939,35 @@ void check;
                     .runCommands("echo r5-key")
                     .build(conflictClient, { idempotencyKey: "r5-build-key", signal: ac.signal }),
             ).rejects.toMatchObject({ code: "cancelled", details: { idempotency_key: "r5-build-key" } });
+
+            // Sandbox.create does the same: an abort during its 409 Retry-After sleep carries the create key.
+            let createPosts = 0;
+            const createConflictClient = new HedraClient({
+                apiKey: "sk_create_409",
+                baseUrl: "https://create-409.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    if (String(input).endsWith("/sandboxes") && init?.method === "POST") {
+                        createPosts++;
+                    }
+                    return jsonResponse(
+                        409,
+                        { error: { code: "already_in_progress", message: "in flight" } },
+                        { "Retry-After": "2" },
+                    );
+                },
+            });
+            const createAc = new AbortController();
+            setTimeout(() => createAc.abort(), 50);
+            await expect(
+                Sandbox.create(createConflictClient, {
+                    image: "ubuntu:24.04",
+                    wait: false,
+                    idempotencyKey: "r5-create-key",
+                    signal: createAc.signal,
+                }),
+            ).rejects.toMatchObject({ code: "cancelled", details: { idempotency_key: "r5-create-key" } });
+            expect(createPosts).toBe(1);
 
             // 2. The retry budget (min(timeout, 60) s) starts when the first POST fails, not before it:
             // a first POST that takes longer than the whole budget to time out is still retried.
