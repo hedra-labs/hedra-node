@@ -669,23 +669,37 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
-const DOCKER_COPY_SRC_SPECIAL_RE = /[$*?[\]\\"'\s`]/;
+const DOCKER_COPY_SRC_GLOB_RE = /[*?[\]\\]/;
+const KNOWN_DOCKERFILE_DIRECTIVES = new Set(["escape", "syntax", "check"]);
 
 function detectDockerfileEscapeChar(dockerfileText?: string): "\\" | "`" {
     if (!dockerfileText) {
         return "\\";
     }
-    for (const rawLine of dockerfileText.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) {
-            continue;
+    const seen = new Set<string>();
+    const lines = dockerfileText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        let line = lines[i];
+        if (i === 0 && line.startsWith("\uFEFF")) {
+            line = line.slice(1);
         }
+        const trimmed = line.trim();
+        // BuildKit stops scanning parser directives at the first blank line,
+        // non-comment line, plain comment, unknown directive, or duplicate directive.
         if (!trimmed.startsWith("#")) {
             break;
         }
-        const m = /^#\s*escape\s*=\s*([\\`])\s*$/i.exec(trimmed);
-        if (m) {
-            return m[1] as "\\" | "`";
+        const m = /^#\s*([a-zA-Z]+)\s*=\s*(.*?)\s*$/.exec(trimmed);
+        if (!m) {
+            break;
+        }
+        const key = m[1].toLowerCase();
+        if (!KNOWN_DOCKERFILE_DIRECTIVES.has(key) || seen.has(key)) {
+            break;
+        }
+        seen.add(key);
+        if (key === "escape") {
+            return m[2] === "`" ? "`" : "\\";
         }
     }
     return "\\";
@@ -726,10 +740,10 @@ function stagePlanForAddLocalFile(
     remotePath: string,
     esc: "\\" | "`" = "\\",
 ): { stageArchivePath: string; copyLine: string } {
-    const specialSrc = DOCKER_COPY_SRC_SPECIAL_RE.test(basename);
+    const hasGlobSrc = DOCKER_COPY_SRC_GLOB_RE.test(basename);
     let stageArchivePath: string;
     let copySrc: string;
-    if (specialSrc) {
+    if (hasGlobSrc) {
         if (remotePath.endsWith("/")) {
             stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
             copySrc = `${STAGING_ROOT}/f${stageIdx}/`;
@@ -739,7 +753,7 @@ function stagePlanForAddLocalFile(
         }
     } else {
         stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
-        copySrc = stageArchivePath;
+        copySrc = escapeDockerfileWordArg(stageArchivePath, esc);
     }
     const escapedDest = escapeDockerfileWordArg(remotePath, esc);
     return { stageArchivePath, copyLine: `COPY ${JSON.stringify([copySrc, escapedDest])}` };
@@ -1270,10 +1284,7 @@ export class Image {
                             Number.isFinite(err.details.retry_after_ms)
                                 ? Math.max(0, err.details.retry_after_ms)
                                 : undefined;
-                        const delayMs =
-                            retryAfterMs !== undefined
-                                ? Math.min(retryAfterMs, remainingMs)
-                                : Math.min(buildBackoffMs, remainingMs);
+                        const delayMs = Math.min(Math.max(retryAfterMs ?? 0, buildBackoffMs), remainingMs);
                         try {
                             await sleepMs(delayMs, options?.signal);
                         } catch (sleepErr) {
@@ -1283,7 +1294,7 @@ export class Image {
                             }
                             throw sleepErr;
                         }
-                        if (retryAfterMs === undefined) {
+                        if (retryAfterMs === undefined || retryAfterMs < buildBackoffMs) {
                             buildBackoffMs = Math.min(buildBackoffMs * 2, 2000);
                         }
                         continue;

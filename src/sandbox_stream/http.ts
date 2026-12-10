@@ -260,6 +260,11 @@ export function isRouteUnavailableError(err: SandboxStreamError, domainKeywords?
 
 export function mapFeatureUnavailableError(err: unknown, feature: string, domainKeywords?: readonly string[]): never {
     if (err instanceof SandboxStreamError && isRouteUnavailableError(err, domainKeywords)) {
+        const msgLower = err.message.toLowerCase().trim();
+        const rawMsg = msgLower.startsWith("not_found:") ? msgLower.slice("not_found:".length).trim() : msgLower;
+        if (rawMsg === "sandboxes are not available." || rawMsg === "sandboxes are not available") {
+            throw new SandboxStreamError("unimplemented", "sandboxes are not enabled for this account", err.details);
+        }
         const verb = feature.endsWith("s") ? "are" : "is";
         throw new SandboxStreamError("unimplemented", `${feature} ${verb} not enabled on this server`, err.details);
     }
@@ -267,6 +272,19 @@ export function mapFeatureUnavailableError(err: unknown, feature: string, domain
 }
 
 const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
+const UPLOAD_MAX_IN_FLIGHT_BYTES = 8 * 1024 * 1024;
+const UPLOAD_MIN_DRAIN_BYTES_PER_SEC = 64 * 1024;
+const UPLOAD_RESPONSE_BUDGET_UNIT_BYTES = 256 * 1024;
+
+const NATIVE_NODE_FETCH: typeof fetch | undefined =
+    typeof process !== "undefined" &&
+    Boolean(process.versions?.node) &&
+    Boolean((process.versions as Record<string, unknown>)?.undici) &&
+    !("bun" in (process.versions ?? {})) &&
+    !("deno" in (process.versions ?? {})) &&
+    typeof globalThis.fetch === "function"
+        ? globalThis.fetch
+        : undefined;
 
 function toUint8ArrayBody(body: BodyInit | null | undefined): Uint8Array | undefined {
     if (body instanceof Uint8Array) {
@@ -333,13 +351,17 @@ export async function fetchWithTimeout(
 
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
+    let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const resetIdleTimer = (): void => {
+    const resetIdleTimer = (durationMs: number | undefined = timeoutMs): void => {
+        if (settled) {
+            return;
+        }
         if (timer !== undefined) {
             clearTimeout(timer);
             timer = undefined;
         }
-        if (timeoutMs !== undefined && !controller.signal.aborted) {
+        if (durationMs !== undefined && !controller.signal.aborted) {
             timer = setTimeout(() => {
                 timedOut = true;
                 controller.abort(
@@ -348,34 +370,54 @@ export async function fetchWithTimeout(
                         `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`,
                     ),
                 );
-            }, timeoutMs);
+            }, durationMs);
         }
     };
     resetIdleTimer();
 
     const { timeoutInSeconds: _ignored, ...fetchInit } = init;
     const finalInit: RequestInit & { duplex?: "half" } = { ...fetchInit, signal: controller.signal };
-    const isNodeRuntime = typeof process !== "undefined" && Boolean(process.versions?.node);
-    const hasCustomFetch = getInternalClientOptions(client)?.fetch !== undefined;
+    const fetchFn = getClientFetch(client);
     const rawBodyBytes = toUint8ArrayBody(fetchInit.body);
     if (
-        isNodeRuntime &&
-        !hasCustomFetch &&
+        NATIVE_NODE_FETCH !== undefined &&
+        fetchFn === NATIVE_NODE_FETCH &&
         rawBodyBytes &&
         rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES &&
         typeof ReadableStream === "function"
     ) {
+        const inFlightBytes = Math.min(rawBodyBytes.byteLength, UPLOAD_MAX_IN_FLIGHT_BYTES);
+        const responseWaitMs =
+            timeoutMs !== undefined
+                ? timeoutMs +
+                  Math.min(
+                      Math.round((inFlightBytes / UPLOAD_MIN_DRAIN_BYTES_PER_SEC) * 1000),
+                      Math.round(timeoutMs * (inFlightBytes / UPLOAD_RESPONSE_BUDGET_UNIT_BYTES)),
+                  )
+                : undefined;
         let offset = 0;
         const stream = new ReadableStream<Uint8Array>({
             pull(streamController) {
-                resetIdleTimer();
+                if (settled || controller.signal.aborted) {
+                    streamController.error(controller.signal.reason ?? new Error(`${contextLabel} already settled`));
+                    return;
+                }
                 if (offset >= rawBodyBytes.byteLength) {
+                    resetIdleTimer(responseWaitMs);
                     streamController.close();
                     return;
                 }
                 const end = Math.min(offset + UPLOAD_STREAM_CHUNK_BYTES, rawBodyBytes.byteLength);
                 streamController.enqueue(rawBodyBytes.subarray(offset, end));
                 offset = end;
+                if (offset >= rawBodyBytes.byteLength) {
+                    // All chunks have been handed to undici / OS socket buffers; switch to a
+                    // response-wait budget scaled to the bytes still draining in flight.
+                    resetIdleTimer(responseWaitMs);
+                    streamController.close();
+                } else {
+                    resetIdleTimer();
+                }
             },
         });
         finalInit.body = stream;
@@ -384,7 +426,6 @@ export async function fetchWithTimeout(
     }
 
     try {
-        const fetchFn = getClientFetch(client);
         return await raceWithAbortSignal(fetchFn(url, finalInit), controller.signal);
     } catch (err) {
         if (err instanceof SandboxStreamError || err instanceof HedraError) {
@@ -402,8 +443,10 @@ export async function fetchWithTimeout(
         const msg = err instanceof Error ? err.message : String(err);
         throw new SandboxUnreachableError(`${contextLabel} failed: ${msg}`);
     } finally {
+        settled = true;
         if (timer !== undefined) {
             clearTimeout(timer);
+            timer = undefined;
         }
         if (callerSignal) {
             callerSignal.removeEventListener("abort", onCallerAbort);
@@ -435,8 +478,12 @@ export async function fetchArrayBufferWithTimeout(
 
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
+    let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const resetIdleTimer = (): void => {
+        if (settled) {
+            return;
+        }
         if (timer !== undefined) {
             clearTimeout(timer);
             timer = undefined;
@@ -555,8 +602,10 @@ export async function fetchArrayBufferWithTimeout(
         const msg = err instanceof Error ? err.message : String(err);
         throw new SandboxUnreachableError(`${contextLabel} failed: ${msg}`);
     } finally {
+        settled = true;
         if (timer !== undefined) {
             clearTimeout(timer);
+            timer = undefined;
         }
         if (callerSignal) {
             callerSignal.removeEventListener("abort", onCallerAbort);

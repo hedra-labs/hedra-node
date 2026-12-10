@@ -306,8 +306,8 @@ export class SandboxFile {
             if (this.writable) {
                 await this.flushInternal();
             }
-        } finally {
             this._closed = true;
+        } finally {
             this._closing = false;
         }
     }
@@ -700,10 +700,12 @@ export class SandboxFilesystem {
                 });
                 return resp.info ? fileInfoFromProto(resp.info) : undefined;
             } catch (err) {
-                if (attempt === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 if (isGrpcUnimplementedError(err) && this.execFallback) {
                     const res = await this.execFallback(["mv", "--", cleanOld, cleanNew]);

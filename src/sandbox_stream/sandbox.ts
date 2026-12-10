@@ -790,10 +790,7 @@ export class Sandbox {
         }
 
         const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
-        const defaultName =
-            options.idempotencyKey !== undefined
-                ? `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`
-                : `sb-${generateIdempotencyKey().replace(/-/g, "").slice(0, 12)}`;
+        const defaultName = `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`;
         const payload: Record<string, unknown> = {
             name: options.name ?? defaultName,
         };
@@ -971,10 +968,7 @@ export class Sandbox {
                             Number.isFinite(err.details.retry_after_ms)
                                 ? Math.max(0, err.details.retry_after_ms)
                                 : undefined;
-                        const delayMs =
-                            retryAfterMs !== undefined
-                                ? Math.min(retryAfterMs, remainingMs)
-                                : Math.min(createBackoffMs, remainingMs);
+                        const delayMs = Math.min(Math.max(retryAfterMs ?? 0, createBackoffMs), remainingMs);
                         try {
                             await sleepMs(delayMs, options.signal);
                         } catch (sleepErr) {
@@ -984,7 +978,7 @@ export class Sandbox {
                             }
                             throw sleepErr;
                         }
-                        if (retryAfterMs === undefined) {
+                        if (retryAfterMs === undefined || retryAfterMs < createBackoffMs) {
                             createBackoffMs = Math.min(createBackoffMs * 2, 2000);
                         }
                         continue;
@@ -1152,6 +1146,13 @@ export class Sandbox {
         }
 
         if (nativeSandboxId !== undefined) {
+            if (options?.idleTimeout !== undefined && options?.stopAfterInactiveSeconds !== undefined) {
+                throw new Error("cannot specify both 'idleTimeout' and 'stopAfterInactiveSeconds'");
+            }
+            const callerIdleTimeout =
+                options?.stopAfterInactiveSeconds !== undefined
+                    ? options.stopAfterInactiveSeconds
+                    : options?.idleTimeout;
             let data: unknown;
             try {
                 const res = await apiRequest(
@@ -1185,12 +1186,26 @@ export class Sandbox {
                     options?.brokerRootCertificates ??
                     (target instanceof Sandbox ? target._sessionManagerOpts?.rootCertificates : undefined),
             });
-            if (target instanceof Sandbox && target._explicitIdleTimeout !== undefined) {
+            if (callerIdleTimeout !== undefined) {
+                const { data: patchedData } = await apiRequest(
+                    client,
+                    "PATCH",
+                    `sandboxes/${encodeURIComponent(sandbox.id)}`,
+                    {
+                        json: { stop_after_inactive_seconds: callerIdleTimeout },
+                        abortSignal: options?.signal,
+                    },
+                );
+                if (typeof patchedData === "object" && patchedData !== null && !Array.isArray(patchedData)) {
+                    sandbox._data = { ...sandbox._data, ...(patchedData as Record<string, unknown>) };
+                }
+                sandbox._explicitIdleTimeout = callerIdleTimeout;
+            } else if (target instanceof Sandbox && target._explicitIdleTimeout !== undefined) {
                 sandbox._explicitIdleTimeout = target._explicitIdleTimeout;
             } else if (
                 target instanceof SandboxSnapshot &&
                 target.sourceConfig &&
-                "stopAfterInactiveSeconds" in target.sourceConfig
+                target.sourceConfig.stopAfterInactiveSeconds !== undefined
             ) {
                 sandbox._explicitIdleTimeout = target.sourceConfig.stopAfterInactiveSeconds;
             }
@@ -1220,7 +1235,8 @@ export class Sandbox {
         }
 
         const fromSnapshot: SandboxCreateOptions = { ...(snap.sourceConfig ?? {}) };
-        if (options && ("idleTimeout" in options || "stopAfterInactiveSeconds" in options)) {
+        const hasCallerIdle = options?.idleTimeout !== undefined || options?.stopAfterInactiveSeconds !== undefined;
+        if (hasCallerIdle) {
             // The caller's idle setting replaces the snapshot's, whichever key either side used.
             delete fromSnapshot.idleTimeout;
             delete fromSnapshot.stopAfterInactiveSeconds;
@@ -1230,6 +1246,15 @@ export class Sandbox {
             ...(options ?? {}),
             image: snap.toImage(),
         };
+        if (!hasCallerIdle) {
+            if (fromSnapshot.stopAfterInactiveSeconds !== undefined) {
+                mergedOptions.stopAfterInactiveSeconds = fromSnapshot.stopAfterInactiveSeconds;
+                delete mergedOptions.idleTimeout;
+            } else if (fromSnapshot.idleTimeout !== undefined) {
+                mergedOptions.idleTimeout = fromSnapshot.idleTimeout;
+                delete mergedOptions.stopAfterInactiveSeconds;
+            }
+        }
         // Avoid passing conflicting command + idle=true if caller overrides one without the other.
         if (options && "command" in options && options.command !== undefined && !("idle" in options)) {
             delete mergedOptions.idle;
@@ -1716,8 +1741,18 @@ export class Sandbox {
                     }
                     if (shouldRecheckStatus) {
                         try {
-                            await this.refresh({ signal: options?.signal });
+                            await this.refresh({ signal: controller.signal });
                         } catch (refreshErr) {
+                            if (options?.signal?.aborted) {
+                                throw refreshErr;
+                            }
+                            if (controller.signal.aborted) {
+                                throw new SandboxStreamError(
+                                    "timeout",
+                                    `sandbox ${this.id} exec readiness probe timed out after ${timeout}s`,
+                                    { sandbox_id: this.id, replica: this._replica },
+                                );
+                            }
                             if (!isTransientRefreshError(refreshErr)) {
                                 throw refreshErr;
                             }
@@ -1935,10 +1970,16 @@ export class Sandbox {
 
     public async restart(options?: RestartOptions): Promise<Sandbox> {
         const replica = options?.replica ?? this._replica;
-        const { data } = await apiRequest(this._client, "POST", `sandboxes/${encodeURIComponent(this.id)}/restart`, {
-            params: { replica },
-            abortSignal: options?.signal,
-        });
+        let data: unknown;
+        try {
+            const res = await apiRequest(this._client, "POST", `sandboxes/${encodeURIComponent(this.id)}/restart`, {
+                params: { replica },
+                abortSignal: options?.signal,
+            });
+            data = res.data;
+        } catch (err) {
+            mapFeatureUnavailableError(err, "sandbox restarts", ["sandbox"]);
+        }
         this._data = asRecord(data);
         if (options?.wait) {
             const waitTarget = replica === this._replica ? this : this.withReplica(replica);
@@ -2192,6 +2233,13 @@ export class Sandbox {
      * (HTTP 404/405/501), automatically falls back to capturing a filesystem
      * snapshot and terminating the live sandbox (resume via
      * `Sandbox.resume(snapshot)` or `client.sandboxes.resume(snapshot)`).
+     *
+     * Note: When falling back to snapshot + terminate on a handle reopened via
+     * `Sandbox.fromId()`, `Sandbox.fromName()`, or `Sandbox.list()`, if the
+     * server response does not include `stop_after_inactive_seconds`, the
+     * original `idleTimeout` (including `null` to disable auto-stop) cannot be
+     * inferred and `Sandbox.resume()` will apply the default idle timeout for
+     * idle sandboxes unless `idleTimeout` is passed explicitly to `resume()`.
      */
     public async pause(options?: PauseOptions): Promise<SandboxSnapshot> {
         const sourceConfig = extractSourceConfig(this._data);

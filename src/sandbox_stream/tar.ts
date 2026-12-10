@@ -432,18 +432,21 @@ export async function maybeGunzipBuffer(
 ): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
         const zlib = await import("zlib");
+        const gunzipMaxOutputLength =
+            Number.isFinite(maxOutputLength) && maxOutputLength >= 1
+                ? Math.min(Math.floor(maxOutputLength), 2 ** 32)
+                : 2 ** 32;
         try {
-            const inflated = zlib.gunzipSync(data, { maxOutputLength });
+            const inflated = zlib.gunzipSync(data, { maxOutputLength: gunzipMaxOutputLength });
+            const tarBytes = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
+            assertWithinBufferedCopyLimit(tarBytes.length, "decompressed download", maxOutputLength);
             return {
-                tarBytes: new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength),
+                tarBytes,
                 wasGzipped: true,
             };
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
-            if (
-                code === "ERR_BUFFER_TOO_LARGE" ||
-                (err instanceof RangeError && /maxOutputLength/i.test(err.message))
-            ) {
+            if (code === "ERR_BUFFER_TOO_LARGE") {
                 const limitMiB = Math.round(maxOutputLength / (1024 * 1024));
                 throw new SandboxStreamError(
                     "invalid_argument",
