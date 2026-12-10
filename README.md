@@ -101,8 +101,8 @@ Instead of polling you can follow the job over server-sent events; see [Streamin
 ## Authentication
 
 The client authenticates with `Authorization: Bearer <api key>`; an API key is the
-`<key_id>:<secret>` credential from the Hedra console. The API key can also be provided via the
-`HEDRA_API_KEY` environment variable, in which case `apiKey` may be omitted:
+`<key_id>:<secret>` credential from the Hedra developer console. The API key can also be
+provided via the `HEDRA_API_KEY` environment variable, in which case `apiKey` may be omitted:
 
 ```typescript
 import { HedraClient } from "@hedra/sdk";
@@ -113,6 +113,8 @@ const client = new HedraClient();
 
 Ephemeral tokens minted with `client.tokens.create(...)` are valid Bearer credentials until they
 expire; pass the returned `token` as `apiKey` to authenticate with one.
+With such a token, `client.keys`, `client.tokens`, `client.logDrains` and every `client.webhooks`
+method except `getPublicKey()` throw `UnauthorizedError`; call them with an API key.
 To take over header construction entirely, pass `auth` — either `false` to send no credentials,
 or a function returning the headers to attach:
 
@@ -146,7 +148,7 @@ The client exposes one sub-client per API resource:
 | `client.jobs` | Submit generation jobs (typed per model, or by id), poll status, fetch results, tail logs, stream progress, list history. |
 | `client.models` | Browse the model catalog and each model's input schema, list voices, estimate cost, fetch the OpenAPI document. |
 | `client.files` | Upload media to reference from a submit. |
-| `client.keys` | List, create, rotate and revoke API keys. |
+| `client.keys` | List and revoke API keys. Create and rotate keys on the [API keys page](https://www.hedra.com/develop/api-keys) of the developer console. |
 | `client.tokens` | Mint ephemeral Bearer tokens that expire on a schedule, for clients that should not hold a long-lived key. |
 | `client.billing` | Balance, usage and transaction history. |
 | `client.webhooks` | Manage and test the account's default completion webhook, list and redeliver deliveries, fetch the signing public key. |
