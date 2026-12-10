@@ -8,6 +8,7 @@ import type { FileOpenMode, FileOpenOptions, SandboxFile, SandboxFilesystem } fr
 import {
     apiRequest,
     asRecord,
+    CLEANUP_REQUEST_TIMEOUT_SECONDS,
     fetchArrayBufferWithTimeout,
     fetchWithTimeout,
     getDefaultSandboxClient,
@@ -36,6 +37,7 @@ import {
 import {
     assertWithinBufferedCopyLimit,
     extractTarToLocal,
+    fnv1a64Hex,
     gzipBufferDeterministic,
     MAX_BUFFERED_COPY_BYTES,
     maybeGunzipBuffer,
@@ -283,6 +285,11 @@ export interface SandboxCreateOptions extends EgressOptions, SandboxHandleOption
     unencryptedPorts?: readonly number[];
     inboundCidrAllowlist?: readonly string[];
     replicas?: number;
+    /**
+     * Wait for the sandbox to become active (default `true`). If that wait or a create-time tunnel
+     * fails, the sandbox is stopped before the error is rethrown; when the stop does not go through,
+     * the error's `details.cleanup_failed` is `true` and `details.sandbox_id` names the sandbox.
+     */
     wait?: boolean;
     readyTimeout?: number;
     pollInterval?: number;
@@ -371,6 +378,10 @@ export interface SandboxLogsOptions extends LogsOptions {
 
 export interface TerminateOptions {
     wait?: boolean;
+    /**
+     * Seconds. Bounds the stop request and, with `wait`, the wait for the sandbox to stop.
+     * When omitted, the stop request uses the client's request timeout and the wait defaults to 60 s.
+     */
     timeout?: number;
     pollInterval?: number;
 }
@@ -815,10 +826,13 @@ export class Sandbox {
         const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
         let resolvedName = options.name;
         if (resolvedName === undefined) {
+            // The name is derived from the idempotency key, so a retry with the same key sends the
+            // same body. Where SHA-256 is unavailable (insecure browser origins), FNV-1a keeps that.
+            const keyBytes = new TextEncoder().encode(idempotencyKey);
             try {
-                resolvedName = `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`;
+                resolvedName = `sb-${(await sha256Hex(keyBytes)).slice(0, 12)}`;
             } catch {
-                resolvedName = `sb-${generateIdempotencyKey().replace(/-/g, "").slice(0, 12)}`;
+                resolvedName = `sb-${fnv1a64Hex(keyBytes).slice(0, 12)}`;
             }
         }
         const payload: Record<string, unknown> = {
@@ -1060,7 +1074,18 @@ export class Sandbox {
                     });
                 }
             } catch (err) {
-                await sandbox.terminate({ timeout: 5 }).catch(() => {});
+                // Stop the sandbox so a failed create does not keep running and billing. The bound
+                // leaves room for the server's Retry-After (5 s by default) and one retried stop.
+                const stopped = await sandbox.terminate({ timeout: CLEANUP_REQUEST_TIMEOUT_SECONDS }).then(
+                    () => true,
+                    () => false,
+                );
+                if (!stopped && err instanceof SandboxStreamError) {
+                    err.details.cleanup_failed = true;
+                    if (err.details.sandbox_id === undefined) {
+                        err.details.sandbox_id = sandbox.id;
+                    }
+                }
                 throw err;
             }
         }
@@ -1962,7 +1987,8 @@ export class Sandbox {
                     this._client,
                     "POST",
                     `sandboxes/${encodeURIComponent(this.id)}/stop`,
-                    { timeoutInSeconds: Math.min(timeout, 60) },
+                    // Without an explicit timeout the client's own request timeout applies.
+                    options?.timeout !== undefined ? { timeoutInSeconds: options.timeout } : undefined,
                 );
                 this._data = asRecord(data);
                 break;

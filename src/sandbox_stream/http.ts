@@ -196,6 +196,13 @@ async function raiseForHttpError(
 const DEFAULT_API_TIMEOUT_SECONDS = 60;
 const DEFAULT_BLOB_TIMEOUT_SECONDS = 300;
 
+/**
+ * Bound for the best-effort cleanup requests the SDK sends after a failure (the sandbox stop when
+ * `Sandbox.create` fails, the build cancel when `Image.build` times out or is aborted). It is longer
+ * than the server's default `Retry-After: 5` on 429 / 503, so the generated client's retry still goes out.
+ */
+export const CLEANUP_REQUEST_TIMEOUT_SECONDS = 15;
+
 interface InternalClientOptions {
     baseUrl?: unknown;
     environment?: unknown;
@@ -332,6 +339,87 @@ function withContentLengthHeader(headers: HeadersInit | undefined, byteLength: n
     return { ...(headers ?? {}), "Content-Length": String(byteLength) };
 }
 
+/**
+ * @internal
+ * The idle timer of one presigned request. Once the request settles it never arms again, so a
+ * late upload pull (undici can keep sending the body after an early response) leaves no timer behind.
+ */
+export class RequestIdleTimer {
+    private timer: ReturnType<typeof setTimeout> | undefined;
+    private _settled = false;
+
+    constructor(
+        private readonly signal: AbortSignal,
+        private readonly onTimeout: () => void,
+    ) {}
+
+    public get settled(): boolean {
+        return this._settled;
+    }
+
+    /** Restart the timer for `durationMs` (`undefined`: no timer). A no-op once settled. */
+    public arm(durationMs: number | undefined): void {
+        if (this._settled) {
+            return;
+        }
+        this.clear();
+        if (durationMs !== undefined && !this.signal.aborted) {
+            this.timer = setTimeout(() => {
+                this.timer = undefined;
+                this.onTimeout();
+            }, durationMs);
+        }
+    }
+
+    public settle(): void {
+        this._settled = true;
+        this.clear();
+    }
+
+    private clear(): void {
+        if (this.timer !== undefined) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+        }
+    }
+}
+
+/**
+ * @internal
+ * The upload body for native Node fetch: hands `bytes` over in 64 KiB chunks and re-arms `idle`
+ * on every pull with `timerMsForSentBytes(bytes handed over so far)`. A pull after the request
+ * settled errors the body instead of feeding it.
+ */
+export function createUploadBodyStream(
+    bytes: Uint8Array,
+    idle: RequestIdleTimer,
+    signal: AbortSignal,
+    contextLabel: string,
+    timerMsForSentBytes: (sentBytes: number) => number | undefined,
+): ReadableStream<Uint8Array> {
+    let offset = 0;
+    return new ReadableStream<Uint8Array>({
+        pull(streamController) {
+            if (idle.settled || signal.aborted) {
+                streamController.error(signal.reason ?? new Error(`${contextLabel} already settled`));
+                return;
+            }
+            if (offset >= bytes.byteLength) {
+                idle.arm(timerMsForSentBytes(offset));
+                streamController.close();
+                return;
+            }
+            const end = Math.min(offset + UPLOAD_STREAM_CHUNK_BYTES, bytes.byteLength);
+            streamController.enqueue(bytes.subarray(offset, end));
+            offset = end;
+            idle.arm(timerMsForSentBytes(offset));
+            if (offset >= bytes.byteLength) {
+                streamController.close();
+            }
+        },
+    });
+}
+
 export async function fetchWithTimeout(
     client: SandboxHttpClient,
     url: string,
@@ -355,25 +443,12 @@ export async function fetchWithTimeout(
 
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let timeoutMessage = `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`;
-    const resetIdleTimer = (durationMs: number | undefined = timeoutMs): void => {
-        if (settled) {
-            return;
-        }
-        if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-        }
-        if (durationMs !== undefined && !controller.signal.aborted) {
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort(new SandboxStreamError("timeout", timeoutMessage));
-            }, durationMs);
-        }
-    };
-    resetIdleTimer();
+    const idle = new RequestIdleTimer(controller.signal, () => {
+        timedOut = true;
+        controller.abort(new SandboxStreamError("timeout", timeoutMessage));
+    });
+    idle.arm(timeoutMs);
 
     const { timeoutInSeconds: _ignored, ...fetchInit } = init;
     const finalInit: RequestInit & { duplex?: "half" } = { ...fetchInit, signal: controller.signal };
@@ -389,7 +464,7 @@ export async function fetchWithTimeout(
         if (timeoutMs !== undefined) {
             const wholeUploadMs = timeoutMs + uploadDrainAllowanceMs(rawBodyBytes.byteLength);
             timeoutMessage = `${contextLabel} timed out after ${wholeUploadMs / 1000}s (${timeoutInSeconds}s timeout plus the time ${rawBodyBytes.byteLength} bytes need at ${UPLOAD_MIN_DRAIN_BYTES_PER_SEC / 1024} KiB/s)`;
-            resetIdleTimer(wholeUploadMs);
+            idle.arm(wholeUploadMs);
         }
     } else if (rawBodyBytes && rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES) {
         // Each pull() hands another chunk to undici / OS socket buffers (up to ~4 MiB in flight on
@@ -402,28 +477,13 @@ export async function fetchWithTimeout(
             }
             return timeoutMs + uploadDrainAllowanceMs(Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES));
         };
-        let offset = 0;
-        const stream = new ReadableStream<Uint8Array>({
-            pull(streamController) {
-                if (settled || controller.signal.aborted) {
-                    streamController.error(controller.signal.reason ?? new Error(`${contextLabel} already settled`));
-                    return;
-                }
-                if (offset >= rawBodyBytes.byteLength) {
-                    resetIdleTimer(computeUploadTimerMs(offset));
-                    streamController.close();
-                    return;
-                }
-                const end = Math.min(offset + UPLOAD_STREAM_CHUNK_BYTES, rawBodyBytes.byteLength);
-                streamController.enqueue(rawBodyBytes.subarray(offset, end));
-                offset = end;
-                resetIdleTimer(computeUploadTimerMs(offset));
-                if (offset >= rawBodyBytes.byteLength) {
-                    streamController.close();
-                }
-            },
-        });
-        finalInit.body = stream;
+        finalInit.body = createUploadBodyStream(
+            rawBodyBytes,
+            idle,
+            controller.signal,
+            contextLabel,
+            computeUploadTimerMs,
+        );
         finalInit.headers = withContentLengthHeader(fetchInit.headers, rawBodyBytes.byteLength);
         finalInit.duplex = "half";
     }
@@ -449,11 +509,7 @@ export async function fetchWithTimeout(
         const msg = err instanceof Error ? err.message : String(err);
         throw new SandboxUnreachableError(`${contextLabel} failed: ${msg}`);
     } finally {
-        settled = true;
-        if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-        }
+        idle.settle();
         if (callerSignal) {
             callerSignal.removeEventListener("abort", onCallerAbort);
         }
@@ -484,28 +540,13 @@ export async function fetchArrayBufferWithTimeout(
 
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const resetIdleTimer = (): void => {
-        if (settled) {
-            return;
-        }
-        if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-        }
-        if (timeoutMs !== undefined && !controller.signal.aborted) {
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort(
-                    new SandboxStreamError(
-                        "timeout",
-                        `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`,
-                    ),
-                );
-            }, timeoutMs);
-        }
-    };
+    const idle = new RequestIdleTimer(controller.signal, () => {
+        timedOut = true;
+        controller.abort(
+            new SandboxStreamError("timeout", `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`),
+        );
+    });
+    const resetIdleTimer = (): void => idle.arm(timeoutMs);
     resetIdleTimer();
 
     const { timeoutInSeconds: _ignored, maxBytes: _ignoredMax, ...fetchInit } = init;
@@ -608,11 +649,7 @@ export async function fetchArrayBufferWithTimeout(
         const msg = err instanceof Error ? err.message : String(err);
         throw new SandboxUnreachableError(`${contextLabel} failed: ${msg}`);
     } finally {
-        settled = true;
-        if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-        }
+        idle.settle();
         if (callerSignal) {
             callerSignal.removeEventListener("abort", onCallerAbort);
         }

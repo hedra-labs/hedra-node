@@ -9,6 +9,7 @@ import { SandboxBuildError, SandboxStreamError, SandboxUnreachableError } from "
 import {
     apiRequest,
     asRecord,
+    CLEANUP_REQUEST_TIMEOUT_SECONDS,
     fetchWithTimeout,
     getDefaultSandboxClient,
     isRouteUnavailableError,
@@ -596,6 +597,11 @@ export interface AddLocalDirOptions {
 export interface ImageBuildOptions {
     force?: boolean;
     pollInterval?: number;
+    /**
+     * Seconds to wait for the build, or `null` for no limit. On timeout, and when `signal` aborts,
+     * the build is cancelled; if the cancel does not go through, the error's
+     * `details.cleanup_failed` is `true`.
+     */
     timeout?: number | null;
     signal?: AbortSignal;
     idempotencyKey?: string;
@@ -1289,7 +1295,6 @@ export class Image {
                         } catch (sleepErr) {
                             if (sleepErr instanceof SandboxStreamError) {
                                 Object.assign(sleepErr.details, { idempotency_key: buildIdempotencyKey });
-                                throw sleepErr;
                             }
                             throw sleepErr;
                         }
@@ -1308,6 +1313,14 @@ export class Image {
         let buildData = asRecord(createdRaw);
         const buildId = String(buildData.id);
         const deadlineMs = timeout !== null ? Date.now() + timeout * 1000 : null;
+        // Best-effort cancel of a build the caller gave up on; resolves to whether the server took it.
+        const cancelBuild = (): Promise<boolean> =>
+            apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
+                timeoutInSeconds: CLEANUP_REQUEST_TIMEOUT_SECONDS,
+            }).then(
+                () => true,
+                () => false,
+            );
 
         try {
             while (true) {
@@ -1348,11 +1361,10 @@ export class Image {
                 }
 
                 if (deadlineMs !== null && Date.now() >= deadlineMs) {
-                    await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
-                        timeoutInSeconds: 5,
-                    }).catch(() => {});
+                    const cancelled = await cancelBuild();
                     throw new SandboxBuildError("timeout", `image build ${buildId} timed out after ${timeout}s`, {
                         buildId,
+                        details: cancelled ? undefined : { cleanup_failed: true },
                     });
                 }
 
@@ -1369,9 +1381,10 @@ export class Image {
             }
         } catch (err) {
             if (options?.signal?.aborted) {
-                await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
-                    timeoutInSeconds: 5,
-                }).catch(() => {});
+                const cancelled = await cancelBuild();
+                if (!cancelled && err instanceof SandboxStreamError) {
+                    err.details.cleanup_failed = true;
+                }
             }
             throw err;
         }

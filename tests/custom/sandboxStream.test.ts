@@ -37,10 +37,12 @@ import {
 import { fromGrpcError } from "../../src/sandbox_stream/errors.js";
 import {
     apiRequest,
+    createUploadBodyStream,
     fetchArrayBufferWithTimeout,
     fetchWithTimeout,
     isRouteUnavailableError,
     mapFeatureUnavailableError,
+    RequestIdleTimer,
 } from "../../src/sandbox_stream/http.js";
 import { computeClientExecDeadlineMs, writeGrpcFrame } from "../../src/sandbox_stream/process.js";
 import {
@@ -110,10 +112,13 @@ import {
     decodeTarArchive,
     encodeTarArchive,
     extractTarToLocal,
+    FALLBACK_MAX_BUFFER_LENGTH,
+    fnv1a64Hex,
     MAX_BUFFERED_COPY_BYTES,
     maybeGunzipBuffer,
     packLocalPathToTar,
     resolveGunzipMaxOutputLength,
+    resolveMaxBufferLength,
 } from "../../src/sandbox_stream/tar.js";
 
 const textEncoder = new TextEncoder();
@@ -701,6 +706,19 @@ class MockSessionBroker {
                 let openedPort = 0;
                 let sinkReceivedBytes = 0;
                 const bidirHash = crypto.createHash("sha256");
+                // Port 9993: the summary waits until the 8 MiB download pump has written everything,
+                // so the client always gets the full download before the summary, eof and end.
+                let bidirPumpDone = false;
+                let bidirClientEof = false;
+                const sendBidirSummary = (): void => {
+                    const trailer = JSON.stringify({
+                        bytes: sinkReceivedBytes,
+                        sha256: bidirHash.digest("hex"),
+                    });
+                    call.write({ frame: "data", data: textEncoder.encode(`\nSUMMARY:${trailer}\n`) });
+                    call.write({ frame: "eof", eof: true });
+                    call.end();
+                };
                 let streamInterval: ReturnType<typeof setInterval> | undefined;
                 let eofSentAt = 0;
                 let halfCloseWait: ReturnType<typeof setTimeout> | undefined;
@@ -762,7 +780,8 @@ class MockSessionBroker {
                             // Silent upload sink (no echo)
                         } else if (openedPort === 9993) {
                             // Bidirectional 8 MiB stress port: immediately streams 8 MiB to client while accepting
-                            // client upload in parallel, then writes upload digest on client EOF.
+                            // client upload in parallel, then writes the upload digest once the client's EOF has
+                            // arrived and the whole download has been written.
                             const totalBytes = 8 * 1024 * 1024;
                             const chunkSize = 64 * 1024;
                             let offset = 0;
@@ -774,6 +793,12 @@ class MockSessionBroker {
                                     if (!call.write({ frame: "data", data: buf })) {
                                         call.once("drain", pump);
                                         return;
+                                    }
+                                }
+                                if (offset >= totalBytes && !bidirPumpDone) {
+                                    bidirPumpDone = true;
+                                    if (bidirClientEof && !call.destroyed && !call.writableEnded) {
+                                        sendBidirSummary();
                                     }
                                 }
                             };
@@ -845,13 +870,10 @@ class MockSessionBroker {
                             return;
                         }
                         if (openedPort === 9993) {
-                            const trailer = JSON.stringify({
-                                bytes: sinkReceivedBytes,
-                                sha256: bidirHash.digest("hex"),
-                            });
-                            call.write({ frame: "data", data: textEncoder.encode(`\nSUMMARY:${trailer}\n`) });
-                            call.write({ frame: "eof", eof: true });
-                            call.end();
+                            bidirClientEof = true;
+                            if (bidirPumpDone) {
+                                sendBidirSummary();
+                            }
                             return;
                         }
                         if (openedPort === 9992) {
@@ -5226,10 +5248,13 @@ void check;
     // -------------------------------------------------------------- Round-3 Review & B4 Regressions
 
     describe("Round-3 review & B4 mutant-killing regressions", () => {
-        it("delivers 8 MiB on Linux while client sends acks (R2-trunc), drains without fd leaks (K5n), preserves FIN during re-mint (R2-fin), replays bytes during re-mint, and invalidates token on >1 MiB overflow", async () => {
+        it("delivers 8 MiB or resets, never a short clean end, while client sends acks (R2-trunc), drains without fd leaks (K5n), preserves FIN during re-mint (R2-fin), replays bytes during re-mint, and invalidates token on >1 MiB overflow", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
 
-            // 1. R2-trunc + K5n + call.pause(): 8 MiB download while client sends small acks and pauses
+            // 1. R2-trunc + K5n + call.pause(): 8 MiB download while client sends small acks and pauses.
+            // A client that sends while the end of a backpressured download is in flight can lose the
+            // tail (the documented PortForward limitation), but only with a reset: a clean end must
+            // always carry every byte.
             const pf8 = await sb.portForward(9995);
             try {
                 const expectedTotal = 8 * 1024 * 1024;
@@ -5244,7 +5269,7 @@ void check;
                 for (let run = 0; run < 2; run++) {
                     const actualHash = crypto.createHash("sha256");
                     let totalReceived = 0;
-                    await new Promise<void>((resolve, reject) => {
+                    const outcome = await new Promise<"end" | "reset">((resolve, reject) => {
                         const sock = net.createConnection({ host: pf8.localHost, port: pf8.localPort });
                         let chunksSeen = 0;
                         sock.on("data", (chunk: Buffer) => {
@@ -5264,11 +5289,21 @@ void check;
                                 }, 4);
                             }
                         });
-                        sock.on("end", () => resolve());
-                        sock.on("error", reject);
+                        sock.on("end", () => resolve("end"));
+                        sock.on("error", (err: NodeJS.ErrnoException) => {
+                            if (err.code === "ECONNRESET" || err.code === "EPIPE") {
+                                resolve("reset");
+                            } else {
+                                reject(err);
+                            }
+                        });
                     });
-                    expect(totalReceived).toBe(expectedTotal);
-                    expect(actualHash.digest("hex")).toBe(expectedDigest);
+                    if (outcome === "end") {
+                        expect(totalReceived).toBe(expectedTotal);
+                        expect(actualHash.digest("hex")).toBe(expectedDigest);
+                    } else {
+                        expect(totalReceived).toBeLessThanOrEqual(expectedTotal);
+                    }
                 }
                 await new Promise((r) => setTimeout(r, 80));
                 const active = (pf8 as unknown as { activeSockets: Set<net.Socket> }).activeSockets;
@@ -8186,7 +8221,8 @@ void check;
                 api.customHandlers.delete("POST /v3/sandboxes/builds");
             }
 
-            // 2. Nit (image.ts:1372): aborting Image.build while polling uses a short timeout on cancel POST (5s, not 60s)
+            // 2. Nit (image.ts:1372) + R5-cleanup: aborting Image.build while polling bounds the cancel POST at
+            // 15 s (past the server's default Retry-After: 5), not the 60 s API default
             const seenCancelTimeouts: number[] = [];
             const realST = globalThis.setTimeout;
             let buildStatusCalls = 0;
@@ -8220,7 +8256,7 @@ void check;
                 ms?: number,
                 ...rest: unknown[]
             ) => {
-                if (typeof ms === "number" && ms === 5_000) {
+                if (typeof ms === "number" && ms === 15_000) {
                     seenCancelTimeouts.push(ms);
                 }
                 return realST(fn, ms, ...rest);
@@ -8233,7 +8269,7 @@ void check;
                         .runCommands("echo hang")
                         .build(cancelClient, { pollInterval: 1.0, signal: ac.signal }),
                 ).rejects.toMatchObject({ code: "cancelled" });
-                expect(seenCancelTimeouts).toContain(5_000);
+                expect(seenCancelTimeouts).toEqual([15_000]);
                 expect(buildStatusCalls).toBe(0);
             } finally {
                 stSpy.mockRestore();
@@ -8241,17 +8277,40 @@ void check;
         }, 15_000);
 
         it("R5 & B4: Sandbox defaultName hash fallback, resume idle validation & PATCH-before-resume, all 3 resume idle guards, replica failed recheck, and route-unavailable branches", async () => {
-            // 1. 4868134294: when crypto.subtle.digest fails, Sandbox.create falls back to a random sb-* name
+            // 1. 4868134294 + R5 nit: when crypto.subtle.digest fails, Sandbox.create derives the name from the
+            // idempotency key with FNV-1a, so a retry with the same key sends the same body
             const origSubtle = globalThis.crypto.subtle;
             const digestSpy = vi
                 .spyOn(origSubtle, "digest")
                 .mockRejectedValue(new Error("SubtleCrypto unavailable on insecure origin"));
             try {
                 const sbFallback = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
-                expect(sbFallback.name).toMatch(/^sb-[0-9a-f]{12}$/);
+                const fallbackCreate = api.requests
+                    .filter((r) => r.method === "POST" && r.path === "/v3/sandboxes")
+                    .pop();
+                const sentKey = String(fallbackCreate?.headers["idempotency-key"]);
+                expect(sbFallback.name).toBe(`sb-${fnv1a64Hex(textEncoder.encode(sentKey)).slice(0, 12)}`);
+
+                const keyedA = await Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    idempotencyKey: "caller-key-1",
+                    wait: false,
+                });
+                const keyedB = await Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    idempotencyKey: "caller-key-1",
+                    wait: false,
+                });
+                // 64-bit FNV-1a("caller-key-1") = 06be1145dc6a291e
+                expect(keyedA.name).toBe("sb-06be1145dc6a");
+                expect(keyedB.name).toBe(keyedA.name);
             } finally {
                 digestSpy.mockRestore();
             }
+            // Reference vectors for 64-bit FNV-1a
+            expect(fnv1a64Hex(new Uint8Array(0))).toBe("cbf29ce484222325");
+            expect(fnv1a64Hex(textEncoder.encode("a"))).toBe("af63dc4c8601ec8c");
+            expect(fnv1a64Hex(textEncoder.encode("foobar"))).toBe("85944171f73967e8");
 
             // 2. 4868132246: Sandbox.resume validates idleTimeout up front (120..31_536_000 or null) before any HTTP call
             const sbVal = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
@@ -8406,5 +8465,458 @@ void check;
                 Image.fromRegistry("alpine:3.20").runCommands("echo hi").build(unavailClient),
             ).rejects.toMatchObject({ code: "unimplemented" });
         }, 15_000);
+    });
+    describe("Round-5 review fixes & remaining B4 mutant-killing coverage", () => {
+        // Records the delay of every setTimeout armed while `run` executes.
+        const recordTimerDelays = async <T>(run: () => Promise<T>): Promise<{ result: T; delays: number[] }> => {
+            const delays: number[] = [];
+            const realST = globalThis.setTimeout;
+            const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+                fn: (...args: unknown[]) => void,
+                ms?: number,
+                ...rest: unknown[]
+            ) => {
+                if (typeof ms === "number") {
+                    delays.push(ms);
+                }
+                return realST(fn, ms, ...rest);
+            }) as typeof setTimeout);
+            try {
+                return { result: await run(), delays };
+            } finally {
+                spy.mockRestore();
+            }
+        };
+
+        const jsonResponse = (status: number, body: unknown, headers?: Record<string, string>): Response =>
+            new Response(JSON.stringify(body), {
+                status,
+                headers: { "Content-Type": "application/json", ...(headers ?? {}) },
+            });
+
+        it("R5-cleanup: a failed create still stops the sandbox when the stop answers 503 with Retry-After: 5", async () => {
+            const retryingClient = new HedraClient({ apiKey: "test-api-key", baseUrl: api.baseUrl, maxRetries: 2 });
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/tunnels", (_req, res) => {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "invalid_argument", message: "tunnel refused" } }));
+                return true;
+            });
+            let stopCalls = 0;
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/stop", (_req, res) => {
+                stopCalls++;
+                if (stopCalls === 1) {
+                    res.statusCode = 503;
+                    res.setHeader("Content-Type", "application/json");
+                    res.setHeader("Retry-After", "5");
+                    res.end(JSON.stringify({ error: { code: "unavailable", message: "try again" } }));
+                    return true;
+                }
+                return false;
+            });
+            const err = await Sandbox.create(retryingClient, {
+                image: "ubuntu:24.04",
+                encryptedPorts: [8080],
+                wait: false,
+            }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(SandboxStreamError);
+            expect((err as SandboxStreamError).message).toMatch(/tunnel refused/);
+            // The retried stop went out after the 5 s Retry-After and stopped the sandbox.
+            expect(stopCalls).toBe(2);
+            expect(api.sandboxes.get("sandbox_1")?.status).toBe("stopping");
+            expect((err as SandboxStreamError).details.cleanup_failed).toBeUndefined();
+        }, 20_000);
+
+        it("R5-cleanup: the create cleanup stop is bounded at 15 s and a stop that never goes through sets details.cleanup_failed", async () => {
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/tunnels", (_req, res) => {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "invalid_argument", message: "tunnel refused" } }));
+                return true;
+            });
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/stop", (_req, res) => {
+                res.statusCode = 500;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { code: "internal", message: "stop broke" } }));
+                return true;
+            });
+            const { result: err, delays } = await recordTimerDelays(() =>
+                Sandbox.create(client, { image: "ubuntu:24.04", encryptedPorts: [8080], wait: false }).catch(
+                    (e: unknown) => e,
+                ),
+            );
+            expect(err).toBeInstanceOf(SandboxStreamError);
+            expect((err as SandboxStreamError).message).toMatch(/tunnel refused/);
+            expect((err as SandboxStreamError).details).toMatchObject({
+                cleanup_failed: true,
+                sandbox_id: "sandbox_1",
+            });
+            expect(delays).toContain(15_000);
+            expect(delays).not.toContain(5_000);
+        });
+
+        it("R5 nit: terminate() bounds the stop POST by an explicit timeout only, otherwise by the client's timeout", async () => {
+            const slowClient = new HedraClient({
+                apiKey: "test-api-key",
+                baseUrl: api.baseUrl,
+                maxRetries: 0,
+                timeoutInSeconds: 90,
+            });
+            const sb = await Sandbox.create(slowClient, { image: "ubuntu:24.04", wait: false });
+            const plain = await recordTimerDelays(() => sb.terminate());
+            expect(plain.delays).toContain(90_000);
+            expect(plain.delays).not.toContain(60_000);
+            const explicit = await recordTimerDelays(() => sb.terminate({ timeout: 120 }));
+            expect(explicit.delays).toContain(120_000);
+            expect(explicit.delays).not.toContain(60_000);
+        });
+
+        it("R5-cleanup: Image.build bounds both cancel POSTs at 15 s and flags cleanup_failed when the cancel fails", async () => {
+            let cancelStatus = 200;
+            let cancelCalls = 0;
+            const buildClient = new HedraClient({
+                apiKey: "sk_build_cancel",
+                baseUrl: "https://build-cancel.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/builds")) {
+                        return jsonResponse(201, { id: "bld_r5", status: "building" });
+                    }
+                    if (url.endsWith("/cancel")) {
+                        cancelCalls++;
+                        return cancelStatus === 200
+                            ? jsonResponse(200, { id: "bld_r5", status: "cancelled" })
+                            : jsonResponse(cancelStatus, { error: { code: "internal", message: "cancel broke" } });
+                    }
+                    return jsonResponse(200, { id: "bld_r5", status: "building" });
+                },
+            });
+            const build = (opts: { timeout?: number; signal?: AbortSignal }): Promise<unknown> =>
+                Image.fromRegistry("alpine:3.20")
+                    .runCommands("echo r5")
+                    .build(buildClient, { pollInterval: 0.02, ...opts })
+                    .catch((e: unknown) => e);
+
+            // Build deadline: the cancel goes out bounded at 15 s; a successful cancel adds no flag.
+            const timedOut = await recordTimerDelays(() => build({ timeout: 0.05 }));
+            expect(timedOut.result).toMatchObject({ code: "timeout" });
+            expect((timedOut.result as SandboxStreamError).details.cleanup_failed).toBeUndefined();
+            expect(timedOut.delays).toContain(15_000);
+            expect(timedOut.delays).not.toContain(5_000);
+            expect(cancelCalls).toBe(1);
+
+            // A cancel that fails on the deadline path sets cleanup_failed.
+            cancelStatus = 500;
+            const timedOutFailed = await build({ timeout: 0.05 });
+            expect(timedOutFailed).toMatchObject({ code: "timeout", details: { cleanup_failed: true } });
+
+            // Abort: the cancel failing sets cleanup_failed on the cancelled error too.
+            const ac = new AbortController();
+            setTimeout(() => ac.abort(), 30);
+            const aborted = await build({ signal: ac.signal });
+            expect(aborted).toMatchObject({ code: "cancelled", details: { cleanup_failed: true } });
+            expect(cancelCalls).toBe(3);
+        });
+
+        it("B4: create and update() validate idleTimeout / stopAfterInactiveSeconds before any HTTP call", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const before = api.requests.length;
+            for (const bad of [60, 0, 119, 120.5, 31_536_001, Number.NaN]) {
+                await expect(
+                    Sandbox.create(client, { image: "ubuntu:24.04", idleTimeout: bad, wait: false }),
+                ).rejects.toThrow(/idleTimeout must be an integer between 120 and 31536000/);
+                await expect(
+                    Sandbox.create(client, { image: "ubuntu:24.04", stopAfterInactiveSeconds: bad, wait: false }),
+                ).rejects.toThrow(/idleTimeout must be an integer between 120 and 31536000/);
+                await expect(sb.update({ stopAfterInactiveSeconds: bad })).rejects.toThrow(
+                    /idleTimeout must be an integer between 120 and 31536000/,
+                );
+            }
+            expect(api.requests.length).toBe(before);
+            // The bounds themselves are accepted.
+            await sb.update({ stopAfterInactiveSeconds: 120 });
+            await sb.update({ stopAfterInactiveSeconds: 31_536_000 });
+            const patches = api.requests.filter((r) => r.method === "PATCH" && r.path === `/v3/sandboxes/${sb.id}`);
+            expect(patches.map((r) => (r.body as Record<string, unknown>).stop_after_inactive_seconds)).toEqual([
+                120, 31_536_000,
+            ]);
+        });
+
+        it("B4: PortForward enables TCP keepalive on every accepted socket", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const keepAliveSpy = vi.spyOn(net.Socket.prototype, "setKeepAlive");
+            const pf = await sb.portForward(8080);
+            try {
+                const reply = await new Promise<string>((resolve, reject) => {
+                    const sock = net.createConnection({ host: pf.localHost, port: pf.localPort }, () => {
+                        sock.end("ka");
+                    });
+                    const chunks: Buffer[] = [];
+                    sock.on("data", (d) => chunks.push(d));
+                    sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+                    sock.on("error", reject);
+                });
+                expect(reply).toBe("echo:8080:ka");
+                expect(keepAliveSpy).toHaveBeenCalledWith(true, 15_000);
+            } finally {
+                keepAliveSpy.mockRestore();
+                await pf.close();
+            }
+        });
+
+        it("B4: buffer MAX_LENGTH fallback, post-gunzip size assert, and route-unavailable branches", async () => {
+            // The 4 GiB fallback applies only where buffer.constants.MAX_LENGTH is missing.
+            expect(FALLBACK_MAX_BUFFER_LENGTH).toBe(2 ** 32);
+            expect(resolveMaxBufferLength(undefined)).toBe(2 ** 32);
+            expect(resolveMaxBufferLength({})).toBe(2 ** 32);
+            expect(resolveMaxBufferLength({ MAX_LENGTH: 0 })).toBe(2 ** 32);
+            expect(resolveMaxBufferLength({ MAX_LENGTH: 12_345 })).toBe(12_345);
+
+            // A cap below 1 byte leaves gunzip unbounded; the assert after it still refuses the output.
+            const tinyGz = new Uint8Array(zlib.gzipSync(Buffer.from("hello-r5")));
+            await expect(maybeGunzipBuffer(tinyGz, 0)).rejects.toMatchObject({
+                code: "invalid_argument",
+                message: expect.stringContaining("decompressed download"),
+                details: { size_bytes: 8, max_bytes: 0 },
+            });
+
+            // A 404 whose message has no "not found" is a missing route even when it names the domain.
+            const noNotFound = new SandboxStreamError("not_found", "volume missing", { http_status: 404 });
+            expect(isRouteUnavailableError(noNotFound, ["volume"])).toBe(true);
+            // A 404 with another error code is a missing route even when its message is a domain not-found.
+            const otherCode = new SandboxStreamError("invalid_argument", "volume not found", { http_status: 404 });
+            expect(isRouteUnavailableError(otherCode, ["volume"])).toBe(true);
+            // Control: the domain not-found with the not_found code stays a real not-found.
+            const realMiss = new SandboxStreamError("not_found", "volume not found", { http_status: 404 });
+            expect(isRouteUnavailableError(realMiss, ["volume"])).toBe(false);
+        });
+
+        it("B4: the request idle timer never arms once settled, and a late upload pull errors the body", async () => {
+            const live = new AbortController();
+            let fired = 0;
+            const { delays } = await recordTimerDelays(async () => {
+                const idle = new RequestIdleTimer(live.signal, () => {
+                    fired++;
+                });
+                idle.arm(123_456);
+                idle.settle();
+                expect(idle.settled).toBe(true);
+                idle.arm(234_567);
+                // An aborted request does not arm either.
+                const aborted = new AbortController();
+                aborted.abort();
+                new RequestIdleTimer(aborted.signal, () => {}).arm(345_678);
+            });
+            expect(delays).toEqual([123_456]);
+            expect(fired).toBe(0);
+
+            // The upload body re-arms the timer on every pull while the request is live...
+            const bytes = new Uint8Array(3 * 64 * 1024).fill(7);
+            const armed: Array<number | undefined> = [];
+            const pullIdle = new RequestIdleTimer(live.signal, () => {});
+            const origArm = pullIdle.arm.bind(pullIdle);
+            pullIdle.arm = (ms: number | undefined): void => {
+                armed.push(ms);
+                origArm(ms);
+            };
+            const body = createUploadBodyStream(bytes, pullIdle, live.signal, "r5 upload", (sent) => 1000 + sent);
+            const reader = body.getReader();
+            const first = await reader.read();
+            expect(first.value?.byteLength).toBe(64 * 1024);
+            expect(armed).toContain(1000 + 64 * 1024);
+            // ...and once it settles (an early response), the next pull errors the body instead of feeding it.
+            pullIdle.settle();
+            const armedBefore = armed.length;
+            let lateErr: unknown;
+            try {
+                while (true) {
+                    const next = await reader.read();
+                    if (next.done) {
+                        break;
+                    }
+                }
+            } catch (e) {
+                lateErr = e;
+            }
+            expect(lateErr).toBeInstanceOf(Error);
+            expect(String((lateErr as Error).message)).toMatch(/r5 upload already settled/);
+            expect(armed.length).toBe(armedBefore);
+        });
+
+        it("B4: Volume.readFile refuses a declared size over maxBytes before downloading anything", async () => {
+            const seenUrls: string[] = [];
+            const volClient = new HedraClient({
+                apiKey: "sk_vol_precheck",
+                baseUrl: "https://vol-precheck.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input) => {
+                    const url = String(input);
+                    seenUrls.push(url);
+                    if (url.includes("/files/download-url")) {
+                        return jsonResponse(200, { url: "https://blob.hedra.test/obj", size_bytes: 4096 });
+                    }
+                    return new Response(new Uint8Array(4096), { status: 200 });
+                },
+            });
+            await expect(
+                Volume.fromName("weights").readFile("/model.bin", { client: volClient, maxBytes: 1024 }),
+            ).rejects.toMatchObject({
+                code: "invalid_argument",
+                message: expect.stringContaining('volume file "model.bin"'),
+                details: { size_bytes: 4096, max_bytes: 1024 },
+            });
+            expect(seenUrls.some((u) => u.startsWith("https://blob.hedra.test/"))).toBe(false);
+        });
+
+        it("B4: blob cpFrom passes maxBytes to the download itself, so an oversized raw archive stops there", async () => {
+            const blobServer = http.createServer((_req, res) => {
+                res.writeHead(200, { "Content-Type": "application/octet-stream" });
+                res.end(Buffer.alloc(8 * 1024, 0x61));
+            });
+            await new Promise<void>((r) => blobServer.listen(0, "127.0.0.1", r));
+            const blobPort = (blobServer.address() as net.AddressInfo).port;
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-r5-blobcap-"));
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/transfers`, (_req, res) => {
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        upload_url: `http://127.0.0.1:${blobPort}/unused`,
+                        upload_headers: {},
+                        download_url: `http://127.0.0.1:${blobPort}/raw`,
+                        download_headers: {},
+                    }),
+                );
+                return true;
+            });
+            broker.simulateBlobPushSuccess = true;
+            try {
+                await expect(
+                    sb.cpFrom("/sandbox/raw.bin", path.join(tmp, "raw.out"), {
+                        useBlobTransfer: true,
+                        maxBytes: 4 * 1024,
+                    }),
+                ).rejects.toMatchObject({
+                    code: "invalid_argument",
+                    message: expect.stringContaining("sandbox blob transfer download"),
+                    details: { max_bytes: 4 * 1024 },
+                });
+            } finally {
+                broker.simulateBlobPushSuccess = false;
+                blobServer.close();
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("B4: Image.build tags a retry-sleep abort with the idempotency key and starts the retry budget at the first failure", async () => {
+            // 1. Abort during the 409 Retry-After sleep: the cancelled error carries the build's idempotency key.
+            const conflictClient = new HedraClient({
+                apiKey: "sk_build_409",
+                baseUrl: "https://build-409.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async () =>
+                    jsonResponse(
+                        409,
+                        { error: { code: "already_in_progress", message: "in flight" } },
+                        { "Retry-After": "2" },
+                    ),
+            });
+            const ac = new AbortController();
+            setTimeout(() => ac.abort(), 50);
+            await expect(
+                Image.fromRegistry("alpine:3.20")
+                    .runCommands("echo r5-key")
+                    .build(conflictClient, { idempotencyKey: "r5-build-key", signal: ac.signal }),
+            ).rejects.toMatchObject({ code: "cancelled", details: { idempotency_key: "r5-build-key" } });
+
+            // 2. The retry budget (min(timeout, 60) s) starts when the first POST fails, not before it:
+            // a first POST that takes longer than the whole budget to time out is still retried.
+            let buildPosts = 0;
+            const slowFirstClient = new HedraClient({
+                apiKey: "sk_build_slow",
+                baseUrl: "https://build-slow.hedra.test/v3",
+                maxRetries: 0,
+                timeoutInSeconds: 0.3,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/builds")) {
+                        buildPosts++;
+                        if (buildPosts === 1) {
+                            return await new Promise<Response>((_resolve, reject) => {
+                                init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                                    once: true,
+                                });
+                            });
+                        }
+                        return jsonResponse(201, {
+                            id: "bld_slow",
+                            status: "succeeded",
+                            image: "registry.hedra.local/img:slow",
+                        });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const ref = await Image.fromRegistry("alpine:3.20")
+                .runCommands("echo r5-slow")
+                .build(slowFirstClient, { timeout: 0.2, pollInterval: 0.01 });
+            expect(ref).toBe("registry.hedra.local/img:slow");
+            expect(buildPosts).toBe(2);
+
+            // 3. The budget is not restarted on every failure: a build that always conflicts gives up.
+            let conflictPosts = 0;
+            const alwaysConflictClient = new HedraClient({
+                apiKey: "sk_build_always",
+                baseUrl: "https://build-always.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async () => {
+                    conflictPosts++;
+                    return jsonResponse(409, { error: { code: "already_in_progress", message: "in flight" } });
+                },
+            });
+            const t0 = Date.now();
+            await expect(
+                Image.fromRegistry("alpine:3.20")
+                    .runCommands("echo r5-always")
+                    .build(alwaysConflictClient, { timeout: 0.4, pollInterval: 0.01 }),
+            ).rejects.toMatchObject({ code: "already_in_progress" });
+            expect(Date.now() - t0).toBeLessThan(3000);
+            expect(conflictPosts).toBeGreaterThanOrEqual(2);
+        }, 15_000);
+
+        it("B4: tar extraction refuses a path through a planned non-directory before writing anything", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-r5-ancestor-"));
+            try {
+                // A file member, then a member below it: refused at planning time, so "a" is never written.
+                const fileThenChild = encodeTarArchive([
+                    { name: "work/a", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("file") },
+                    { name: "work/a/b", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("child") },
+                ]);
+                const dest1 = path.join(tmp, "dest1");
+                await fs.mkdir(dest1);
+                await expect(extractTarToLocal(fileThenChild, dest1, "work", "work")).rejects.toMatchObject({
+                    code: "invalid_argument",
+                    message: expect.stringContaining('cannot traverse non-directory "work/a"'),
+                });
+                expect(await fs.readdir(dest1)).toEqual([]);
+
+                // A hard link whose source path runs through a planned file: refused with the same reason.
+                const linkThroughFile = encodeTarArchive([
+                    { name: "work/a", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("file") },
+                    { name: "work/c", type: "hardlink", mode: 0o644, mtime: 0, linkname: "work/a/b" },
+                ]);
+                const dest2 = path.join(tmp, "dest2");
+                await fs.mkdir(dest2);
+                await expect(extractTarToLocal(linkThroughFile, dest2, "work", "work")).rejects.toMatchObject({
+                    code: "invalid_argument",
+                    message: expect.stringContaining('cannot traverse non-directory "work/a"'),
+                });
+                expect(await fs.readdir(dest2)).toEqual([]);
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
     });
 });

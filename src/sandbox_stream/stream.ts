@@ -739,17 +739,26 @@ let createPortForwardImpl!: (
 /**
  * Local loopback TCP server forwarding connections to a sandbox port via `SessionService.PortForward`.
  *
- * Mid-stream broker failures abort the local TCP socket with RST (`resetAndDestroy`), and TCP
- * keepalive is enabled on accepted sockets. Note that OS socket buffers on a slow reader may
- * still deliver already-buffered partial bytes before the client observes the reset.
+ * Mid-stream broker failures abort the local TCP socket with RST (`resetAndDestroy`). Note that OS
+ * socket buffers on a slow reader may still deliver already-buffered partial bytes before the client
+ * observes the reset.
+ *
+ * TCP keepalive is enabled on accepted sockets, but on the default loopback bind it detects
+ * nothing: the local kernel answers the probes for a client that went away. It only matters when
+ * `localHost` is a non-loopback address.
  *
  * The two directions are forwarded independently, so client bytes are never held behind download
  * backpressure. Known limitation: a client that keeps sending while the end of a backpressured
  * download is still in flight can occasionally get a truncated download; the bridge then resets
- * the local connection instead of closing it cleanly.
+ * the local connection instead of closing it cleanly. A broker that waits for the bridge's
+ * half-close after its own eof before it ends the call does not have this limitation.
  *
  * When the remote closes its side, the bridge closes the local connection's write side and
- * half-closes the call: bytes the client sends after that are discarded.
+ * half-closes the call: bytes the client sends after that are discarded. The bridge keeps reading
+ * (and discarding) until the client closes its side too, so Linux does not reset the connection
+ * over unread input. Once the download has reached the kernel, 30 s without client bytes destroys
+ * the socket; a client that never closes its side and keeps sending at least every 30 s holds the
+ * connection until `close()`.
  */
 export class PortForward {
     private readonly manager: SandboxSessionManager;

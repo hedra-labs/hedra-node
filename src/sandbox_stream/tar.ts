@@ -426,6 +426,15 @@ export async function gzipBufferDeterministic(data: Uint8Array, level = 1): Prom
     return gz;
 }
 
+/** Fallback for `buffer.constants.MAX_LENGTH` when a runtime does not expose it (4 GiB). */
+export const FALLBACK_MAX_BUFFER_LENGTH: number = 2 ** 32;
+
+/** The largest Buffer the runtime can allocate, from `buffer.constants` or the 4 GiB fallback. */
+export function resolveMaxBufferLength(constants: { MAX_LENGTH?: number } | undefined): number {
+    const maxLength = constants?.MAX_LENGTH;
+    return typeof maxLength === "number" && maxLength > 0 ? maxLength : FALLBACK_MAX_BUFFER_LENGTH;
+}
+
 export function resolveGunzipMaxOutputLength(maxOutputLength: number, maxBufferLength: number): number {
     return Number.isFinite(maxOutputLength) && maxOutputLength >= 1
         ? Math.min(Math.floor(maxOutputLength), maxBufferLength)
@@ -440,7 +449,7 @@ export async function maybeGunzipBuffer(
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
         const zlib = await import("zlib");
         const bufferMod = await import("buffer");
-        const maxBufferLength = maxBufferLengthOverride ?? bufferMod?.constants?.MAX_LENGTH ?? 2 ** 32;
+        const maxBufferLength = maxBufferLengthOverride ?? resolveMaxBufferLength(bufferMod?.constants);
         const appliedLimit = resolveGunzipMaxOutputLength(maxOutputLength, maxBufferLength);
         try {
             const inflated = zlib.gunzipSync(data, { maxOutputLength: appliedLimit });
@@ -481,6 +490,32 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
     }
     const crypto = await import("crypto");
     return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+/**
+ * 64-bit FNV-1a of `data` as 16 lowercase hex characters. Not cryptographic: it is the
+ * deterministic fallback where `sha256Hex` cannot run (no `crypto.subtle` on an insecure
+ * browser origin), so the same input still gives the same output.
+ */
+export function fnv1a64Hex(data: Uint8Array): string {
+    // The 64-bit state lives in four 16-bit limbs, least significant first, so every product
+    // stays exact in a double. Offset basis 0xcbf29ce484222325, prime 0x100000001b3 (2^40 + 0x1b3).
+    let h0 = 0x2325;
+    let h1 = 0x8422;
+    let h2 = 0x9ce4;
+    let h3 = 0xcbf2;
+    for (let i = 0; i < data.length; i++) {
+        h0 ^= data[i];
+        const t0 = h0 * 0x1b3;
+        const t1 = h1 * 0x1b3 + (t0 >>> 16);
+        const t2 = h2 * 0x1b3 + h0 * 0x100 + (t1 >>> 16);
+        const t3 = h3 * 0x1b3 + h1 * 0x100 + (t2 >>> 16);
+        h0 = t0 & 0xffff;
+        h1 = t1 & 0xffff;
+        h2 = t2 & 0xffff;
+        h3 = t3 & 0xffff;
+    }
+    return [h3, h2, h1, h0].map((limb) => limb.toString(16).padStart(4, "0")).join("");
 }
 
 /**
