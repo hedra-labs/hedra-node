@@ -105,10 +105,60 @@ function buildPathWithParams(
     return path.includes("?") ? `${path}&${encoded}` : `${path}?${encoded}`;
 }
 
-async function raiseForHttpError(method: string, path: string, response: Response): Promise<never> {
+function parseRetryAfterMs(headerValue: string | null | undefined): number | undefined {
+    if (!headerValue) {
+        return undefined;
+    }
+    const trimmed = headerValue.trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const secs = Number(trimmed);
+        return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 1000) : undefined;
+    }
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+        return Math.max(0, dateMs - Date.now());
+    }
+    return undefined;
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+        void promise.catch(() => {});
+        return Promise.reject(signal.reason ?? new Error("aborted"));
+    }
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+            void promise.catch(() => {});
+            reject(signal.reason ?? new Error("aborted"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+            (val) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(val);
+            },
+            (err) => {
+                signal.removeEventListener("abort", onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
+async function raiseForHttpError(
+    method: string,
+    path: string,
+    response: Response,
+    signal?: AbortSignal,
+): Promise<never> {
+    const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
     let body: unknown;
     try {
-        const text = await response.text();
+        const textPromise = response.text();
+        const text = signal ? await raceWithAbortSignal(textPromise, signal) : await textPromise;
         body = text ? JSON.parse(text) : undefined;
     } catch {
         body = undefined;
@@ -129,13 +179,18 @@ async function raiseForHttpError(method: string, path: string, response: Respons
             } else {
                 details = { http_status: response.status };
             }
+            if (retryAfterMs !== undefined) {
+                details.retry_after_ms = retryAfterMs;
+            }
             throw new SandboxStreamError(code, message, details);
         }
     }
 
-    throw new SandboxStreamError("internal", `${method} /${path}: HTTP ${response.status}`, {
-        http_status: response.status,
-    });
+    const details: Record<string, unknown> = { http_status: response.status };
+    if (retryAfterMs !== undefined) {
+        details.retry_after_ms = retryAfterMs;
+    }
+    throw new SandboxStreamError("internal", `${method} /${path}: HTTP ${response.status}`, details);
 }
 
 const DEFAULT_API_TIMEOUT_SECONDS = 60;
@@ -190,7 +245,10 @@ export function isRouteUnavailableError(err: SandboxStreamError, domainKeywords?
         rawMsg.includes("route") ||
         rawMsg.includes("unhandled") ||
         rawMsg.includes("not enabled") ||
-        rawMsg.includes("disabled")
+        rawMsg.includes("not available") ||
+        rawMsg.includes("unavailable") ||
+        rawMsg.includes("disabled") ||
+        !rawMsg.includes("not found")
     ) {
         return true;
     }
@@ -206,6 +264,50 @@ export function mapFeatureUnavailableError(err: unknown, feature: string, domain
         throw new SandboxStreamError("unimplemented", `${feature} ${verb} not enabled on this server`, err.details);
     }
     throw err;
+}
+
+const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
+
+function toUint8ArrayBody(body: BodyInit | null | undefined): Uint8Array | undefined {
+    if (body instanceof Uint8Array) {
+        return body;
+    }
+    if (body instanceof ArrayBuffer) {
+        return new Uint8Array(body);
+    }
+    if (ArrayBuffer.isView(body)) {
+        return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    }
+    return undefined;
+}
+
+function hasHeaderCaseInsensitive(headers: HeadersInit | undefined, name: string): boolean {
+    if (!headers) {
+        return false;
+    }
+    const lower = name.toLowerCase();
+    if (typeof Headers !== "undefined" && headers instanceof Headers) {
+        return headers.has(name);
+    }
+    if (Array.isArray(headers)) {
+        return headers.some(([k]) => k.toLowerCase() === lower);
+    }
+    return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function withContentLengthHeader(headers: HeadersInit | undefined, byteLength: number): HeadersInit {
+    if (hasHeaderCaseInsensitive(headers, "content-length")) {
+        return headers ?? {};
+    }
+    if (typeof Headers !== "undefined" && headers instanceof Headers) {
+        const cloned = new Headers(headers);
+        cloned.set("Content-Length", String(byteLength));
+        return cloned;
+    }
+    if (Array.isArray(headers)) {
+        return [...headers, ["Content-Length", String(byteLength)]];
+    }
+    return { ...(headers ?? {}), "Content-Length": String(byteLength) };
 }
 
 export async function fetchWithTimeout(
@@ -232,17 +334,58 @@ export async function fetchWithTimeout(
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs !== undefined) {
-        timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort(new SandboxStreamError("timeout", `${contextLabel} timed out after ${timeoutInSeconds}s`));
-        }, timeoutMs);
-    }
+    const resetIdleTimer = (): void => {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+        if (timeoutMs !== undefined && !controller.signal.aborted) {
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort(
+                    new SandboxStreamError(
+                        "timeout",
+                        `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`,
+                    ),
+                );
+            }, timeoutMs);
+        }
+    };
+    resetIdleTimer();
 
     const { timeoutInSeconds: _ignored, ...fetchInit } = init;
+    const finalInit: RequestInit & { duplex?: "half" } = { ...fetchInit, signal: controller.signal };
+    const isNodeRuntime = typeof process !== "undefined" && Boolean(process.versions?.node);
+    const hasCustomFetch = getInternalClientOptions(client)?.fetch !== undefined;
+    const rawBodyBytes = toUint8ArrayBody(fetchInit.body);
+    if (
+        isNodeRuntime &&
+        !hasCustomFetch &&
+        rawBodyBytes &&
+        rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES &&
+        typeof ReadableStream === "function"
+    ) {
+        let offset = 0;
+        const stream = new ReadableStream<Uint8Array>({
+            pull(streamController) {
+                resetIdleTimer();
+                if (offset >= rawBodyBytes.byteLength) {
+                    streamController.close();
+                    return;
+                }
+                const end = Math.min(offset + UPLOAD_STREAM_CHUNK_BYTES, rawBodyBytes.byteLength);
+                streamController.enqueue(rawBodyBytes.subarray(offset, end));
+                offset = end;
+            },
+        });
+        finalInit.body = stream;
+        finalInit.headers = withContentLengthHeader(fetchInit.headers, rawBodyBytes.byteLength);
+        finalInit.duplex = "half";
+    }
+
     try {
         const fetchFn = getClientFetch(client);
-        return await fetchFn(url, { ...fetchInit, signal: controller.signal });
+        return await raceWithAbortSignal(fetchFn(url, finalInit), controller.signal);
     } catch (err) {
         if (err instanceof SandboxStreamError || err instanceof HedraError) {
             throw err;
@@ -271,10 +414,11 @@ export async function fetchWithTimeout(
 export async function fetchArrayBufferWithTimeout(
     client: SandboxHttpClient,
     url: string,
-    init: RequestInit & { timeoutInSeconds?: number },
+    init: RequestInit & { timeoutInSeconds?: number; maxBytes?: number },
     contextLabel: string,
 ): Promise<{ status: number; data: Uint8Array }> {
     const timeoutInSeconds = init.timeoutInSeconds ?? getClientTimeoutSeconds(client, DEFAULT_BLOB_TIMEOUT_SECONDS);
+    const maxBytes = init.maxBytes;
     const callerSignal = init.signal ?? undefined;
     if (callerSignal?.aborted) {
         throw new SandboxStreamError("cancelled", `${contextLabel} aborted`);
@@ -292,22 +436,109 @@ export async function fetchArrayBufferWithTimeout(
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs !== undefined) {
-        timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort(new SandboxStreamError("timeout", `${contextLabel} timed out after ${timeoutInSeconds}s`));
-        }, timeoutMs);
-    }
+    const resetIdleTimer = (): void => {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+        if (timeoutMs !== undefined && !controller.signal.aborted) {
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort(
+                    new SandboxStreamError(
+                        "timeout",
+                        `${contextLabel} timed out after ${timeoutInSeconds}s of inactivity`,
+                    ),
+                );
+            }, timeoutMs);
+        }
+    };
+    resetIdleTimer();
 
-    const { timeoutInSeconds: _ignored, ...fetchInit } = init;
+    const { timeoutInSeconds: _ignored, maxBytes: _ignoredMax, ...fetchInit } = init;
     try {
         const fetchFn = getClientFetch(client);
-        const resp = await fetchFn(url, { ...fetchInit, signal: controller.signal });
+        const resp = await raceWithAbortSignal(
+            fetchFn(url, { ...fetchInit, signal: controller.signal }),
+            controller.signal,
+        );
+        resetIdleTimer();
         if (resp.status >= 300) {
             return { status: resp.status, data: new Uint8Array(0) };
         }
-        const buf = await resp.arrayBuffer();
-        return { status: resp.status, data: new Uint8Array(buf) };
+        if (maxBytes !== undefined) {
+            const clHeader = resp.headers?.get?.("content-length");
+            if (clHeader) {
+                const clNum = Number(clHeader);
+                if (Number.isFinite(clNum) && clNum > maxBytes) {
+                    void resp.body?.cancel?.().catch(() => {});
+                    const limitMiB = Math.round(maxBytes / (1024 * 1024));
+                    const actualMiB = (clNum / (1024 * 1024)).toFixed(1);
+                    throw new SandboxStreamError(
+                        "invalid_argument",
+                        `${contextLabel} (${actualMiB} MiB) exceeds the ${limitMiB} MiB buffered transfer limit`,
+                        { size_bytes: clNum, max_bytes: maxBytes },
+                    );
+                }
+            }
+        }
+
+        const body = resp.body as ReadableStream<Uint8Array> | null | undefined;
+        if (body && typeof body.getReader === "function") {
+            const reader = body.getReader();
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            try {
+                while (true) {
+                    const next = await raceWithAbortSignal(reader.read(), controller.signal);
+                    if (next.done) {
+                        break;
+                    }
+                    const chunk = next.value;
+                    if (chunk && chunk.byteLength > 0) {
+                        resetIdleTimer();
+                        total += chunk.byteLength;
+                        if (maxBytes !== undefined && total > maxBytes) {
+                            void reader.cancel().catch(() => {});
+                            const limitMiB = Math.round(maxBytes / (1024 * 1024));
+                            const actualMiB = (total / (1024 * 1024)).toFixed(1);
+                            throw new SandboxStreamError(
+                                "invalid_argument",
+                                `${contextLabel} (${actualMiB} MiB) exceeds the ${limitMiB} MiB buffered transfer limit`,
+                                { size_bytes: total, max_bytes: maxBytes },
+                            );
+                        }
+                        chunks.push(chunk);
+                    }
+                }
+            } finally {
+                try {
+                    reader.releaseLock();
+                } catch {
+                    // ignore
+                }
+            }
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const c of chunks) {
+                out.set(c, offset);
+                offset += c.byteLength;
+            }
+            return { status: resp.status, data: out };
+        }
+
+        const buf = await raceWithAbortSignal(resp.arrayBuffer(), controller.signal);
+        const bytes = new Uint8Array(buf);
+        if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+            const limitMiB = Math.round(maxBytes / (1024 * 1024));
+            const actualMiB = (bytes.byteLength / (1024 * 1024)).toFixed(1);
+            throw new SandboxStreamError(
+                "invalid_argument",
+                `${contextLabel} (${actualMiB} MiB) exceeds the ${limitMiB} MiB buffered transfer limit`,
+                { size_bytes: bytes.byteLength, max_bytes: maxBytes },
+            );
+        }
+        return { status: resp.status, data: bytes };
     } catch (err) {
         if (err instanceof SandboxStreamError || err instanceof HedraError) {
             throw err;
@@ -430,21 +661,24 @@ export async function apiRequest(
             ? timeoutInSeconds
             : undefined;
     try {
-        response = await client.fetch(requestInput, init, {
-            ...(passthroughTimeout !== undefined ? { timeoutInSeconds: passthroughTimeout } : {}),
-            maxRetries: options?.maxRetries,
-            abortSignal: controller.signal,
-        });
+        response = await raceWithAbortSignal(
+            client.fetch(requestInput, init, {
+                ...(passthroughTimeout !== undefined ? { timeoutInSeconds: passthroughTimeout } : {}),
+                maxRetries: options?.maxRetries,
+                abortSignal: controller.signal,
+            }),
+            controller.signal,
+        );
 
         if (response.status >= 400) {
-            await raiseForHttpError(method, path, response);
+            await raiseForHttpError(method, path, response, controller.signal);
         }
 
         if (response.status === 204) {
             return { status: response.status, data: {} };
         }
 
-        text = await response.text();
+        text = await raceWithAbortSignal(response.text(), controller.signal);
     } catch (err) {
         if (err instanceof SandboxStreamError || err instanceof HedraError) {
             throw err;

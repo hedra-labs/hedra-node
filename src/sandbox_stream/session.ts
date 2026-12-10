@@ -439,7 +439,6 @@ export function closeSandboxStreams(client?: SandboxHttpClient): void {
     if (client !== undefined) {
         const manager = clientSessionManagers.get(client);
         if (manager) {
-            clientSessionManagers.delete(client);
             manager.close();
         }
         return;
@@ -447,7 +446,6 @@ export function closeSandboxStreams(client?: SandboxHttpClient): void {
     for (const defaultClient of getDefaultSandboxClients()) {
         const manager = clientSessionManagers.get(defaultClient);
         if (manager) {
-            clientSessionManagers.delete(defaultClient);
             manager.close();
         }
     }

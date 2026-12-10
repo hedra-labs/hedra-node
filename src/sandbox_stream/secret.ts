@@ -8,7 +8,9 @@ import {
     apiRequest,
     asRecord,
     getDefaultSandboxClient,
+    isRouteUnavailableError,
     isSandboxHttpClient,
+    mapFeatureUnavailableError,
     parseOptionalDate,
     type SandboxHttpClient,
 } from "./http.js";
@@ -242,10 +244,17 @@ export class Secret {
         try {
             await apiRequest(client, "DELETE", `sandboxes/environment-variables/${encodeURIComponent(name)}`);
         } catch (err) {
-            if (err instanceof SandboxStreamError && (err.code === "not_found" || err.details.http_status === 404)) {
-                return;
+            if (err instanceof SandboxStreamError && err.details.http_status === 404) {
+                if (!isRouteUnavailableError(err, ["env", "environment", "variable", "secret"])) {
+                    return;
+                }
             }
-            throw err;
+            mapFeatureUnavailableError(err, "sandbox environment variables", [
+                "env",
+                "environment",
+                "variable",
+                "secret",
+            ]);
         }
     }
 

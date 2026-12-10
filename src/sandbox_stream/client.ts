@@ -1,4 +1,4 @@
-import type { BaseClientOptions, BaseRequestOptions } from "../BaseClient.js";
+import type { BaseClientOptions, BaseRequestOptions, NormalizedClientOptionsWithAuth } from "../BaseClient.js";
 import { HedraClient as GeneratedHedraClient } from "../Client.js";
 import { HedraEnvironment } from "../environments.js";
 import { apiRequest, asRecord, mapFeatureUnavailableError, type SandboxHttpClient } from "./http.js";
@@ -9,12 +9,11 @@ import {
     type SandboxListOptions,
     type SandboxSnapshot,
 } from "./sandbox.js";
-import { closeSandboxStreams, type SandboxSessionManager, type SandboxSessionManagerOptions } from "./session.js";
+import { closeSandboxStreams, type SandboxSessionManagerOptions } from "./session.js";
 import { createSandboxStream, type SandboxStream } from "./stream.js";
 
 export interface ClientSandboxStreamOptions extends SandboxSessionManagerOptions {
     replica?: number;
-    sessionManager?: SandboxSessionManager;
 }
 
 export interface ListEnvVarsOptions {
@@ -198,7 +197,7 @@ export type GeneratedSandboxesResource = GeneratedHedraClient extends { readonly
     ? S
     : Record<never, never>;
 
-export type UnifiedSandboxesClient = SandboxesClient & GeneratedSandboxesResource;
+export type UnifiedSandboxesClient = SandboxesClient & Omit<GeneratedSandboxesResource, keyof SandboxesClient>;
 
 export declare namespace HedraClient {
     export type Options = BaseClientOptions;
@@ -206,12 +205,21 @@ export declare namespace HedraClient {
     export interface RequestOptions extends BaseRequestOptions {}
 }
 
+type HedraClientBaseInstance = Omit<GeneratedHedraClient, "sandboxes">;
+
+interface HedraClientBaseConstructor {
+    new (options?: HedraClient.Options): HedraClientBaseInstance;
+}
+
+const HedraClientBase: HedraClientBaseConstructor = GeneratedHedraClient as unknown as HedraClientBaseConstructor;
+
 /**
  * Hand-maintained subclass of the Fern-generated `HedraClient` exposing the
  * unified `client.sandboxes` namespace and streaming helpers without modifying
  * `src/Client.ts`.
  */
-export class HedraClient extends GeneratedHedraClient {
+export class HedraClient extends HedraClientBase {
+    protected declare readonly _options: NormalizedClientOptionsWithAuth<HedraClient.Options>;
     private _sandboxFacade: UnifiedSandboxesClient | undefined;
 
     constructor(options: HedraClient.Options = {}) {
@@ -240,15 +248,36 @@ export class HedraClient extends GeneratedHedraClient {
                     }
                     return generated;
                 };
+                const boundCache = new Map<PropertyKey, unknown>();
                 this._sandboxFacade = new Proxy(facade, {
                     get(target, prop, receiver) {
+                        if (boundCache.has(prop)) {
+                            return boundCache.get(prop);
+                        }
                         if (prop in target) {
                             const val = Reflect.get(target, prop, receiver);
-                            return typeof val === "function" ? val.bind(target) : val;
+                            if (typeof val === "function") {
+                                const bound = val.bind(target);
+                                boundCache.set(prop, bound);
+                                return bound;
+                            }
+                            return val;
                         }
                         const gen = getGenerated();
                         const val = Reflect.get(gen, prop, gen);
-                        return typeof val === "function" ? val.bind(gen) : val;
+                        if (typeof val === "function") {
+                            const bound = val.bind(gen);
+                            boundCache.set(prop, bound);
+                            return bound;
+                        }
+                        return val;
+                    },
+                    has(target, prop) {
+                        if (prop in target) {
+                            return true;
+                        }
+                        const gen = getGenerated();
+                        return prop in gen;
                     },
                 }) as UnifiedSandboxesClient;
             } else {

@@ -170,6 +170,7 @@ export class SandboxFile {
     private readonly appendMode: boolean;
     private readonly createParents: boolean;
     private _closed = false;
+    private _closing = false;
 
     private bytePos = 0;
     private textBuf: string | undefined;
@@ -208,7 +209,7 @@ export class SandboxFile {
     }
 
     private ensureOpen(): void {
-        if (this._closed) {
+        if (this._closed || this._closing) {
             throw new Error("I/O operation on closed sandbox file");
         }
     }
@@ -267,6 +268,10 @@ export class SandboxFile {
 
     public async flush(): Promise<void> {
         this.ensureOpen();
+        return this.flushInternal();
+    }
+
+    private async flushInternal(): Promise<void> {
         if (!this.writable) {
             return;
         }
@@ -296,10 +301,15 @@ export class SandboxFile {
         if (this._closed) {
             return;
         }
-        if (this.writable) {
-            await this.flush();
+        this._closing = true;
+        try {
+            if (this.writable) {
+                await this.flushInternal();
+            }
+        } finally {
+            this._closed = true;
+            this._closing = false;
         }
-        this._closed = true;
     }
 
     public async [Symbol.asyncDispose](): Promise<void> {
@@ -308,6 +318,13 @@ export class SandboxFile {
 }
 
 export type ExecFallbackFn = (argv: readonly string[]) => Promise<{ exitCode: number; stderr: Uint8Array }>;
+
+let createSandboxFilesystemImpl!: (
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    replica?: number,
+    execFallback?: ExecFallbackFn,
+) => SandboxFilesystem;
 
 /**
  * Native gRPC `SessionService.Fs*` filesystem client bound to one sandbox replica.
@@ -318,11 +335,36 @@ export class SandboxFilesystem {
     private readonly replica: number;
     private readonly execFallback: ExecFallbackFn | undefined;
 
-    constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0, execFallback?: ExecFallbackFn) {
+    private constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0, execFallback?: ExecFallbackFn) {
         this.manager = manager;
         this.sandboxId = sandboxId;
         this.replica = replica;
         this.execFallback = execFallback;
+        for (const prop of ["manager", "execFallback"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: false,
+                configurable: true,
+            });
+        }
+    }
+
+    public toJSON(): { sandboxId: string; replica: number } {
+        return { sandboxId: this.sandboxId, replica: this.replica };
+    }
+
+    public toString(): string {
+        return `SandboxFilesystem(sandboxId=${JSON.stringify(this.sandboxId)}, replica=${this.replica})`;
+    }
+
+    static {
+        createSandboxFilesystemImpl = (
+            manager: SandboxSessionManager,
+            sandboxId: string,
+            replica = 0,
+            execFallback?: ExecFallbackFn,
+        ): SandboxFilesystem => new SandboxFilesystem(manager, sandboxId, replica, execFallback);
     }
 
     public async stat(path: string): Promise<FileInfo> {
@@ -346,10 +388,12 @@ export class SandboxFilesystem {
                 });
                 return fileInfoFromProto(resp.info);
             } catch (err) {
-                if (attempt === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -400,10 +444,12 @@ export class SandboxFilesystem {
                 });
                 return entries;
             } catch (err) {
-                if (attempt === 0 && entries.length === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0 && entries.length === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -443,10 +489,12 @@ export class SandboxFilesystem {
                 });
                 return concatUint8Arrays(chunks);
             } catch (err) {
-                if (attempt === 0 && chunks.length === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0 && chunks.length === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -534,10 +582,12 @@ export class SandboxFilesystem {
                     isSymlink: false,
                 };
             } catch (err) {
-                if (attempt === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -578,10 +628,12 @@ export class SandboxFilesystem {
                 });
                 return fileInfoFromProto(resp.info);
             } catch (err) {
-                if (attempt === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -613,10 +665,12 @@ export class SandboxFilesystem {
                 });
                 return;
             } catch (err) {
-                if (attempt === 0 && isGrpcAuthError(err)) {
+                if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                    staleToken = session.credentials.token;
-                    continue;
+                    if (attempt === 0) {
+                        staleToken = session.credentials.token;
+                        continue;
+                    }
                 }
                 throw fromGrpcError(err);
             }
@@ -758,11 +812,13 @@ export class SandboxFilesystem {
                     }
                     if (ended) {
                         if (streamErr !== undefined) {
-                            if (attempt === 0 && !yieldedAny && isGrpcAuthError(streamErr)) {
+                            if (isGrpcAuthError(streamErr)) {
                                 this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
-                                staleToken = session.credentials.token;
-                                shouldRetry = true;
-                                break;
+                                if (attempt === 0 && !yieldedAny) {
+                                    staleToken = session.credentials.token;
+                                    shouldRetry = true;
+                                    break;
+                                }
                             }
                             if (options?.signal?.aborted) {
                                 return;
@@ -795,3 +851,20 @@ export class SandboxFilesystem {
         return new SandboxFile(this, path, mode, options);
     }
 }
+
+export function createSandboxFilesystem(
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    replica = 0,
+    execFallback?: ExecFallbackFn,
+): SandboxFilesystem {
+    return createSandboxFilesystemImpl(manager, sandboxId, replica, execFallback);
+}
+
+Object.defineProperty(SandboxFilesystem.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: SandboxFilesystem): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});

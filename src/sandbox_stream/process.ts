@@ -267,7 +267,7 @@ export function resolveExecSecretsAndEnv(options?: {
 
 export function computeClientExecDeadlineMs(timeoutSeconds: number): number {
     const timeoutMs = timeoutSeconds * 1000;
-    const graceMs = timeoutSeconds >= 1 ? 5000 : Math.max(200, Math.round(timeoutMs * 0.5));
+    const graceMs = Math.min(2000, Math.max(200, Math.round(timeoutMs * 0.1)));
     return timeoutMs + graceMs;
 }
 
@@ -304,6 +304,14 @@ interface ProcessRetryContext {
     readonly initialToken: string;
 }
 
+let startSandboxProcessImpl!: (
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    argv: readonly string[],
+    replica?: number,
+    options?: SpawnOptions,
+) => Promise<SandboxProcess>;
+
 /**
  * Live detached process handle backed by a `SessionService.Exec` gRPC stream.
  */
@@ -329,11 +337,12 @@ export class SandboxProcess {
     private pendingReplayBytes = 0;
     private pendingReplayEnd = false;
     private retryingAuth = false;
+    private authRetryPromise: Promise<void> | undefined;
     private readonly retryCtx: ProcessRetryContext | undefined;
     private readonly timeoutSeconds: number | undefined;
     private readonly onAuthError: ((token: string) => void) | undefined;
 
-    constructor(
+    private constructor(
         call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
         internalOptions?: {
             timeoutSeconds?: number;
@@ -350,6 +359,17 @@ export class SandboxProcess {
         this.donePromise = new Promise<void>((resolve) => {
             this.resolveDone = resolve;
         });
+
+        // Keep gRPC call and retryCtx (which holds the initial session JWT) non-enumerable
+        // so inspection never exposes credentials.
+        for (const prop of ["call", "retryCtx", "onAuthError", "authRetryPromise"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: prop === "call" || prop === "authRetryPromise",
+                configurable: true,
+            });
+        }
 
         if (this.timeoutSeconds !== undefined && this.timeoutSeconds > 0) {
             const deadlineMs = computeClientExecDeadlineMs(this.timeoutSeconds);
@@ -371,6 +391,17 @@ export class SandboxProcess {
         }
 
         this.attachCall(call, internalOptions?.retryCtx?.initialToken ?? "", 0);
+    }
+
+    public toJSON(): { returncode: number | null; timedOut: boolean } {
+        return {
+            returncode: this._returncode,
+            timedOut: this._timedOut,
+        };
+    }
+
+    public toString(): string {
+        return `SandboxProcess(returncode=${this._returncode}, timedOut=${this._timedOut})`;
     }
 
     private finalize(): void {
@@ -433,6 +464,10 @@ export class SandboxProcess {
             } else if (frame.frame === "exitCode") {
                 this._returncode = frame.exitCode;
                 this._timedOut = Boolean(frame.exitTimedOut);
+                if (this.timeoutTimer !== undefined) {
+                    clearTimeout(this.timeoutTimer);
+                    this.timeoutTimer = undefined;
+                }
             }
         };
         const detach = (): void => {
@@ -445,6 +480,7 @@ export class SandboxProcess {
         const onError = (err: unknown): void => {
             if (
                 attempt === 0 &&
+                !this.headersConfirmed &&
                 !this.receivedAnyFrame &&
                 !this.replayOverflow &&
                 !this.killed &&
@@ -533,6 +569,7 @@ export class SandboxProcess {
                 this.retryingAuth = false;
             }
         })();
+        this.authRetryPromise = swapPromise;
         // Chain onto writeTail so subsequent writeStdin/closeStdin wait for the swapped call.
         this.writeTail = this.writeTail.then(
             () => swapPromise,
@@ -541,59 +578,61 @@ export class SandboxProcess {
         await swapPromise;
     }
 
-    public static async start(
-        manager: SandboxSessionManager,
-        sandboxId: string,
-        argv: readonly string[],
-        replica = 0,
-        options?: SpawnOptions,
-    ): Promise<SandboxProcess> {
-        const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
-        const { env, secretNames } = resolveExecSecretsAndEnv(options);
-        const start: ExecStart = {
-            argv: [...argv],
-            tty: false,
-            env,
-        };
-        if (workdir) {
-            start.workdir = workdir;
-        }
-        if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
-            start.timeoutSeconds = Math.ceil(timeoutSeconds);
-        }
-        if (secretNames.length > 0) {
-            start.secretNames = secretNames;
-        }
-        const startFrame: ExecClientFrame = { frame: "start", start };
-
-        const session = await manager.getSession(sandboxId, replica);
-        const callOptions: grpc.CallOptions | undefined =
-            timeoutSeconds !== undefined && timeoutSeconds > 0
-                ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
-                : undefined;
-        const call = session.client.Exec(session.metadata, callOptions);
-        const proc = new SandboxProcess(call, {
-            timeoutSeconds,
-            onAuthError: (token) => {
-                manager.invalidate(sandboxId, replica, token);
-            },
-            retryCtx: {
-                manager,
-                sandboxId,
-                replica,
-                startFrame,
-                timeoutSeconds,
-                initialToken: session.credentials.token,
-            },
-        });
-        try {
-            await writeGrpcFrame(call, startFrame);
-        } catch (err) {
-            if (!proc.retryingAuth && !isGrpcAuthError(err)) {
-                throw fromGrpcError(err);
+    static {
+        startSandboxProcessImpl = async (
+            manager: SandboxSessionManager,
+            sandboxId: string,
+            argv: readonly string[],
+            replica = 0,
+            options?: SpawnOptions,
+        ): Promise<SandboxProcess> => {
+            const { workdir, timeoutSeconds } = resolveExecWorkdirAndTimeout(options);
+            const { env, secretNames } = resolveExecSecretsAndEnv(options);
+            const start: ExecStart = {
+                argv: [...argv],
+                tty: false,
+                env,
+            };
+            if (workdir) {
+                start.workdir = workdir;
             }
-        }
-        return proc;
+            if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+                start.timeoutSeconds = Math.ceil(timeoutSeconds);
+            }
+            if (secretNames.length > 0) {
+                start.secretNames = secretNames;
+            }
+            const startFrame: ExecClientFrame = { frame: "start", start };
+
+            const session = await manager.getSession(sandboxId, replica);
+            const callOptions: grpc.CallOptions | undefined =
+                timeoutSeconds !== undefined && timeoutSeconds > 0
+                    ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
+                    : undefined;
+            const call = session.client.Exec(session.metadata, callOptions);
+            const proc = new SandboxProcess(call, {
+                timeoutSeconds,
+                onAuthError: (token) => {
+                    manager.invalidate(sandboxId, replica, token);
+                },
+                retryCtx: {
+                    manager,
+                    sandboxId,
+                    replica,
+                    startFrame,
+                    timeoutSeconds,
+                    initialToken: session.credentials.token,
+                },
+            });
+            try {
+                await writeGrpcFrame(call, startFrame);
+            } catch (err) {
+                if (!proc.retryingAuth && !isGrpcAuthError(err)) {
+                    throw fromGrpcError(err);
+                }
+            }
+            return proc;
+        };
     }
 
     public get stdout(): ProcessStream {
@@ -636,12 +675,23 @@ export class SandboxProcess {
                 const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
                 const frame: ExecClientFrame = { frame: "stdin", stdin: slice };
                 this.recordReplayFrame(frame);
+                const callBeforeWrite = this.call;
                 try {
-                    await writeGrpcFrame(this.call, frame);
+                    await writeGrpcFrame(callBeforeWrite, frame);
                 } catch (err) {
-                    if (this.retryingAuth) {
-                        // Frame was recorded in pendingReplayWrites and will be sent on the refreshed call.
-                        return;
+                    const retryPromise = this.authRetryPromise;
+                    if (this.retryingAuth || (retryPromise !== undefined && this.call !== callBeforeWrite)) {
+                        if (retryPromise) {
+                            await retryPromise;
+                        }
+                        if (this.streamClosed || this.killed || this.finalized) {
+                            throw (
+                                this._error ?? new SandboxStreamError("cancelled", "process stream has already ended")
+                            );
+                        }
+                        // Current slice was recorded in pendingReplayWrites and replayed onto the refreshed call;
+                        // continue writing any remaining slices to the refreshed call.
+                        continue;
                     }
                     throw err;
                 }
@@ -727,3 +777,21 @@ export class SandboxProcess {
         }
     }
 }
+
+export function startSandboxProcess(
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    argv: readonly string[],
+    replica = 0,
+    options?: SpawnOptions,
+): Promise<SandboxProcess> {
+    return startSandboxProcessImpl(manager, sandboxId, argv, replica, options);
+}
+
+Object.defineProperty(SandboxProcess.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: SandboxProcess): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});

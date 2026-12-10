@@ -20,26 +20,24 @@ import {
 import { Image } from "./image.js";
 import type { SandboxProcess, SpawnOptions } from "./process.js";
 import { Secret } from "./secret.js";
-import {
-    getSessionManagerForClient,
-    type SandboxSessionManager,
-    type SandboxSessionManagerOptions,
-} from "./session.js";
+import { getSessionManagerForClient, type SandboxSessionManagerOptions } from "./session.js";
 import {
     CommandResult,
     type CpOptions,
+    createSandboxStreamInternal,
     type ExecOptions,
     type ExecTtyOptions,
     type LogsOptions,
     type PortForward,
     type PortForwardOptions,
-    SandboxStream,
+    type SandboxStream,
     type TTYSession,
 } from "./stream.js";
 import {
     assertWithinBufferedCopyLimit,
     extractTarToLocal,
     gzipBufferDeterministic,
+    MAX_BUFFERED_COPY_BYTES,
     maybeGunzipBuffer,
     normalizePosixPath,
     packLocalPathToTar,
@@ -225,7 +223,6 @@ export interface EgressOptions {
 
 export interface SandboxHandleOptions {
     replica?: number;
-    sessionManager?: SandboxSessionManager;
     brokerInsecure?: boolean;
     brokerRootCertificates?: Uint8Array;
 }
@@ -363,6 +360,8 @@ export interface TerminateOptions {
 export interface SandboxCpOptions extends CpOptions {
     useBlobTransfer?: boolean;
     blobThresholdBytes?: number;
+    /** Idle transfer timeout in seconds for presigned blob upload/download. */
+    timeoutSeconds?: number;
 }
 
 // ------------------------------------------------------------------ Helpers
@@ -722,7 +721,6 @@ export class Sandbox {
     private readonly _client: SandboxHttpClient;
     private _data: Record<string, unknown>;
     private readonly _replica: number;
-    private readonly _sessionManager: SandboxSessionManager | undefined;
     private readonly _sessionManagerOpts: SandboxSessionManagerOptions | undefined;
     private _stream: SandboxStream | undefined;
     private _explicitIdleTimeout: number | null | undefined;
@@ -731,7 +729,6 @@ export class Sandbox {
         this._client = client;
         this._data = { ...data };
         this._replica = options?.replica ?? 0;
-        this._sessionManager = options?.sessionManager;
         if (options?.brokerInsecure !== undefined || options?.brokerRootCertificates !== undefined) {
             this._sessionManagerOpts = {
                 insecure: options.brokerInsecure,
@@ -740,13 +737,7 @@ export class Sandbox {
         }
         // Keep client/session references non-enumerable so JSON.stringify / console.log
         // never leaks API keys or session JWTs.
-        for (const prop of [
-            "_client",
-            "_sessionManager",
-            "_sessionManagerOpts",
-            "_stream",
-            "_explicitIdleTimeout",
-        ] as const) {
+        for (const prop of ["_client", "_sessionManagerOpts", "_stream", "_explicitIdleTimeout"] as const) {
             Object.defineProperty(this, prop, {
                 value: this[prop],
                 enumerable: false,
@@ -798,8 +789,13 @@ export class Sandbox {
             throw new Error("cannot specify both command and idle=true");
         }
 
+        const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
+        const defaultName =
+            options.idempotencyKey !== undefined
+                ? `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`
+                : `sb-${generateIdempotencyKey().replace(/-/g, "").slice(0, 12)}`;
         const payload: Record<string, unknown> = {
-            name: options.name ?? `sb-${generateIdempotencyKey().replace(/-/g, "").slice(0, 12)}`,
+            name: options.name ?? defaultName,
         };
 
         if (options.gpu !== undefined) {
@@ -938,9 +934,9 @@ export class Sandbox {
         }
         payload.image = imageRef;
 
-        const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
         const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey };
-        const createRetryDeadlineMs = Date.now() + Math.min(options.readyTimeout ?? 600, 60) * 1000;
+        const createRetryBudgetMs = Math.min(options.readyTimeout ?? 600, 60) * 1000;
+        let createRetryDeadlineMs: number | undefined;
         let createBackoffMs = 250;
 
         let createdRaw: unknown;
@@ -961,32 +957,49 @@ export class Sandbox {
                         err.code === "timeout" ||
                         err.code === "unreachable" ||
                         err instanceof SandboxUnreachableError);
-                const remainingMs = createRetryDeadlineMs - Date.now();
-                if (isRetryableCreateErr && remainingMs > 0) {
-                    try {
-                        await sleepMs(Math.min(createBackoffMs, remainingMs), options.signal);
-                    } catch (sleepErr) {
-                        if (sleepErr instanceof SandboxStreamError) {
-                            throw new SandboxStreamError(sleepErr.code, sleepErr.message, {
-                                ...sleepErr.details,
-                                idempotency_key: idempotencyKey,
-                            });
-                        }
-                        throw sleepErr;
+                if (isRetryableCreateErr) {
+                    if (createRetryDeadlineMs === undefined) {
+                        // Start the recovery budget from the end of the first failed attempt
+                        // so a 60s request timeout does not exhaust a 60s budget before retrying.
+                        createRetryDeadlineMs = Date.now() + createRetryBudgetMs;
                     }
-                    createBackoffMs = Math.min(createBackoffMs * 2, 2000);
-                    continue;
+                    const remainingMs = createRetryDeadlineMs - Date.now();
+                    if (remainingMs > 0) {
+                        const retryAfterMs =
+                            err.details.http_status === 409 &&
+                            typeof err.details.retry_after_ms === "number" &&
+                            Number.isFinite(err.details.retry_after_ms)
+                                ? Math.max(0, err.details.retry_after_ms)
+                                : undefined;
+                        const delayMs =
+                            retryAfterMs !== undefined
+                                ? Math.min(retryAfterMs, remainingMs)
+                                : Math.min(createBackoffMs, remainingMs);
+                        try {
+                            await sleepMs(delayMs, options.signal);
+                        } catch (sleepErr) {
+                            if (sleepErr instanceof SandboxStreamError) {
+                                Object.assign(sleepErr.details, { idempotency_key: idempotencyKey });
+                                throw sleepErr;
+                            }
+                            throw sleepErr;
+                        }
+                        if (retryAfterMs === undefined) {
+                            createBackoffMs = Math.min(createBackoffMs * 2, 2000);
+                        }
+                        continue;
+                    }
                 }
                 if (err instanceof SandboxStreamError) {
-                    const detailsWithKey = { ...err.details, idempotency_key: idempotencyKey };
+                    Object.assign(err.details, { idempotency_key: idempotencyKey });
                     if (
                         !options.gpu &&
                         hasNamedWorkspaceSecret &&
                         (err.details.http_status === 400 || err.details.http_status === 422)
                     ) {
-                        throw new SandboxStreamError(err.code, `${err.message}\n${CPU_SECRET_HINT}`, detailsWithKey);
+                        err.message = `${err.message}\n${CPU_SECRET_HINT}`;
                     }
-                    throw new SandboxStreamError(err.code, err.message, detailsWithKey);
+                    throw err;
                 }
                 throw err;
             }
@@ -994,7 +1007,6 @@ export class Sandbox {
 
         const sandbox = new Sandbox(client, asRecord(createdRaw), {
             replica: options.replica,
-            sessionManager: options.sessionManager,
             brokerInsecure: options.brokerInsecure,
             brokerRootCertificates: options.brokerRootCertificates,
         });
@@ -1051,7 +1063,6 @@ export class Sandbox {
 
         const handleOpts: SandboxHandleOptions = {
             replica: options?.replica,
-            sessionManager: options?.sessionManager,
             brokerInsecure: options?.brokerInsecure,
             brokerRootCertificates: options?.brokerRootCertificates,
         };
@@ -1167,8 +1178,6 @@ export class Sandbox {
             }
             const sandbox = new Sandbox(client, resumedData, {
                 replica: options?.replica ?? (target instanceof Sandbox ? target._replica : undefined),
-                sessionManager:
-                    options?.sessionManager ?? (target instanceof Sandbox ? target._sessionManager : undefined),
                 brokerInsecure:
                     options?.brokerInsecure ??
                     (target instanceof Sandbox ? target._sessionManagerOpts?.insecure : undefined),
@@ -1176,6 +1185,15 @@ export class Sandbox {
                     options?.brokerRootCertificates ??
                     (target instanceof Sandbox ? target._sessionManagerOpts?.rootCertificates : undefined),
             });
+            if (target instanceof Sandbox && target._explicitIdleTimeout !== undefined) {
+                sandbox._explicitIdleTimeout = target._explicitIdleTimeout;
+            } else if (
+                target instanceof SandboxSnapshot &&
+                target.sourceConfig &&
+                "stopAfterInactiveSeconds" in target.sourceConfig
+            ) {
+                sandbox._explicitIdleTimeout = target.sourceConfig.stopAfterInactiveSeconds;
+            }
             if (options?.wait ?? true) {
                 await sandbox.waitUntilActive({
                     timeout: options?.readyTimeout ?? 600.0,
@@ -1201,8 +1219,14 @@ export class Sandbox {
             snap = target as SandboxSnapshot;
         }
 
+        const fromSnapshot: SandboxCreateOptions = { ...(snap.sourceConfig ?? {}) };
+        if (options && ("idleTimeout" in options || "stopAfterInactiveSeconds" in options)) {
+            // The caller's idle setting replaces the snapshot's, whichever key either side used.
+            delete fromSnapshot.idleTimeout;
+            delete fromSnapshot.stopAfterInactiveSeconds;
+        }
         const mergedOptions: SandboxCreateOptions = {
-            ...(snap.sourceConfig ?? {}),
+            ...fromSnapshot,
             ...(options ?? {}),
             image: snap.toImage(),
         };
@@ -1463,18 +1487,19 @@ export class Sandbox {
         if (!Number.isInteger(replica) || replica < 0) {
             throw new Error(`replica must be a non-negative integer, got ${replica}`);
         }
-        return new Sandbox(this._client, this._data, {
+        const copy = new Sandbox(this._client, this._data, {
             replica,
-            sessionManager: this._sessionManager,
             brokerInsecure: this._sessionManagerOpts?.insecure,
             brokerRootCertificates: this._sessionManagerOpts?.rootCertificates,
         });
+        copy._explicitIdleTimeout = this._explicitIdleTimeout;
+        return copy;
     }
 
     public get stream(): SandboxStream {
         if (!this._stream) {
-            const manager = this._sessionManager ?? getSessionManagerForClient(this._client, this._sessionManagerOpts);
-            this._stream = new SandboxStream(manager, this.id, this._replica);
+            const manager = getSessionManagerForClient(this._client, this._sessionManagerOpts);
+            this._stream = createSandboxStreamInternal(manager, this.id, this._replica);
         }
         return this._stream;
     }
@@ -1666,10 +1691,18 @@ export class Sandbox {
                             { sandbox_id: this.id, replica: this._replica },
                         );
                     }
-                    if (err instanceof SandboxStreamError && err.code === "permission_denied") {
-                        // API key has sandboxes:write without sandboxes:exec; replica is already running.
+                    if (
+                        err instanceof SandboxStreamError &&
+                        (err.code === "permission_denied" || err.code === "quota_exceeded")
+                    ) {
+                        // permission_denied: key lacks sandboxes:exec; quota_exceeded: workspace hit open-session limit.
+                        // In both cases the replica is already running — return the sandbox without stopping it.
                         break;
                     }
+                    const shouldRecheckStatus =
+                        err instanceof SandboxDisconnectedError ||
+                        (err instanceof SandboxStreamError &&
+                            (err.code === "failed_precondition" || err.code === "sandbox_disconnected"));
                     if (
                         err instanceof SandboxDisconnectedError ||
                         err instanceof SandboxUnreachableError ||
@@ -1680,6 +1713,56 @@ export class Sandbox {
                         // transient, retry
                     } else {
                         throw err;
+                    }
+                    if (shouldRecheckStatus) {
+                        try {
+                            await this.refresh({ signal: options?.signal });
+                        } catch (refreshErr) {
+                            if (!isTransientRefreshError(refreshErr)) {
+                                throw refreshErr;
+                            }
+                        }
+                        const st = this.status;
+                        if (TERMINAL_SANDBOX_STATUSES.has(st)) {
+                            const reason = String(this._data.end_reason || "sandbox_not_ready");
+                            const endMsg = this._data.end_message;
+                            const message = endMsg
+                                ? String(endMsg)
+                                : `sandbox ${this.id} entered status ${JSON.stringify(st)} (${reason})`;
+                            throw new SandboxStreamError(reason, message, {
+                                sandbox_id: this.id,
+                                status: st,
+                            });
+                        }
+                        const instances = this._data.instances;
+                        if (Array.isArray(instances)) {
+                            for (const entry of instances) {
+                                if (
+                                    typeof entry === "object" &&
+                                    entry !== null &&
+                                    (entry as Record<string, unknown>).replica === this._replica
+                                ) {
+                                    const instRec = entry as Record<string, unknown>;
+                                    const instStatus = String(instRec.status ?? "");
+                                    if (instStatus === "failed" || instStatus === "stopped") {
+                                        const reason = String(
+                                            instRec.failure_reason || this._data.end_reason || "sandbox_not_ready",
+                                        );
+                                        const failMsg = instRec.failure_message || this._data.end_message;
+                                        const message = failMsg
+                                            ? String(failMsg)
+                                            : `sandbox ${this.id} replica ${this._replica} entered status ${JSON.stringify(instStatus)} (${reason})`;
+                                        throw new SandboxStreamError(reason, message, {
+                                            sandbox_id: this.id,
+                                            replica: this._replica,
+                                            status: instStatus,
+                                            failure_reason: reason,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
                 } finally {
                     clearTimeout(timer);
@@ -2252,22 +2335,43 @@ export class Sandbox {
     public async cpTo(localPath: string, remotePath: string, options?: SandboxCpOptions): Promise<void> {
         if (options?.useBlobTransfer) {
             const threshold = options.blobThresholdBytes ?? 4 << 20;
-            const transferred = await this.tryBlobCpTo(localPath, remotePath, threshold, options.signal);
+            const transferred = await this.tryBlobCpTo(
+                localPath,
+                remotePath,
+                threshold,
+                options.signal,
+                options.maxBytes,
+                options.timeoutSeconds,
+            );
             if (transferred) {
                 return;
             }
         }
-        await this.stream.cpTo(localPath, remotePath, { compress: options?.compress, signal: options?.signal });
+        await this.stream.cpTo(localPath, remotePath, {
+            compress: options?.compress,
+            signal: options?.signal,
+            maxBytes: options?.maxBytes,
+        });
     }
 
     public async cpFrom(remotePath: string, localPath: string, options?: SandboxCpOptions): Promise<void> {
         if (options?.useBlobTransfer) {
-            const transferred = await this.tryBlobCpFrom(remotePath, localPath, options.signal);
+            const transferred = await this.tryBlobCpFrom(
+                remotePath,
+                localPath,
+                options.signal,
+                options.maxBytes,
+                options.timeoutSeconds,
+            );
             if (transferred) {
                 return;
             }
         }
-        await this.stream.cpFrom(remotePath, localPath, { compress: options?.compress, signal: options?.signal });
+        await this.stream.cpFrom(remotePath, localPath, {
+            compress: options?.compress,
+            signal: options?.signal,
+            maxBytes: options?.maxBytes,
+        });
     }
 
     private async tryBlobCpTo(
@@ -2275,6 +2379,8 @@ export class Sandbox {
         remotePath: string,
         blobThresholdBytes: number,
         signal?: AbortSignal,
+        maxBytes: number = MAX_BUFFERED_COPY_BYTES,
+        timeoutSeconds?: number,
     ): Promise<boolean> {
         const fs = await import("fs/promises");
         const path = await import("path");
@@ -2289,7 +2395,7 @@ export class Sandbox {
             throw new Error(`${localPath} is not a file or a directory`);
         }
         if (st.isFile()) {
-            assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`);
+            assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`, maxBytes);
         }
         const cleanRemote = validateRemotePath(remotePath);
         const lastSlash = cleanRemote.lastIndexOf("/");
@@ -2306,7 +2412,7 @@ export class Sandbox {
         const topName = mergeContents ? "." : path.basename(absLocal);
         const targetBasename = cleanRemote.slice(cleanRemote.lastIndexOf("/") + 1);
 
-        const rawTar = await packLocalPathToTar(src, topName, { deterministic: false });
+        const rawTar = await packLocalPathToTar(src, topName, { deterministic: false, maxBytes });
         const gzTar = await gzipBufferDeterministic(rawTar, 1);
         const digest = await sha256Hex(gzTar);
 
@@ -2359,6 +2465,7 @@ export class Sandbox {
                         method: "PUT",
                         headers: uploadHeaders,
                         body: bodyBuf,
+                        timeoutInSeconds: timeoutSeconds,
                         signal,
                     },
                     "sandbox blob transfer upload",
@@ -2393,7 +2500,13 @@ export class Sandbox {
         }
     }
 
-    private async tryBlobCpFrom(remotePath: string, localPath: string, signal?: AbortSignal): Promise<boolean> {
+    private async tryBlobCpFrom(
+        remotePath: string,
+        localPath: string,
+        signal?: AbortSignal,
+        maxBytes: number = MAX_BUFFERED_COPY_BYTES,
+        timeoutSeconds?: number,
+    ): Promise<boolean> {
         const cleanRemote = validateRemotePath(remotePath);
         if (cleanRemote === "/") {
             throw new Error("cannot cpFrom '/' directly");
@@ -2471,6 +2584,8 @@ export class Sandbox {
                 {
                     method: "GET",
                     headers: downloadHeaders,
+                    timeoutInSeconds: timeoutSeconds,
+                    maxBytes,
                     signal,
                 },
                 "sandbox blob transfer download",
@@ -2480,7 +2595,7 @@ export class Sandbox {
             }
             rawWire = data;
         } catch (err) {
-            if (signal?.aborted) {
+            if (signal?.aborted || (err instanceof SandboxStreamError && err.code === "invalid_argument")) {
                 throw err;
             }
             return false;
@@ -2488,9 +2603,12 @@ export class Sandbox {
 
         let tarBytes: Uint8Array;
         try {
-            const decoded = await maybeGunzipBuffer(rawWire);
+            const decoded = await maybeGunzipBuffer(rawWire, maxBytes);
             tarBytes = decoded.tarBytes;
-        } catch {
+        } catch (err) {
+            if (err instanceof SandboxStreamError && err.code === "invalid_argument") {
+                throw err;
+            }
             return false;
         }
 

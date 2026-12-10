@@ -10,11 +10,12 @@ import {
     fetchArrayBufferWithTimeout,
     fetchWithTimeout,
     getDefaultSandboxClient,
+    isRouteUnavailableError,
     isSandboxHttpClient,
     parseOptionalDate,
     type SandboxHttpClient,
 } from "./http.js";
-import { assertWithinBufferedCopyLimit } from "./tar.js";
+import { assertWithinBufferedCopyLimit, MAX_BUFFERED_COPY_BYTES } from "./tar.js";
 
 const VOLUME_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 function hasControlChar(value: string): boolean {
@@ -73,7 +74,7 @@ export interface VolumeFileEntry {
 }
 
 export interface VolumeCreateOptions {
-    storageClass?: string;
+    storageClass?: "STANDARD";
     createIfMissing?: boolean;
 }
 
@@ -87,11 +88,21 @@ export interface VolumeListFilesOptions {
 export interface VolumePutOptions {
     mode?: number;
     client?: SandboxHttpClient;
+    /** Idle transfer timeout in seconds for the presigned upload. */
+    timeoutSeconds?: number;
+    /** Maximum buffered payload size in bytes (defaults to 512 MiB). */
+    maxBytes?: number;
+    signal?: AbortSignal;
 }
 
 export interface VolumeReadFileOptions {
     generation?: number;
     client?: SandboxHttpClient;
+    /** Idle transfer timeout in seconds for the presigned download. */
+    timeoutSeconds?: number;
+    /** Maximum buffered download size in bytes (defaults to 512 MiB). */
+    maxBytes?: number;
+    signal?: AbortSignal;
 }
 
 export interface VolumeRemoveFileOptions {
@@ -223,30 +234,13 @@ function volumeFileFromRecord(raw: Record<string, unknown>): VolumeFileEntry {
 
 function mapVolumeError(err: unknown, op: string, allowDomainNotFound = false): never {
     if (err instanceof SandboxStreamError) {
-        const httpStatus = err.details.http_status;
-        if (httpStatus === 405 || httpStatus === 501 || err.code === "unimplemented") {
+        const keywords = allowDomainNotFound ? ["volume", "file", "path"] : undefined;
+        if (isRouteUnavailableError(err, keywords)) {
             throw new SandboxStreamError(
                 "unimplemented",
                 `sandbox volumes API is not enabled on this endpoint (${op})`,
                 err.details,
             );
-        }
-        if (httpStatus === 404) {
-            const msgLower = err.message.toLowerCase();
-            const isDomainNotFound =
-                allowDomainNotFound &&
-                err.code === "not_found" &&
-                (msgLower.includes("volume") || msgLower.includes("file") || msgLower.includes("path")) &&
-                !msgLower.includes("unhandled") &&
-                !msgLower.includes("not enabled") &&
-                !msgLower.includes("disabled");
-            if (!isDomainNotFound) {
-                throw new SandboxStreamError(
-                    "unimplemented",
-                    `sandbox volumes API is not enabled on this endpoint (${op})`,
-                    err.details,
-                );
-            }
         }
     }
     throw err;
@@ -499,14 +493,7 @@ export class Volume {
             await apiRequest(client, "DELETE", `sandboxes/volumes/${encodeURIComponent(name)}`);
         } catch (err) {
             if (err instanceof SandboxStreamError && err.details.http_status === 404) {
-                const msgLower = err.message.toLowerCase();
-                if (
-                    err.code === "not_found" &&
-                    msgLower.includes("volume") &&
-                    !msgLower.includes("unhandled") &&
-                    !msgLower.includes("not enabled") &&
-                    !msgLower.includes("disabled")
-                ) {
+                if (!isRouteUnavailableError(err, ["volume"])) {
                     return;
                 }
             }
@@ -591,7 +578,8 @@ export class Volume {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
         const sizeBytes = bytes.length;
-        assertWithinBufferedCopyLimit(sizeBytes, `volume upload ${JSON.stringify(cleanPath)}`);
+        const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
+        assertWithinBufferedCopyLimit(sizeBytes, `volume upload ${JSON.stringify(cleanPath)}`, maxBytes);
         const sha256 = await computeSha256Hex(bytes);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
@@ -600,6 +588,7 @@ export class Volume {
         try {
             const res = await apiRequest(client, "POST", `sandboxes/volumes/${quoted}/files/upload-url`, {
                 json: { sha256, size_bytes: sizeBytes },
+                abortSignal: options?.signal,
             });
             uploadResp = asRecord(res.data);
         } catch (err) {
@@ -622,6 +611,8 @@ export class Volume {
                     method: "PUT",
                     headers: uploadHeaders,
                     body: bodyBuf,
+                    timeoutInSeconds: options?.timeoutSeconds,
+                    signal: options?.signal,
                 },
                 "volume blob upload",
             );
@@ -655,15 +646,26 @@ export class Volume {
 
     /**
      * Read a local file (lazy-loading `node:fs/promises`) and upload it into the volume.
+     *
+     * Note: buffered uploads default to a 512 MiB limit (`MAX_BUFFERED_COPY_BYTES`)
+     * to prevent accidental OOM; pass `{ maxBytes }` to raise the cap for larger
+     * files such as model weights.
      */
     public async putFile(localPath: string, remotePath: string, options?: VolumePutOptions): Promise<VolumeCommit> {
         const fs = await import("fs/promises");
         const st = await fs.stat(localPath);
-        assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`);
+        const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
+        assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`, maxBytes);
         const content = await fs.readFile(localPath);
         const mode = options?.mode !== undefined ? options.mode : st.mode & 0o777;
         const bytes = new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
-        return this.putBytes(remotePath, bytes, { mode, client: options?.client });
+        return this.putBytes(remotePath, bytes, {
+            mode,
+            client: options?.client,
+            timeoutSeconds: options?.timeoutSeconds,
+            maxBytes,
+            signal: options?.signal,
+        });
     }
 
     /**
@@ -673,6 +675,7 @@ export class Volume {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
+        const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
 
         const params: Record<string, string | number | undefined> = { path: cleanPath };
         if (options?.generation !== undefined) {
@@ -683,10 +686,15 @@ export class Volume {
         try {
             const res = await apiRequest(client, "GET", `sandboxes/volumes/${quoted}/files/download-url`, {
                 params,
+                abortSignal: options?.signal,
             });
             dlResp = asRecord(res.data);
         } catch (err) {
             mapVolumeError(err, `GET /sandboxes/volumes/${this.name}/files/download-url`, true);
+        }
+
+        if (typeof dlResp.size_bytes === "number" && Number.isFinite(dlResp.size_bytes)) {
+            assertWithinBufferedCopyLimit(dlResp.size_bytes, `volume file ${JSON.stringify(cleanPath)}`, maxBytes);
         }
 
         let downloadUrl: string | undefined;
@@ -708,7 +716,13 @@ export class Volume {
         const { status: dlStatus, data: bytes } = await fetchArrayBufferWithTimeout(
             client,
             downloadUrl,
-            { method: "GET", headers: downloadHeaders },
+            {
+                method: "GET",
+                headers: downloadHeaders,
+                timeoutInSeconds: options?.timeoutSeconds,
+                maxBytes,
+                signal: options?.signal,
+            },
             "volume blob download",
         );
         if (dlStatus >= 300) {

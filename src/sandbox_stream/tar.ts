@@ -426,19 +426,50 @@ export async function gzipBufferDeterministic(data: Uint8Array, level = 1): Prom
     return gz;
 }
 
-export async function maybeGunzipBuffer(data: Uint8Array): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
+export async function maybeGunzipBuffer(
+    data: Uint8Array,
+    maxOutputLength: number = MAX_BUFFERED_COPY_BYTES,
+): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
         const zlib = await import("zlib");
-        const inflated = zlib.gunzipSync(data);
-        return {
-            tarBytes: new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength),
-            wasGzipped: true,
-        };
+        try {
+            const inflated = zlib.gunzipSync(data, { maxOutputLength });
+            return {
+                tarBytes: new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength),
+                wasGzipped: true,
+            };
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (
+                code === "ERR_BUFFER_TOO_LARGE" ||
+                (err instanceof RangeError && /maxOutputLength/i.test(err.message))
+            ) {
+                const limitMiB = Math.round(maxOutputLength / (1024 * 1024));
+                throw new SandboxStreamError(
+                    "invalid_argument",
+                    `decompressed download exceeds the ${limitMiB} MiB buffered transfer limit`,
+                    { max_bytes: maxOutputLength },
+                );
+            }
+            throw err;
+        }
     }
+    assertWithinBufferedCopyLimit(data.length, "downloaded archive", maxOutputLength);
     return { tarBytes: data, wasGzipped: false };
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
+    const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } }).crypto?.subtle;
+    if (subtle && typeof subtle.digest === "function") {
+        const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+        const hashBuf = await subtle.digest("SHA-256", buf);
+        const bytes = new Uint8Array(hashBuf);
+        let hex = "";
+        for (let i = 0; i < bytes.length; i++) {
+            hex += bytes[i].toString(16).padStart(2, "0");
+        }
+        return hex;
+    }
     const crypto = await import("crypto");
     return crypto.createHash("sha256").update(data).digest("hex");
 }
@@ -625,7 +656,7 @@ export async function resolveLocalCopyTarget(
     }
 }
 
-const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
 
 export function assertSafeWindowsPathPart(part: string, relPosix: string): void {
     if (
@@ -769,11 +800,29 @@ export async function extractTarToLocal(
     }
 
     // Pre-validate all member names, paths, existing parent directories, target
-    // type conflicts, and hardlink sources before writing anything to disk.
+    // type conflicts (both on-disk and archive-internal), and hardlink sources
+    // before writing anything to disk.
     const validated: Array<{ member: (typeof entries)[number]; local: string; linkLocal?: string }> = [];
     const plannedRegularFiles = new Set<string>();
     const plannedNonFiles = new Set<string>();
     const plannedNonDirs = new Set<string>();
+    const plannedDirs = new Set<string>();
+    const assertAndRecordPlannedAncestors = (relPosix: string): void => {
+        if (relPosix === ".") {
+            return;
+        }
+        const parts = relPosix.split("/").filter((p) => p && p !== ".");
+        for (let i = 0; i < parts.length - 1; i++) {
+            const ancestor = parts.slice(0, i + 1).join("/");
+            if (plannedNonDirs.has(ancestor)) {
+                throw new SandboxStreamError(
+                    "invalid_argument",
+                    `cannot traverse non-directory ${JSON.stringify(ancestor)}`,
+                );
+            }
+            plannedDirs.add(ancestor);
+        }
+    };
     const assertNoPlannedNonDirAncestor = (relPosix: string): void => {
         if (relPosix === ".") {
             return;
@@ -797,9 +846,16 @@ export async function extractTarToLocal(
                 `refused ${JSON.stringify(member.name)}: the copy's top is not a file or a directory`,
             );
         }
-        assertNoPlannedNonDirAncestor(local);
+        assertAndRecordPlannedAncestors(local);
         const resolvedTarget = await prevalidatePath(destRoot, local);
-        // Check existing leaf type conflicts before mutating disk.
+        // Check archive-internal directory vs non-directory conflicts before mutating disk.
+        if (member.type === "dir" && plannedNonDirs.has(local)) {
+            throw new SandboxStreamError("invalid_argument", `${resolvedTarget} exists and is not a directory`);
+        }
+        if (member.type !== "dir" && plannedDirs.has(local)) {
+            throw new SandboxStreamError("invalid_argument", `${resolvedTarget} is a directory`);
+        }
+        // Check existing on-disk leaf type conflicts before mutating disk.
         try {
             const existing = await fs.lstat(resolvedTarget);
             if (member.type === "dir" && !existing.isDirectory()) {
@@ -857,6 +913,7 @@ export async function extractTarToLocal(
             plannedNonFiles.delete(local);
             plannedNonDirs.add(local);
         } else if (member.type === "dir") {
+            plannedDirs.add(local);
             plannedNonFiles.add(local);
             plannedRegularFiles.delete(local);
         } else {

@@ -5,7 +5,7 @@
  */
 
 import { generateIdempotencyKey } from "../core/idempotency.js";
-import { SandboxBuildError, SandboxStreamError } from "./errors.js";
+import { SandboxBuildError, SandboxStreamError, SandboxUnreachableError } from "./errors.js";
 import {
     apiRequest,
     asRecord,
@@ -15,7 +15,15 @@ import {
     isSandboxHttpClient,
     type SandboxHttpClient,
 } from "./http.js";
-import { encodeTarArchive, gzipBufferDeterministic, normalizePosixPath, sha256Hex, type TarEntryInput } from "./tar.js";
+import {
+    assertWithinBufferedCopyLimit,
+    encodeTarArchive,
+    gzipBufferDeterministic,
+    MAX_BUFFERED_COPY_BYTES,
+    normalizePosixPath,
+    sha256Hex,
+    type TarEntryInput,
+} from "./tar.js";
 
 const PYTHON_VERSION_RE = /^\d+\.\d+(?:\.\d+)?$/;
 const APT_PKG_RE = /^[A-Za-z0-9][A-Za-z0-9.+:~=_-]*$/;
@@ -441,6 +449,7 @@ async function walkDirectoryEntries(
 async function packBuildContext(
     contextDir: string | undefined,
     stagedSources: readonly StagedSource[],
+    maxBytes: number = MAX_BUFFERED_COPY_BYTES,
 ): Promise<{ tarBytes: Uint8Array; sha256: string }> {
     const fs = await import("fs/promises");
     const path = await import("path");
@@ -505,6 +514,7 @@ async function packBuildContext(
     rawEntries.sort((a, b) => (a.arcname < b.arcname ? -1 : a.arcname > b.arcname ? 1 : 0));
 
     const tarEntries: TarEntryInput[] = [];
+    let totalBytes = 0;
     for (const item of rawEntries) {
         const arcname = normalizePosixPath(item.arcname);
         if (item.fullPath === null) {
@@ -525,6 +535,8 @@ async function packBuildContext(
                 mtime: 0,
             });
         } else if (lst.isFile()) {
+            totalBytes += lst.size;
+            assertWithinBufferedCopyLimit(totalBytes, `build context file ${JSON.stringify(item.fullPath)}`, maxBytes);
             const content = await fs.readFile(item.fullPath);
             tarEntries.push({
                 name: arcname,
@@ -585,6 +597,11 @@ export interface ImageBuildOptions {
     pollInterval?: number;
     timeout?: number | null;
     signal?: AbortSignal;
+    idempotencyKey?: string;
+    /** Idle transfer timeout in seconds for build context upload. */
+    uploadTimeoutSeconds?: number;
+    /** Maximum uncompressed build context size in bytes (defaults to 512 MiB). */
+    maxContextBytes?: number;
 }
 
 interface ImageInternalInit {
@@ -652,22 +669,63 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
-const DOCKER_COPY_SRC_SPECIAL_RE = /[$*?[\]\\\s]/;
+const DOCKER_COPY_SRC_SPECIAL_RE = /[$*?[\]\\"'\s`]/;
+
+function detectDockerfileEscapeChar(dockerfileText?: string): "\\" | "`" {
+    if (!dockerfileText) {
+        return "\\";
+    }
+    for (const rawLine of dockerfileText.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+            continue;
+        }
+        if (!trimmed.startsWith("#")) {
+            break;
+        }
+        const m = /^#\s*escape\s*=\s*([\\`])\s*$/i.exec(trimmed);
+        if (m) {
+            return m[1] as "\\" | "`";
+        }
+    }
+    return "\\";
+}
+
+function escapeDockerfileWordArg(value: string, esc: "\\" | "`"): string {
+    let out = "";
+    for (let i = 0; i < value.length; i++) {
+        const ch = value[i];
+        if (ch === esc || ch === "$" || ch === '"' || ch === "'") {
+            out += esc + ch;
+        } else {
+            out += ch;
+        }
+    }
+    return out;
+}
+
+function formatDockerfileEnvValue(value: string, esc: "\\" | "`"): string {
+    if (esc === "`") {
+        let out = "";
+        for (let i = 0; i < value.length; i++) {
+            const ch = value[i];
+            if (ch === "`" || ch === '"' || ch === "$") {
+                out += `\`${ch}`;
+            } else {
+                out += ch;
+            }
+        }
+        return `"${out}"`;
+    }
+    return JSON.stringify(value).replace(/\$/g, "\\$");
+}
 
 function stagePlanForAddLocalFile(
     stageIdx: number,
     basename: string,
     remotePath: string,
+    esc: "\\" | "`" = "\\",
 ): { stageArchivePath: string; copyLine: string } {
-    const hasDollar = remotePath.includes("$");
-    const hasSpace = /\s/.test(remotePath);
-    if (hasDollar && hasSpace) {
-        const destRel = remotePath.replace(/^\/+/, "");
-        const stageArchivePath = remotePath.endsWith("/")
-            ? `${STAGING_ROOT}/f${stageIdx}/${destRel}${basename}`
-            : `${STAGING_ROOT}/f${stageIdx}/${destRel}`;
-        return { stageArchivePath, copyLine: `COPY ${STAGING_ROOT}/f${stageIdx}/ /` };
-    }
     const specialSrc = DOCKER_COPY_SRC_SPECIAL_RE.test(basename);
     let stageArchivePath: string;
     let copySrc: string;
@@ -683,27 +741,18 @@ function stagePlanForAddLocalFile(
         stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
         copySrc = stageArchivePath;
     }
-    if (hasDollar) {
-        const escapedDest = remotePath.replace(/\\/g, "\\\\").replace(/\$/g, "\\$");
-        return { stageArchivePath, copyLine: `COPY ${copySrc} ${escapedDest}` };
-    }
-    return { stageArchivePath, copyLine: `COPY ${JSON.stringify([copySrc, remotePath])}` };
+    const escapedDest = escapeDockerfileWordArg(remotePath, esc);
+    return { stageArchivePath, copyLine: `COPY ${JSON.stringify([copySrc, escapedDest])}` };
 }
 
-function stagePlanForAddLocalDir(stageIdx: number, remotePath: string): { stagePrefix: string; copyLine: string } {
-    const hasDollar = remotePath.includes("$");
-    const hasSpace = /\s/.test(remotePath);
-    if (hasDollar && hasSpace) {
-        const destRel = remotePath.replace(/^\/+/, "").replace(/\/+$/, "");
-        const stagePrefix = destRel ? `${STAGING_ROOT}/d${stageIdx}/${destRel}/` : `${STAGING_ROOT}/d${stageIdx}/`;
-        return { stagePrefix, copyLine: `COPY ${STAGING_ROOT}/d${stageIdx}/ /` };
-    }
+function stagePlanForAddLocalDir(
+    stageIdx: number,
+    remotePath: string,
+    esc: "\\" | "`" = "\\",
+): { stagePrefix: string; copyLine: string } {
     const stagePrefix = `${STAGING_ROOT}/d${stageIdx}/`;
-    if (hasDollar) {
-        const escapedDest = remotePath.replace(/\\/g, "\\\\").replace(/\$/g, "\\$");
-        return { stagePrefix, copyLine: `COPY ${stagePrefix} ${escapedDest}` };
-    }
-    return { stagePrefix, copyLine: `COPY ${JSON.stringify([stagePrefix, remotePath])}` };
+    const escapedDest = escapeDockerfileWordArg(remotePath, esc);
+    return { stagePrefix, copyLine: `COPY ${JSON.stringify([stagePrefix, escapedDest])}` };
 }
 
 function mapBuildRouteError(err: unknown): never {
@@ -1011,6 +1060,7 @@ export class Image {
             throw new Error("Dockerfile content has not been loaded yet; call build() in async environments");
         }
 
+        const esc = detectDockerfileEscapeChar(dockerfileText);
         let stageIdx = 0;
         for (const step of this._steps) {
             switch (step.kind) {
@@ -1038,7 +1088,7 @@ export class Image {
                     break;
                 case "env": {
                     const assignments = step.pairs
-                        .map(([k, v]) => `${k}=${JSON.stringify(v).replace(/\$/g, "\\$")}`)
+                        .map(([k, v]) => `${k}=${formatDockerfileEnvValue(v, esc)}`)
                         .join(" ");
                     lines.push(`ENV ${assignments}`);
                     break;
@@ -1053,13 +1103,13 @@ export class Image {
                     lines.push(`CMD ${JSON.stringify(step.args)}`);
                     break;
                 case "add_local_file": {
-                    const plan = stagePlanForAddLocalFile(stageIdx, step.basename, step.remotePath);
+                    const plan = stagePlanForAddLocalFile(stageIdx, step.basename, step.remotePath, esc);
                     stageIdx++;
                     lines.push(plan.copyLine);
                     break;
                 }
                 case "add_local_dir": {
-                    const plan = stagePlanForAddLocalDir(stageIdx, step.remotePath);
+                    const plan = stagePlanForAddLocalDir(stageIdx, step.remotePath, esc);
                     stageIdx++;
                     lines.push(plan.copyLine);
                     break;
@@ -1110,7 +1160,11 @@ export class Image {
         let contextUri: string | undefined;
         const stagedSources = this.collectStagedSources();
         if (this._contextDir !== undefined || stagedSources.length > 0) {
-            const { tarBytes, sha256 } = await packBuildContext(this._contextDir, stagedSources);
+            const { tarBytes, sha256 } = await packBuildContext(
+                this._contextDir,
+                stagedSources,
+                options?.maxContextBytes ?? MAX_BUFFERED_COPY_BYTES,
+            );
             let ctxRaw: unknown;
             try {
                 const res = await apiRequest(client, "POST", "sandboxes/builds/contexts", {
@@ -1147,6 +1201,7 @@ export class Image {
                         method: "PUT",
                         headers: uploadHeaders,
                         body: bodyBuf,
+                        timeoutInSeconds: options?.uploadTimeoutSeconds,
                         signal: options?.signal,
                     },
                     "build context upload",
@@ -1181,17 +1236,64 @@ export class Image {
             buildPayload.target = this._target;
         }
 
-        const buildIdempotencyKey = generateIdempotencyKey();
+        const buildIdempotencyKey = options?.idempotencyKey ?? generateIdempotencyKey();
+        const buildRetryBudgetMs = Math.min(timeout ?? 60, 60) * 1000;
+        let buildRetryDeadlineMs: number | undefined;
+        let buildBackoffMs = 250;
         let createdRaw: unknown;
-        try {
-            const res = await apiRequest(client, "POST", "sandboxes/builds", {
-                json: buildPayload,
-                headers: { "Idempotency-Key": buildIdempotencyKey },
-                abortSignal: options?.signal,
-            });
-            createdRaw = res.data;
-        } catch (err) {
-            mapBuildRouteError(err);
+        while (true) {
+            try {
+                const res = await apiRequest(client, "POST", "sandboxes/builds", {
+                    json: buildPayload,
+                    headers: { "Idempotency-Key": buildIdempotencyKey },
+                    abortSignal: options?.signal,
+                });
+                createdRaw = res.data;
+                break;
+            } catch (err) {
+                const isRetryableBuildErr =
+                    !options?.signal?.aborted &&
+                    err instanceof SandboxStreamError &&
+                    ((err.details.http_status === 409 && err.code === "already_in_progress") ||
+                        err.code === "timeout" ||
+                        err.code === "unreachable" ||
+                        err instanceof SandboxUnreachableError);
+                if (isRetryableBuildErr) {
+                    if (buildRetryDeadlineMs === undefined) {
+                        buildRetryDeadlineMs = Date.now() + buildRetryBudgetMs;
+                    }
+                    const remainingMs = buildRetryDeadlineMs - Date.now();
+                    if (remainingMs > 0) {
+                        const retryAfterMs =
+                            err.details.http_status === 409 &&
+                            typeof err.details.retry_after_ms === "number" &&
+                            Number.isFinite(err.details.retry_after_ms)
+                                ? Math.max(0, err.details.retry_after_ms)
+                                : undefined;
+                        const delayMs =
+                            retryAfterMs !== undefined
+                                ? Math.min(retryAfterMs, remainingMs)
+                                : Math.min(buildBackoffMs, remainingMs);
+                        try {
+                            await sleepMs(delayMs, options?.signal);
+                        } catch (sleepErr) {
+                            if (sleepErr instanceof SandboxStreamError) {
+                                Object.assign(sleepErr.details, { idempotency_key: buildIdempotencyKey });
+                                throw sleepErr;
+                            }
+                            throw sleepErr;
+                        }
+                        if (retryAfterMs === undefined) {
+                            buildBackoffMs = Math.min(buildBackoffMs * 2, 2000);
+                        }
+                        continue;
+                    }
+                }
+                if (err instanceof SandboxStreamError) {
+                    Object.assign(err.details, { idempotency_key: buildIdempotencyKey });
+                }
+                mapBuildRouteError(err);
+            }
         }
         let buildData = asRecord(createdRaw);
         const buildId = String(buildData.id);

@@ -7,15 +7,16 @@ import {
     SandboxStreamError,
     SandboxUnreachableError,
 } from "./errors.js";
-import { SandboxFilesystem } from "./filesystem.js";
+import { createSandboxFilesystem, type SandboxFilesystem } from "./filesystem.js";
 import type { SandboxHttpClient } from "./http.js";
 import {
     computeClientExecDeadlineMs,
     normalizeInputBytes,
     resolveExecSecretsAndEnv,
     resolveExecWorkdirAndTimeout,
-    SandboxProcess,
+    type SandboxProcess,
     type SpawnOptions,
+    startSandboxProcess,
     writeGrpcFrame,
 } from "./process.js";
 import {
@@ -40,6 +41,7 @@ import {
     concatUint8Arrays,
     extractTarToLocal,
     gzipBuffer,
+    MAX_BUFFERED_COPY_BYTES,
     maybeGunzipBuffer,
     normalizePosixPath,
     packLocalPathToTar,
@@ -250,6 +252,8 @@ export interface PortForwardOptions {
 export interface CpOptions {
     compress?: boolean;
     signal?: AbortSignal;
+    /** Maximum buffered transfer size in bytes (defaults to 512 MiB). */
+    maxBytes?: number;
 }
 
 export function normalizeArgv(argv: string | readonly string[]): readonly string[] {
@@ -279,6 +283,15 @@ interface TtyRetryContext {
     readonly initialToken: string;
 }
 
+let createTtySessionImpl!: (
+    call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
+    internalOptions?: {
+        timeoutSeconds?: number;
+        onAuthError?: (token: string) => void;
+        retryCtx?: TtyRetryContext;
+    },
+) => TTYSession;
+
 /**
  * Interactive PTY session opened by `SandboxStream.execTty`.
  */
@@ -303,11 +316,12 @@ export class TTYSession {
     private pendingReplayBytes = 0;
     private pendingReplayEnd = false;
     private retryingAuth = false;
+    private authRetryPromise: Promise<void> | undefined;
     private readonly retryCtx: TtyRetryContext | undefined;
     private readonly timeoutSeconds: number | undefined;
     private readonly onAuthError: ((token: string) => void) | undefined;
 
-    constructor(
+    private constructor(
         call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
         internalOptions?: {
             timeoutSeconds?: number;
@@ -319,6 +333,15 @@ export class TTYSession {
         this.timeoutSeconds = internalOptions?.timeoutSeconds;
         this.onAuthError = internalOptions?.onAuthError;
         this.retryCtx = internalOptions?.retryCtx;
+
+        for (const prop of ["call", "retryCtx", "onAuthError", "authRetryPromise"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: prop === "call" || prop === "authRetryPromise",
+                configurable: true,
+            });
+        }
 
         if (this.timeoutSeconds !== undefined && this.timeoutSeconds > 0) {
             const deadlineMs = computeClientExecDeadlineMs(this.timeoutSeconds);
@@ -342,6 +365,29 @@ export class TTYSession {
         }
 
         this.attachCall(call, internalOptions?.retryCtx?.initialToken ?? "", 0);
+    }
+
+    public toJSON(): { exitCode: number | null; timedOut: boolean; closed: boolean } {
+        return {
+            exitCode: this._exitCode,
+            timedOut: this._timedOut,
+            closed: this._closed,
+        };
+    }
+
+    public toString(): string {
+        return `TTYSession(exitCode=${this._exitCode}, timedOut=${this._timedOut})`;
+    }
+
+    static {
+        createTtySessionImpl = (
+            call: grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>,
+            internalOptions?: {
+                timeoutSeconds?: number;
+                onAuthError?: (token: string) => void;
+                retryCtx?: TtyRetryContext;
+            },
+        ): TTYSession => new TTYSession(call, internalOptions);
     }
 
     private clearTimer(): void {
@@ -395,6 +441,7 @@ export class TTYSession {
             } else if (frame.frame === "exitCode") {
                 this._exitCode = frame.exitCode;
                 this._timedOut = Boolean(frame.exitTimedOut);
+                this.clearTimer();
             }
         };
         const detach = (): void => {
@@ -409,6 +456,7 @@ export class TTYSession {
         const onError = (err: unknown): void => {
             if (
                 attempt === 0 &&
+                !this.headersConfirmed &&
                 !this.receivedAnyFrame &&
                 !this.replayOverflow &&
                 !this._closed &&
@@ -513,6 +561,7 @@ export class TTYSession {
                 this.retryingAuth = false;
             }
         })();
+        this.authRetryPromise = swapPromise;
         this.writeTail = this.writeTail.then(
             () => swapPromise,
             () => swapPromise,
@@ -544,11 +593,19 @@ export class TTYSession {
                 const slice = raw.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, raw.length));
                 const frame: ExecClientFrame = { frame: "stdin", stdin: slice };
                 this.recordReplayFrame(frame);
+                const callBeforeWrite = this.call;
                 try {
-                    await writeGrpcFrame(this.call, frame);
+                    await writeGrpcFrame(callBeforeWrite, frame);
                 } catch (err) {
-                    if (this.retryingAuth) {
-                        return;
+                    const retryPromise = this.authRetryPromise;
+                    if (this.retryingAuth || (retryPromise !== undefined && this.call !== callBeforeWrite)) {
+                        if (retryPromise) {
+                            await retryPromise;
+                        }
+                        if (this.streamClosed || this._closed || this.outputEnded) {
+                            throw this.outputErr ?? new SandboxStreamError("cancelled", "TTY stream has already ended");
+                        }
+                        continue;
                     }
                     throw err;
                 }
@@ -636,6 +693,9 @@ export class TTYSession {
         } catch {
             // ignore
         }
+        // A close during the auth retry's re-mint cancels a detached call, so end the output here.
+        this.outputEnded = true;
+        this.notify();
     }
 
     /** @internal */
@@ -643,6 +703,22 @@ export class TTYSession {
         return this.retryingAuth;
     }
 }
+
+Object.defineProperty(TTYSession.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: TTYSession): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
+
+let createPortForwardImpl!: (
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    remotePort: number,
+    replica?: number,
+    options?: PortForwardOptions,
+) => PortForward;
 
 /**
  * Local loopback TCP server forwarding connections to a sandbox port via `SessionService.PortForward`.
@@ -660,7 +736,7 @@ export class PortForward {
     private readonly activeCalls: Set<grpc.ClientDuplexStream<PortClientFrame, PortServerFrame>> = new Set();
     private closed = false;
 
-    constructor(
+    private constructor(
         manager: SandboxSessionManager,
         sandboxId: string,
         remotePort: number,
@@ -681,6 +757,36 @@ export class PortForward {
         this._localHost = options?.localHost ?? "127.0.0.1";
         this.requestedLocalPort = localPort;
         this._boundLocalPort = localPort;
+        for (const prop of ["manager", "server", "activeSockets", "activeCalls"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: prop === "server",
+                configurable: true,
+            });
+        }
+    }
+
+    public toJSON(): { localHost: string; localPort: number; remotePort: number } {
+        return {
+            localHost: this._localHost,
+            localPort: this._boundLocalPort,
+            remotePort: this._remotePort,
+        };
+    }
+
+    public toString(): string {
+        return `PortForward(${this._localHost}:${this._boundLocalPort} -> ${this._remotePort})`;
+    }
+
+    static {
+        createPortForwardImpl = (
+            manager: SandboxSessionManager,
+            sandboxId: string,
+            remotePort: number,
+            replica = 0,
+            options?: PortForwardOptions,
+        ): PortForward => new PortForward(manager, sandboxId, remotePort, replica, options);
     }
 
     public get remotePort(): number {
@@ -767,6 +873,10 @@ export class PortForward {
                 this.activeCalls.add(call);
                 let remoteTransferred = false;
                 let headersConfirmed = attempt > 0;
+                if (attempt > 0 && socket.readableEnded) {
+                    // The client's FIN arrived between attempts, while no 'end' listener was attached.
+                    attempt0LocalEnded = true;
+                }
                 let localEnded: boolean = attempt > 0 && attempt0LocalEnded;
                 let remoteEnded = false;
 
@@ -906,6 +1016,9 @@ export class PortForward {
                                 finish(err);
                                 return;
                             }
+                            if (isGrpcAuthError(err)) {
+                                this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
+                            }
                             resetSocket(err);
                             finish();
                         };
@@ -939,8 +1052,10 @@ export class PortForward {
                     } catch {
                         // ignore
                     }
-                    if (attempt === 0 && !remoteTransferred && !attempt0ReplayOverflow && isGrpcAuthError(err)) {
+                    if (isGrpcAuthError(err)) {
                         this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
+                    }
+                    if (attempt === 0 && !remoteTransferred && !attempt0ReplayOverflow && isGrpcAuthError(err)) {
                         staleToken = session.credentials.token;
                         continue;
                     }
@@ -955,14 +1070,42 @@ export class PortForward {
             resetSocket(err);
         } finally {
             if (!socket.destroyed) {
-                if (!socket.writableEnded || socket.writableFinished) {
+                if (!socket.writableEnded) {
                     socket.destroy();
+                } else if (socket.readableEnded) {
+                    if (socket.writableFinished) {
+                        socket.destroy();
+                    } else {
+                        socket.once("finish", () => {
+                            if (!socket.destroyed) {
+                                socket.destroy();
+                            }
+                        });
+                    }
                 } else {
-                    socket.once("finish", () => {
-                        if (!socket.destroyed) {
-                            socket.destroy();
+                    // Drain and discard until the client closes: closing with unread input makes
+                    // Linux reset the connection and drop the tail we just wrote.
+                    socket.on("data", () => {});
+                    socket.resume();
+                    const fallback = setTimeout(() => socket.destroy(), 30_000);
+                    fallback.unref?.();
+                    const destroyWhenFlushed = (): void => {
+                        clearTimeout(fallback);
+                        if (socket.destroyed) {
+                            return;
                         }
-                    });
+                        if (socket.writableFinished) {
+                            socket.destroy();
+                        } else {
+                            socket.once("finish", () => {
+                                if (!socket.destroyed) {
+                                    socket.destroy();
+                                }
+                            });
+                        }
+                    };
+                    socket.once("end", destroyWhenFlushed);
+                    socket.once("close", () => clearTimeout(fallback));
                 }
             }
         }
@@ -999,6 +1142,14 @@ export class PortForward {
         await this.close();
     }
 }
+
+Object.defineProperty(PortForward.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: PortForward): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
 
 // ------------------------------------------------------------------ Copy helpers
 
@@ -1078,6 +1229,12 @@ class CopyStderrParser {
     }
 }
 
+let createSandboxStreamInternalImpl!: (
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    replica?: number,
+) => SandboxStream;
+
 /**
  * Async streaming handle bound to one sandbox replica.
  */
@@ -1087,10 +1244,34 @@ export class SandboxStream {
     private readonly _replica: number;
     private _fs: SandboxFilesystem | undefined;
 
-    constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0) {
+    private constructor(manager: SandboxSessionManager, sandboxId: string, replica = 0) {
         this.manager = manager;
         this._sandboxId = sandboxId;
         this._replica = replica;
+        for (const prop of ["manager", "_fs"] as const) {
+            Object.defineProperty(this, prop, {
+                value: this[prop],
+                enumerable: false,
+                writable: prop === "_fs",
+                configurable: true,
+            });
+        }
+    }
+
+    public toJSON(): { sandboxId: string; replica: number } {
+        return { sandboxId: this._sandboxId, replica: this._replica };
+    }
+
+    public toString(): string {
+        return `SandboxStream(sandboxId=${JSON.stringify(this._sandboxId)}, replica=${this._replica})`;
+    }
+
+    static {
+        createSandboxStreamInternalImpl = (
+            manager: SandboxSessionManager,
+            sandboxId: string,
+            replica = 0,
+        ): SandboxStream => new SandboxStream(manager, sandboxId, replica);
     }
 
     public get sandboxId(): string {
@@ -1103,7 +1284,7 @@ export class SandboxStream {
 
     public get fs(): SandboxFilesystem {
         if (!this._fs) {
-            this._fs = new SandboxFilesystem(this.manager, this._sandboxId, this._replica, async (argv) => {
+            this._fs = createSandboxFilesystem(this.manager, this._sandboxId, this._replica, async (argv) => {
                 const res = await this.exec(argv);
                 return { exitCode: res.exitCode, stderr: res.stderr };
             });
@@ -1146,6 +1327,10 @@ export class SandboxStream {
         let staleToken: string | undefined;
         let sharedStdinIterator: AsyncIterator<Uint8Array> | undefined;
         let pendingStdinNext: Promise<IteratorResult<Uint8Array>> | undefined;
+        let stdinReplayChunks: Uint8Array[] = [];
+        let stdinReplayBytes = 0;
+        let stdinReplayOverflow = false;
+        let stdinReplayEnded = false;
         try {
             for (let attempt = 0; attempt < 2; attempt++) {
                 const session = await this.manager.getSession(this._sandboxId, this._replica, {
@@ -1170,7 +1355,7 @@ export class SandboxStream {
                 let timedOut = false;
                 let clientTimedOut = false;
                 let receivedAnyFrame = false;
-                let stdinConsumed = false;
+                let headersConfirmed = attempt > 0;
                 let stdinError: unknown;
                 let callbackError: unknown;
 
@@ -1226,7 +1411,20 @@ export class SandboxStream {
                     }, clientDeadlineMs);
                 }
 
+                call.once("metadata", () => {
+                    headersConfirmed = true;
+                    stdinReplayChunks = [];
+                });
                 call.on("data", (frame: ExecServerFrame) => {
+                    headersConfirmed = true;
+                    stdinReplayChunks = [];
+                    if (frame.frame === "exitCode") {
+                        hasExitCode = true;
+                        if (timeoutTimer !== undefined) {
+                            clearTimeout(timeoutTimer);
+                            timeoutTimer = undefined;
+                        }
+                    }
                     incomingFrames.push(frame);
                     wakeReader();
                 });
@@ -1255,43 +1453,74 @@ export class SandboxStream {
                                 await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
                             }
                         } else if (stdinStream !== undefined) {
-                            if (!sharedStdinIterator) {
-                                sharedStdinIterator = stdinStream[Symbol.asyncIterator]();
-                            }
-                            while (!streamEnded) {
-                                const nextPromise = pendingStdinNext ?? sharedStdinIterator.next();
-                                pendingStdinNext = nextPromise;
-                                const raced = await Promise.race([
-                                    nextPromise.then((res) => ({ kind: "next" as const, res })),
-                                    streamEndedPromise.then(() => ({ kind: "ended" as const })),
-                                ]);
-                                if (raced.kind === "ended") {
-                                    // Stream ended while next() was pending; keep pendingStdinNext intact
-                                    // so an auth retry can consume its resolved value without dropping bytes.
-                                    return;
-                                }
-                                pendingStdinNext = undefined;
-                                if (raced.res.done) {
-                                    break;
-                                }
-                                if (streamEnded) {
-                                    pendingStdinNext = Promise.resolve(raced.res);
-                                    return;
-                                }
-                                const rawChunk = raced.res.value;
-                                stdinConsumed = true;
-                                if (rawChunk.length === 0) {
-                                    continue;
-                                }
-                                for (let offset = 0; offset < rawChunk.length; offset += STDIN_CHUNK_SIZE) {
+                            if (attempt > 0 && stdinReplayChunks.length > 0) {
+                                for (const replayChunk of stdinReplayChunks) {
                                     if (streamEnded) {
                                         return;
                                     }
-                                    const slice = rawChunk.subarray(
-                                        offset,
-                                        Math.min(offset + STDIN_CHUNK_SIZE, rawChunk.length),
-                                    );
-                                    await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
+                                    for (let offset = 0; offset < replayChunk.length; offset += STDIN_CHUNK_SIZE) {
+                                        if (streamEnded) {
+                                            return;
+                                        }
+                                        const slice = replayChunk.subarray(
+                                            offset,
+                                            Math.min(offset + STDIN_CHUNK_SIZE, replayChunk.length),
+                                        );
+                                        await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
+                                    }
+                                }
+                                stdinReplayChunks = [];
+                            }
+                            if (attempt === 0 || !stdinReplayEnded) {
+                                if (!sharedStdinIterator) {
+                                    sharedStdinIterator = stdinStream[Symbol.asyncIterator]();
+                                }
+                                while (!streamEnded) {
+                                    const nextPromise = pendingStdinNext ?? sharedStdinIterator.next();
+                                    pendingStdinNext = nextPromise;
+                                    const raced = await Promise.race([
+                                        nextPromise.then((res) => ({ kind: "next" as const, res })),
+                                        streamEndedPromise.then(() => ({ kind: "ended" as const })),
+                                    ]);
+                                    if (raced.kind === "ended") {
+                                        // Stream ended while next() was pending; keep pendingStdinNext intact
+                                        // so an auth retry can consume its resolved value without dropping bytes.
+                                        return;
+                                    }
+                                    pendingStdinNext = undefined;
+                                    if (raced.res.done) {
+                                        if (attempt === 0) {
+                                            stdinReplayEnded = true;
+                                        }
+                                        break;
+                                    }
+                                    if (streamEnded) {
+                                        pendingStdinNext = Promise.resolve(raced.res);
+                                        return;
+                                    }
+                                    const rawChunk = raced.res.value;
+                                    if (rawChunk.length === 0) {
+                                        continue;
+                                    }
+                                    if (attempt === 0 && !headersConfirmed && !stdinReplayOverflow) {
+                                        if (stdinReplayBytes + rawChunk.length <= MAX_AUTH_REPLAY_BYTES) {
+                                            stdinReplayChunks.push(rawChunk.slice());
+                                            stdinReplayBytes += rawChunk.length;
+                                        } else {
+                                            stdinReplayOverflow = true;
+                                            stdinReplayChunks = [];
+                                        }
+                                    }
+                                    for (let offset = 0; offset < rawChunk.length; offset += STDIN_CHUNK_SIZE) {
+                                        if (streamEnded) {
+                                            return;
+                                        }
+                                        const slice = rawChunk.subarray(
+                                            offset,
+                                            Math.min(offset + STDIN_CHUNK_SIZE, rawChunk.length),
+                                        );
+                                        await writeGrpcFrame(call, { frame: "stdin", stdin: slice });
+                                    }
                                 }
                             }
                         }
@@ -1388,13 +1617,17 @@ export class SandboxStream {
                     });
                 }
                 if (streamError !== undefined) {
+                    if (isGrpcAuthError(streamError)) {
+                        this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                    }
                     const canRetry =
                         attempt === 0 &&
                         isGrpcAuthError(streamError) &&
+                        !headersConfirmed &&
                         !receivedAnyFrame &&
-                        (stdinStream === undefined || !stdinConsumed);
+                        !stdinReplayOverflow;
                     if (canRetry) {
-                        this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                        await writerDone.catch(() => {});
                         staleToken = session.credentials.token;
                         shouldRetry = true;
                     } else if (hasExitCode && isGrpcDeadlineExceeded) {
@@ -1463,7 +1696,7 @@ export class SandboxStream {
                 ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
                 : undefined;
         const call = session.client.Exec(session.metadata, callOptions);
-        const tty = new TTYSession(call, {
+        const tty = createTtySessionImpl(call, {
             timeoutSeconds,
             onAuthError: (token) => {
                 this.manager.invalidate(this._sandboxId, this._replica, token);
@@ -1588,11 +1821,13 @@ export class SandboxStream {
                     }
                     if (ended) {
                         if (streamErr !== undefined) {
-                            if (attempt === 0 && !yieldedAny && isGrpcAuthError(streamErr)) {
+                            if (isGrpcAuthError(streamErr)) {
                                 this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
-                                staleToken = session.credentials.token;
-                                shouldRetry = true;
-                                break;
+                                if (attempt === 0 && !yieldedAny) {
+                                    staleToken = session.credentials.token;
+                                    shouldRetry = true;
+                                    break;
+                                }
                             }
                             if (options?.signal?.aborted) {
                                 return;
@@ -1622,11 +1857,11 @@ export class SandboxStream {
     }
 
     public async spawn(argv: string | readonly string[], options?: SpawnOptions): Promise<SandboxProcess> {
-        return SandboxProcess.start(this.manager, this._sandboxId, normalizeArgv(argv), this._replica, options);
+        return startSandboxProcess(this.manager, this._sandboxId, normalizeArgv(argv), this._replica, options);
     }
 
     public async portForward(remotePort: number, options?: PortForwardOptions): Promise<PortForward> {
-        const pf = new PortForward(this.manager, this._sandboxId, remotePort, this._replica, options);
+        const pf = createPortForwardImpl(this.manager, this._sandboxId, remotePort, this._replica, options);
         return pf.start();
     }
 
@@ -1644,8 +1879,9 @@ export class SandboxStream {
         if (!st.isFile() && !st.isDirectory()) {
             throw new Error(`${localPath} is not a file or a directory`);
         }
+        const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
         if (st.isFile()) {
-            assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`);
+            assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`, maxBytes);
         }
 
         const cleanRemote = validateRemotePath(remotePath);
@@ -1675,7 +1911,7 @@ export class SandboxStream {
                 return;
             }
             writerStarted = true;
-            const tarBytes = await packLocalPathToTar(src, decision.arcname, { deterministic: false });
+            const tarBytes = await packLocalPathToTar(src, decision.arcname, { deterministic: false, maxBytes });
             const wireBytes = decision.useGzip ? await gzipBuffer(tarBytes, 1) : tarBytes;
             for (let offset = 0; offset < wireBytes.length; offset += STDIN_CHUNK_SIZE) {
                 const slice = wireBytes.subarray(offset, Math.min(offset + STDIN_CHUNK_SIZE, wireBytes.length));
@@ -1806,10 +2042,12 @@ export class SandboxStream {
             base = norm.slice(slash + 1);
         }
 
+        const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
         const { destDir, targetName } = await resolveLocalCopyTarget(localPath, base);
         const stderr = new CopyStderrParser();
         const wireChunks: Uint8Array[] = [];
         let wireBytes = 0;
+        let sizeErr: SandboxStreamError | undefined;
 
         let result: ExecResult | undefined;
         let execErr: SandboxStreamError | undefined;
@@ -1819,15 +2057,27 @@ export class SandboxStream {
             result = await this.exec(["sh", "-c", downloadScript, "cp", parent, base], {
                 onStdout: (chunk) => {
                     if (chunk.length > 0) {
-                        wireChunks.push(chunk);
                         wireBytes += chunk.length;
+                        if (wireBytes > maxBytes) {
+                            const limitMiB = Math.round(maxBytes / (1024 * 1024));
+                            const actualMiB = (wireBytes / (1024 * 1024)).toFixed(1);
+                            sizeErr = new SandboxStreamError(
+                                "invalid_argument",
+                                `cpFrom ${remotePath} (${actualMiB} MiB) exceeds the ${limitMiB} MiB buffered transfer limit`,
+                                { size_bytes: wireBytes, max_bytes: maxBytes },
+                            );
+                            throw new CopyAbortedError();
+                        }
+                        wireChunks.push(chunk);
                     }
                 },
                 onStderr: (chunk) => stderr.write(chunk),
                 signal: options?.signal,
             });
         } catch (err) {
-            if (err instanceof SandboxStreamError) {
+            if (err instanceof CopyAbortedError) {
+                // Handled below via sizeErr
+            } else if (err instanceof SandboxStreamError) {
                 execErr = err;
             } else {
                 throw err;
@@ -1836,6 +2086,9 @@ export class SandboxStream {
 
         stderr.flush();
 
+        if (sizeErr) {
+            throw sizeErr;
+        }
         if (execErr) {
             if (wireBytes === 0 && !stderr.any) {
                 throw execErr;
@@ -1873,9 +2126,12 @@ export class SandboxStream {
         const rawWire = concatUint8Arrays(wireChunks);
         let tarBytes: Uint8Array;
         try {
-            const decoded = await maybeGunzipBuffer(rawWire);
+            const decoded = await maybeGunzipBuffer(rawWire, maxBytes);
             tarBytes = decoded.tarBytes;
         } catch (err) {
+            if (err instanceof SandboxStreamError) {
+                throw err;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             throw new SandboxStreamError("internal", `cpFrom ${remotePath} incomplete: corrupt gzip stream: ${msg}`);
         }
@@ -1899,11 +2155,27 @@ export class SandboxStream {
     }
 }
 
+export function createSandboxStreamInternal(
+    manager: SandboxSessionManager,
+    sandboxId: string,
+    replica = 0,
+): SandboxStream {
+    return createSandboxStreamInternalImpl(manager, sandboxId, replica);
+}
+
+Object.defineProperty(SandboxStream.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value(this: SandboxStream): string {
+        return this.toString();
+    },
+    enumerable: false,
+    configurable: true,
+});
+
 export function createSandboxStream(
     client: SandboxHttpClient,
     sandboxId: string,
     options?: { replica?: number; sessionManager?: SandboxSessionManager } & SandboxSessionManagerOptions,
 ): SandboxStream {
     const manager = options?.sessionManager ?? getSessionManagerForClient(client, options);
-    return new SandboxStream(manager, sandboxId, options?.replica ?? 0);
+    return createSandboxStreamInternalImpl(manager, sandboxId, options?.replica ?? 0);
 }
