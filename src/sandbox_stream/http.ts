@@ -272,9 +272,8 @@ export function mapFeatureUnavailableError(err: unknown, feature: string, domain
 }
 
 const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
-const UPLOAD_MAX_IN_FLIGHT_BYTES = 8 * 1024 * 1024;
+const UPLOAD_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 const UPLOAD_MIN_DRAIN_BYTES_PER_SEC = 64 * 1024;
-const UPLOAD_RESPONSE_BUDGET_UNIT_BYTES = 256 * 1024;
 
 const NATIVE_NODE_FETCH: typeof fetch | undefined =
     typeof process !== "undefined" &&
@@ -386,15 +385,17 @@ export async function fetchWithTimeout(
         rawBodyBytes.byteLength > UPLOAD_STREAM_CHUNK_BYTES &&
         typeof ReadableStream === "function"
     ) {
-        const inFlightBytes = Math.min(rawBodyBytes.byteLength, UPLOAD_MAX_IN_FLIGHT_BYTES);
-        const responseWaitMs =
-            timeoutMs !== undefined
-                ? timeoutMs +
-                  Math.min(
-                      Math.round((inFlightBytes / UPLOAD_MIN_DRAIN_BYTES_PER_SEC) * 1000),
-                      Math.round(timeoutMs * (inFlightBytes / UPLOAD_RESPONSE_BUDGET_UNIT_BYTES)),
-                  )
-                : undefined;
+        // Each pull() hands another chunk to undici / OS socket buffers (up to ~4 MiB in flight on
+        // Linux). Arm both mid-upload and response-wait timers with timeoutMs plus the time needed
+        // to drain the currently buffered bytes at UPLOAD_MIN_DRAIN_BYTES_PER_SEC so steady uploads
+        // are not cut while the kernel send buffer drains.
+        const computeUploadTimerMs = (sentBytes: number): number | undefined => {
+            if (timeoutMs === undefined) {
+                return undefined;
+            }
+            const inFlightBytes = Math.min(sentBytes, UPLOAD_MAX_IN_FLIGHT_BYTES);
+            return timeoutMs + Math.round((inFlightBytes / UPLOAD_MIN_DRAIN_BYTES_PER_SEC) * 1000);
+        };
         let offset = 0;
         const stream = new ReadableStream<Uint8Array>({
             pull(streamController) {
@@ -403,20 +404,16 @@ export async function fetchWithTimeout(
                     return;
                 }
                 if (offset >= rawBodyBytes.byteLength) {
-                    resetIdleTimer(responseWaitMs);
+                    resetIdleTimer(computeUploadTimerMs(offset));
                     streamController.close();
                     return;
                 }
                 const end = Math.min(offset + UPLOAD_STREAM_CHUNK_BYTES, rawBodyBytes.byteLength);
                 streamController.enqueue(rawBodyBytes.subarray(offset, end));
                 offset = end;
+                resetIdleTimer(computeUploadTimerMs(offset));
                 if (offset >= rawBodyBytes.byteLength) {
-                    // All chunks have been handed to undici / OS socket buffers; switch to a
-                    // response-wait budget scaled to the bytes still draining in flight.
-                    resetIdleTimer(responseWaitMs);
                     streamController.close();
-                } else {
-                    resetIdleTimer();
                 }
             },
         });

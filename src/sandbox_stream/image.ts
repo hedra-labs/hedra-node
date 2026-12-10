@@ -256,8 +256,9 @@ function checkLocalPath(localPath: string, what: string): string {
 }
 
 function extractBasename(filePath: string): string {
-    const trimmed = filePath.replace(/[\\/]+$/, "");
-    const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    const isWin = typeof process !== "undefined" && process.platform === "win32";
+    const trimmed = isWin ? filePath.replace(/[\\/]+$/, "") : filePath.replace(/\/+$/, "");
+    const idx = isWin ? Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) : trimmed.lastIndexOf("/");
     return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
@@ -741,20 +742,8 @@ function stagePlanForAddLocalFile(
     esc: "\\" | "`" = "\\",
 ): { stageArchivePath: string; copyLine: string } {
     const hasGlobSrc = DOCKER_COPY_SRC_GLOB_RE.test(basename);
-    let stageArchivePath: string;
-    let copySrc: string;
-    if (hasGlobSrc) {
-        if (remotePath.endsWith("/")) {
-            stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
-            copySrc = `${STAGING_ROOT}/f${stageIdx}/`;
-        } else {
-            stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/file`;
-            copySrc = stageArchivePath;
-        }
-    } else {
-        stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
-        copySrc = escapeDockerfileWordArg(stageArchivePath, esc);
-    }
+    const stageArchivePath = `${STAGING_ROOT}/f${stageIdx}/${basename}`;
+    const copySrc = hasGlobSrc ? `${STAGING_ROOT}/f${stageIdx}/` : escapeDockerfileWordArg(stageArchivePath, esc);
     const escapedDest = escapeDockerfileWordArg(remotePath, esc);
     return { stageArchivePath, copyLine: `COPY ${JSON.stringify([copySrc, escapedDest])}` };
 }
@@ -988,6 +977,11 @@ export class Image {
             throw new Error(`localPath ${JSON.stringify(localStr)} must name a file`);
         }
         checkText(basename, "localPath filename");
+        if (DOCKER_COPY_SRC_GLOB_RE.test(basename) && !remoteClean.endsWith("/")) {
+            throw new Error(
+                `addLocalFile: filename ${JSON.stringify(basename)} contains Dockerfile glob characters (*, ?, [, ], \\); pass a directory destination ending in '/' (for example ${JSON.stringify(`${remoteClean}/`)}) so the real filename is preserved`,
+            );
+        }
         return this.append({
             kind: "add_local_file",
             localPath: localStr,
@@ -1349,9 +1343,9 @@ export class Image {
                 }
 
                 if (deadlineMs !== null && Date.now() >= deadlineMs) {
-                    await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`).catch(
-                        () => {},
-                    );
+                    await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
+                        timeoutInSeconds: 5,
+                    }).catch(() => {});
                     throw new SandboxBuildError("timeout", `image build ${buildId} timed out after ${timeout}s`, {
                         buildId,
                     });
@@ -1370,9 +1364,9 @@ export class Image {
             }
         } catch (err) {
             if (options?.signal?.aborted) {
-                await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`).catch(
-                    () => {},
-                );
+                await apiRequest(client, "POST", `sandboxes/builds/${encodeURIComponent(buildId)}/cancel`, {
+                    timeoutInSeconds: 5,
+                }).catch(() => {});
             }
             throw err;
         }

@@ -214,15 +214,15 @@ export interface ExecOptions {
     stdin?: Uint8Array | string | AsyncIterable<Uint8Array>;
     onStdout?: OutputCallback;
     onStderr?: OutputCallback;
-    /** Working directory for the command. Requires server/broker support; older brokers ignore this field. */
+    /** Working directory for the command. Until the broker supports this field, the command runs in the default directory with no error. */
     workdir?: string;
-    /** Alias for `workdir`. Requires server/broker support; older brokers ignore this field. */
+    /** Alias for `workdir`. Until the broker supports this field, the command runs in the default directory with no error. */
     cwd?: string;
     timeoutSeconds?: number;
     timeout?: number;
-    /** Workspace secret names to inject into the command environment. Requires server/broker support; older brokers ignore this field. */
+    /** Workspace secret names to inject into the command environment. Until the broker supports this field, the command runs without these secrets with no error. */
     secretNames?: readonly string[];
-    /** Secrets to inject into the command environment. Named workspace secrets require server/broker support; older brokers ignore `secretNames`. */
+    /** Secrets to inject into the command environment. Until the broker supports `secretNames`, named workspace secrets are omitted with no error. */
     secrets?: readonly (Secret | string)[];
     signal?: AbortSignal;
 }
@@ -231,15 +231,15 @@ export interface ExecTtyOptions {
     env?: Record<string, string>;
     rows?: number;
     cols?: number;
-    /** Working directory for the TTY session. Requires server/broker support; older brokers ignore this field. */
+    /** Working directory for the TTY session. Until the broker supports this field, the session runs in the default directory with no error. */
     workdir?: string;
-    /** Alias for `workdir`. Requires server/broker support; older brokers ignore this field. */
+    /** Alias for `workdir`. Until the broker supports this field, the session runs in the default directory with no error. */
     cwd?: string;
     timeoutSeconds?: number;
     timeout?: number;
-    /** Workspace secret names to inject into the TTY environment. Requires server/broker support; older brokers ignore this field. */
+    /** Workspace secret names to inject into the TTY environment. Until the broker supports this field, the session runs without these secrets with no error. */
     secretNames?: readonly string[];
-    /** Secrets to inject into the TTY environment. Named workspace secrets require server/broker support; older brokers ignore `secretNames`. */
+    /** Secrets to inject into the TTY environment. Until the broker supports `secretNames`, named workspace secrets are omitted with no error. */
     secrets?: readonly (Secret | string)[];
 }
 
@@ -738,6 +738,10 @@ let createPortForwardImpl!: (
 
 /**
  * Local loopback TCP server forwarding connections to a sandbox port via `SessionService.PortForward`.
+ *
+ * Mid-stream broker failures abort the local TCP socket with RST (`resetAndDestroy`), and TCP
+ * keepalive is enabled on accepted sockets. Note that OS socket buffers on a slow reader may
+ * still deliver already-buffered partial bytes before the client observes the reset.
  */
 export class PortForward {
     private readonly manager: SandboxSessionManager;
@@ -832,6 +836,7 @@ export class PortForward {
                 socket.destroy();
                 return;
             }
+            socket.setKeepAlive(true, 15_000);
             this.activeSockets.add(socket);
             socket.on("error", () => {
                 // Reported through 'close'. Without a listener a reset during mint crashes Node.
@@ -911,29 +916,17 @@ export class PortForward {
 
                     await new Promise<void>((resolve, reject) => {
                         let settled = false;
-                        let callPaused = false;
-                        let callStatusReceived = false;
-                        let socketPausedForCall = false;
-                        let socketPausedForPendingCap = false;
-                        let pendingClientChunks: Uint8Array[] = [];
-                        let pendingClientBytes = 0;
-                        let pendingLocalEof = false;
-
                         const finish = (err?: unknown): void => {
                             if (settled) {
                                 return;
                             }
                             settled = true;
-                            pendingClientChunks = [];
-                            pendingClientBytes = 0;
-                            pendingLocalEof = false;
                             socket.pause();
                             socket.removeListener("data", onSocketData);
                             socket.removeListener("end", onSocketEnd);
                             socket.removeListener("error", onSocketErr);
                             socket.removeListener("close", onSocketClose);
                             call.removeListener("metadata", onCallMetadata);
-                            call.removeListener("status", onCallStatus);
                             call.removeListener("data", onCallData);
                             call.removeListener("error", onCallErr);
                             // The call can still end in an error after this (our cancel, a late status):
@@ -951,66 +944,6 @@ export class PortForward {
                             headersConfirmed = true;
                             attempt0Chunks = [];
                         };
-                        const onCallStatus = (): void => {
-                            callStatusReceived = true;
-                        };
-
-                        const flushPendingClient = (): void => {
-                            if (settled || callPaused || callStatusReceived || socketPausedForCall) {
-                                return;
-                            }
-                            while (pendingClientChunks.length > 0) {
-                                if (settled || callPaused || callStatusReceived) {
-                                    return;
-                                }
-                                const next = pendingClientChunks.shift() as Uint8Array;
-                                pendingClientBytes -= next.byteLength;
-                                let ok = true;
-                                try {
-                                    ok = call.write({
-                                        frame: "data",
-                                        data: next,
-                                    });
-                                } catch {
-                                    return;
-                                }
-                                if (!ok) {
-                                    socketPausedForCall = true;
-                                    socket.pause();
-                                    call.once("drain", () => {
-                                        socketPausedForCall = false;
-                                        if (!settled && !socket.destroyed) {
-                                            flushPendingClient();
-                                            if (
-                                                !settled &&
-                                                !socket.destroyed &&
-                                                !socketPausedForCall &&
-                                                !socketPausedForPendingCap &&
-                                                !localEnded
-                                            ) {
-                                                socket.resume();
-                                            }
-                                        }
-                                    });
-                                    return;
-                                }
-                            }
-                            if (socketPausedForPendingCap) {
-                                socketPausedForPendingCap = false;
-                                if (!settled && !socket.destroyed && !socketPausedForCall && !localEnded) {
-                                    socket.resume();
-                                }
-                            }
-                            if (pendingLocalEof) {
-                                pendingLocalEof = false;
-                                try {
-                                    call.write({ frame: "eof", eof: true });
-                                    call.end();
-                                } catch {
-                                    // ignore
-                                }
-                            }
-                        };
 
                         const onSocketData = (chunk: Buffer): void => {
                             const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -1023,22 +956,6 @@ export class PortForward {
                                     attempt0Chunks = [];
                                 }
                             }
-                            if (callStatusReceived) {
-                                return;
-                            }
-                            if (callPaused || pendingClientChunks.length > 0 || socketPausedForCall) {
-                                // Hold client bytes while the gRPC call is paused for socket backpressure:
-                                // unpushed server trailers may have already half-closed the HTTP/2 stream,
-                                // and calling call.write() now would turn a clean OK into INTERNAL and drop
-                                // the unpushed download tail.
-                                pendingClientChunks.push(bytes.slice());
-                                pendingClientBytes += bytes.byteLength;
-                                if (pendingClientBytes >= 64 * 1024 && !socketPausedForPendingCap) {
-                                    socketPausedForPendingCap = true;
-                                    socket.pause();
-                                }
-                                return;
-                            }
                             let ok = true;
                             try {
                                 ok = call.write({
@@ -1049,21 +966,10 @@ export class PortForward {
                                 return;
                             }
                             if (!ok) {
-                                socketPausedForCall = true;
                                 socket.pause();
                                 call.once("drain", () => {
-                                    socketPausedForCall = false;
-                                    if (!settled && !socket.destroyed) {
-                                        flushPendingClient();
-                                        if (
-                                            !settled &&
-                                            !socket.destroyed &&
-                                            !socketPausedForCall &&
-                                            !socketPausedForPendingCap &&
-                                            !localEnded
-                                        ) {
-                                            socket.resume();
-                                        }
+                                    if (!settled && !socket.destroyed && !localEnded) {
+                                        socket.resume();
                                     }
                                 });
                             }
@@ -1073,17 +979,11 @@ export class PortForward {
                             if (attempt === 0 && !headersConfirmed) {
                                 attempt0LocalEnded = true;
                             }
-                            if (!callStatusReceived) {
-                                if (callPaused || pendingClientChunks.length > 0 || socketPausedForCall) {
-                                    pendingLocalEof = true;
-                                } else {
-                                    try {
-                                        call.write({ frame: "eof", eof: true });
-                                        call.end();
-                                    } catch {
-                                        // ignore
-                                    }
-                                }
+                            try {
+                                call.write({ frame: "eof", eof: true });
+                                call.end();
+                            } catch {
+                                // ignore
                             }
                             if (remoteEnded) {
                                 finish();
@@ -1113,14 +1013,11 @@ export class PortForward {
                                 remoteTransferred = true;
                                 if (!socket.destroyed) {
                                     const ok = socket.write(frame.data);
-                                    if (!ok && !callPaused) {
-                                        callPaused = true;
+                                    if (!ok) {
                                         call.pause();
                                         socket.once("drain", () => {
-                                            callPaused = false;
                                             if (!settled) {
                                                 call.resume();
-                                                setImmediate(flushPendingClient);
                                             }
                                         });
                                     }
@@ -1160,7 +1057,6 @@ export class PortForward {
                         };
 
                         call.once("metadata", onCallMetadata);
-                        call.once("status", onCallStatus);
                         call.on("data", onCallData);
                         call.on("error", onCallErr);
                         call.on("end", onCallEnd);
@@ -1215,9 +1111,10 @@ export class PortForward {
                 } else {
                     // Drain and discard until the client closes: closing with unread input makes
                     // Linux reset the connection and drop the tail we just wrote.
-                    socket.on("data", () => {});
-                    socket.resume();
+                    // Re-arm the 30s fallback on every client chunk after 'finish' so slow readers
+                    // sending acks while draining kernel buffers are not cut prematurely.
                     let fallback: ReturnType<typeof setTimeout> | undefined;
+                    let finishSeen = socket.writableFinished;
                     const clearFallback = (): void => {
                         if (fallback !== undefined) {
                             clearTimeout(fallback);
@@ -1225,9 +1122,11 @@ export class PortForward {
                         }
                     };
                     const armFallback = (): void => {
-                        if (socket.destroyed || socket.readableEnded || fallback !== undefined) {
+                        finishSeen = true;
+                        if (socket.destroyed || socket.readableEnded) {
                             return;
                         }
+                        clearFallback();
                         fallback = setTimeout(() => {
                             fallback = undefined;
                             if (!socket.destroyed) {
@@ -1236,6 +1135,12 @@ export class PortForward {
                         }, 30_000);
                         fallback.unref?.();
                     };
+                    socket.on("data", () => {
+                        if (finishSeen) {
+                            armFallback();
+                        }
+                    });
+                    socket.resume();
                     const destroyWhenFlushed = (): void => {
                         clearFallback();
                         if (socket.destroyed) {
@@ -1637,7 +1542,10 @@ export class SandboxStream {
                                     const nextPromise = pendingStdinNext ?? sharedStdinIterator.next();
                                     pendingStdinNext = nextPromise;
                                     const raced = await Promise.race([
-                                        nextPromise.then((res) => ({ kind: "next" as const, res })),
+                                        nextPromise.then(
+                                            (res) => ({ kind: "next" as const, res }),
+                                            (err) => ({ kind: "error" as const, err }),
+                                        ),
                                         streamEndedPromise.then(() => ({ kind: "ended" as const })),
                                     ]);
                                     if (raced.kind === "ended") {
@@ -1646,6 +1554,17 @@ export class SandboxStream {
                                         return;
                                     }
                                     pendingStdinNext = undefined;
+                                    if (raced.kind === "error") {
+                                        if (!streamEnded) {
+                                            stdinError = raced.err;
+                                            try {
+                                                call.cancel();
+                                            } catch {
+                                                // ignore
+                                            }
+                                        }
+                                        return;
+                                    }
                                     if (raced.res.done) {
                                         if (attempt === 0) {
                                             stdinReplayEnded = true;

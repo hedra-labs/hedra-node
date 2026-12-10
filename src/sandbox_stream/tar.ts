@@ -426,18 +426,24 @@ export async function gzipBufferDeterministic(data: Uint8Array, level = 1): Prom
     return gz;
 }
 
+export function resolveGunzipMaxOutputLength(maxOutputLength: number, maxBufferLength: number): number {
+    return Number.isFinite(maxOutputLength) && maxOutputLength >= 1
+        ? Math.min(Math.floor(maxOutputLength), maxBufferLength)
+        : maxBufferLength;
+}
+
 export async function maybeGunzipBuffer(
     data: Uint8Array,
     maxOutputLength: number = MAX_BUFFERED_COPY_BYTES,
+    maxBufferLengthOverride?: number,
 ): Promise<{ tarBytes: Uint8Array; wasGzipped: boolean }> {
     if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
         const zlib = await import("zlib");
-        const gunzipMaxOutputLength =
-            Number.isFinite(maxOutputLength) && maxOutputLength >= 1
-                ? Math.min(Math.floor(maxOutputLength), 2 ** 32)
-                : 2 ** 32;
+        const bufferMod = await import("buffer");
+        const maxBufferLength = maxBufferLengthOverride ?? bufferMod?.constants?.MAX_LENGTH ?? 2 ** 32;
+        const appliedLimit = resolveGunzipMaxOutputLength(maxOutputLength, maxBufferLength);
         try {
-            const inflated = zlib.gunzipSync(data, { maxOutputLength: gunzipMaxOutputLength });
+            const inflated = zlib.gunzipSync(data, { maxOutputLength: appliedLimit });
             const tarBytes = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
             assertWithinBufferedCopyLimit(tarBytes.length, "decompressed download", maxOutputLength);
             return {
@@ -447,11 +453,11 @@ export async function maybeGunzipBuffer(
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code === "ERR_BUFFER_TOO_LARGE") {
-                const limitMiB = Math.round(maxOutputLength / (1024 * 1024));
+                const limitMiB = Math.round(appliedLimit / (1024 * 1024));
                 throw new SandboxStreamError(
                     "invalid_argument",
                     `decompressed download exceeds the ${limitMiB} MiB buffered transfer limit`,
-                    { max_bytes: maxOutputLength },
+                    { max_bytes: appliedLimit },
                 );
             }
             throw err;

@@ -214,15 +214,15 @@ export class ProcessStream implements AsyncIterable<Uint8Array> {
 
 export interface SpawnOptions {
     env?: Record<string, string>;
-    /** Working directory for the spawned process. Requires server/broker support; older brokers ignore this field. */
+    /** Working directory for the spawned process. Until the broker supports this field, the process runs in the default directory with no error. */
     workdir?: string;
-    /** Alias for `workdir`. Requires server/broker support; older brokers ignore this field. */
+    /** Alias for `workdir`. Until the broker supports this field, the process runs in the default directory with no error. */
     cwd?: string;
     timeoutSeconds?: number;
     timeout?: number;
-    /** Workspace secret names to inject into the process environment. Requires server/broker support; older brokers ignore this field. */
+    /** Workspace secret names to inject into the process environment. Until the broker supports this field, the process runs without these secrets with no error. */
     secretNames?: readonly string[];
-    /** Secrets to inject into the process environment. Named workspace secrets require server/broker support; older brokers ignore `secretNames`. */
+    /** Secrets to inject into the process environment. Until the broker supports `secretNames`, named workspace secrets are omitted with no error. */
     secrets?: readonly (Secret | string)[];
 }
 

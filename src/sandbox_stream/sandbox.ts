@@ -72,6 +72,24 @@ const TRANSIENT_PROBE_ERROR_CODES = new Set<string>([
 ]);
 
 const MAX_WAIT_SECONDS = 30;
+const MIN_IDLE_TIMEOUT_SECONDS = 120;
+const MAX_IDLE_TIMEOUT_SECONDS = 31_536_000;
+
+function validateIdleTimeoutSeconds(value: number | null): void {
+    if (value === null) {
+        return;
+    }
+    if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < MIN_IDLE_TIMEOUT_SECONDS ||
+        value > MAX_IDLE_TIMEOUT_SECONDS
+    ) {
+        throw new Error(
+            `idleTimeout must be an integer between ${MIN_IDLE_TIMEOUT_SECONDS} and ${MAX_IDLE_TIMEOUT_SECONDS}, or null (got ${String(value)})`,
+        );
+    }
+}
 
 const BLOB_PULL_SCRIPT =
     'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n' +
@@ -790,9 +808,16 @@ export class Sandbox {
         }
 
         const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
-        const defaultName = `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`;
+        let resolvedName = options.name;
+        if (resolvedName === undefined) {
+            try {
+                resolvedName = `sb-${(await sha256Hex(new TextEncoder().encode(idempotencyKey))).slice(0, 12)}`;
+            } catch {
+                resolvedName = `sb-${generateIdempotencyKey().replace(/-/g, "").slice(0, 12)}`;
+            }
+        }
         const payload: Record<string, unknown> = {
-            name: options.name ?? defaultName,
+            name: resolvedName,
         };
 
         if (options.gpu !== undefined) {
@@ -896,8 +921,11 @@ export class Sandbox {
             if (effectiveIdle) {
                 payload.stop_after_inactive_seconds = DEFAULT_STOP_AFTER_INACTIVE_SECONDS;
             }
-        } else if (effectiveIdleTimeout !== null) {
-            payload.stop_after_inactive_seconds = effectiveIdleTimeout;
+        } else {
+            validateIdleTimeoutSeconds(effectiveIdleTimeout);
+            if (effectiveIdleTimeout !== null) {
+                payload.stop_after_inactive_seconds = effectiveIdleTimeout;
+            }
         }
         if (egressPayload !== undefined) {
             payload.egress = egressPayload;
@@ -1027,7 +1055,7 @@ export class Sandbox {
                     });
                 }
             } catch (err) {
-                await sandbox.terminate().catch(() => {});
+                await sandbox.terminate({ timeout: 5 }).catch(() => {});
                 throw err;
             }
         }
@@ -1153,6 +1181,30 @@ export class Sandbox {
                 options?.stopAfterInactiveSeconds !== undefined
                     ? options.stopAfterInactiveSeconds
                     : options?.idleTimeout;
+            if (callerIdleTimeout !== undefined) {
+                validateIdleTimeoutSeconds(callerIdleTimeout);
+            }
+            let patchedData: Record<string, unknown> | undefined;
+            if (callerIdleTimeout !== undefined) {
+                // PATCH before resume so invalid values, unsupported servers, or transient
+                // failures never leave the sandbox running and billing without a handle.
+                try {
+                    const { data: rawPatch } = await apiRequest(
+                        client,
+                        "PATCH",
+                        `sandboxes/${encodeURIComponent(nativeSandboxId)}`,
+                        {
+                            json: { stop_after_inactive_seconds: callerIdleTimeout },
+                            abortSignal: options?.signal,
+                        },
+                    );
+                    if (typeof rawPatch === "object" && rawPatch !== null && !Array.isArray(rawPatch)) {
+                        patchedData = rawPatch as Record<string, unknown>;
+                    }
+                } catch (err) {
+                    mapFeatureUnavailableError(err, "sandbox idle timeout updates", ["sandbox"]);
+                }
+            }
             let data: unknown;
             try {
                 const res = await apiRequest(
@@ -1169,11 +1221,12 @@ export class Sandbox {
                 typeof data === "object" && data !== null && !Array.isArray(data)
                     ? {
                           ...(target instanceof Sandbox ? target._data : {}),
+                          ...(patchedData ?? {}),
                           ...(data as Record<string, unknown>),
                       }
                     : target instanceof Sandbox
-                      ? { ...target._data, id: nativeSandboxId }
-                      : { id: nativeSandboxId };
+                      ? { ...target._data, ...(patchedData ?? {}), id: nativeSandboxId }
+                      : { ...(patchedData ?? {}), id: nativeSandboxId };
             if (typeof resumedData.id !== "string" || !resumedData.id) {
                 resumedData.id = nativeSandboxId;
             }
@@ -1187,18 +1240,6 @@ export class Sandbox {
                     (target instanceof Sandbox ? target._sessionManagerOpts?.rootCertificates : undefined),
             });
             if (callerIdleTimeout !== undefined) {
-                const { data: patchedData } = await apiRequest(
-                    client,
-                    "PATCH",
-                    `sandboxes/${encodeURIComponent(sandbox.id)}`,
-                    {
-                        json: { stop_after_inactive_seconds: callerIdleTimeout },
-                        abortSignal: options?.signal,
-                    },
-                );
-                if (typeof patchedData === "object" && patchedData !== null && !Array.isArray(patchedData)) {
-                    sandbox._data = { ...sandbox._data, ...(patchedData as Record<string, unknown>) };
-                }
                 sandbox._explicitIdleTimeout = callerIdleTimeout;
             } else if (target instanceof Sandbox && target._explicitIdleTimeout !== undefined) {
                 sandbox._explicitIdleTimeout = target._explicitIdleTimeout;
@@ -1831,6 +1872,7 @@ export class Sandbox {
                       : patch.ttlEndsAt;
         }
         if (patch.stopAfterInactiveSeconds !== undefined) {
+            validateIdleTimeoutSeconds(patch.stopAfterInactiveSeconds);
             body.stop_after_inactive_seconds = patch.stopAfterInactiveSeconds;
         }
         if (patch.labels !== undefined) {
@@ -1915,6 +1957,7 @@ export class Sandbox {
                     this._client,
                     "POST",
                     `sandboxes/${encodeURIComponent(this.id)}/stop`,
+                    { timeoutInSeconds: Math.min(timeout, 60) },
                 );
                 this._data = asRecord(data);
                 break;

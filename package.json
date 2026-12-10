@@ -157,6 +157,7 @@
         "webpack": "^5.105.4"
     },
     "browser": {
+        "buffer": false,
         "fs": false,
         "fs/promises": false,
         "os": false,
