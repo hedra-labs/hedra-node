@@ -101,8 +101,8 @@ Instead of polling you can follow the job over server-sent events; see [Streamin
 ## Authentication
 
 The client authenticates with `Authorization: Bearer <api key>`; an API key is the
-`<key_id>:<secret>` credential from the Hedra console. The API key can also be provided via the
-`HEDRA_API_KEY` environment variable, in which case `apiKey` may be omitted:
+`<key_id>:<secret>` credential from the Hedra developer console. The API key can also be
+provided via the `HEDRA_API_KEY` environment variable, in which case `apiKey` may be omitted:
 
 ```typescript
 import { HedraClient } from "@hedra/sdk";
@@ -113,6 +113,8 @@ const client = new HedraClient();
 
 Ephemeral tokens minted with `client.tokens.create(...)` are valid Bearer credentials until they
 expire; pass the returned `token` as `apiKey` to authenticate with one.
+With such a token, `client.keys`, `client.tokens`, `client.logDrains` and every `client.webhooks`
+method except `getPublicKey()` throw `UnauthorizedError`; call them with an API key.
 To take over header construction entirely, pass `auth` — either `false` to send no credentials,
 or a function returning the headers to attach:
 
