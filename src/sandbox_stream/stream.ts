@@ -1391,8 +1391,11 @@ export class SandboxStream {
 
     public get fs(): SandboxFilesystem {
         if (!this._fs) {
-            this._fs = createSandboxFilesystem(this.manager, this._sandboxId, this._replica, async (argv) => {
-                const res = await this.exec(argv);
+            this._fs = createSandboxFilesystem(this.manager, this._sandboxId, this._replica, async (argv, options) => {
+                const res = await this.exec(argv, {
+                    signal: options?.signal,
+                    timeoutSeconds: options?.timeoutSeconds,
+                });
                 return { exitCode: res.exitCode, stderr: res.stderr };
             });
         }

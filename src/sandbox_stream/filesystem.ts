@@ -120,37 +120,96 @@ function checkAbsPath(path: string): string {
     return path;
 }
 
-export interface FsListOptions {
+export interface FsCallOptions {
+    timeoutSeconds?: number;
+    signal?: AbortSignal;
+}
+
+export interface FsStatOptions extends FsCallOptions {}
+
+export interface FsListOptions extends FsCallOptions {
     recursive?: boolean;
     maxEntries?: number;
 }
 
-export interface FsReadOptions {
+export interface FsReadOptions extends FsCallOptions {
     offset?: number;
     length?: number;
 }
 
-export interface FsWriteOptions {
+export interface FsWriteOptions extends FsCallOptions {
     createParents?: boolean;
     mode?: number;
     append?: boolean;
     atomic?: boolean;
 }
 
-export interface FsMkdirOptions {
+export interface FsMkdirOptions extends FsCallOptions {
     createParents?: boolean;
     mode?: number;
 }
 
-export interface FsRemoveOptions {
+export interface FsRemoveOptions extends FsCallOptions {
     recursive?: boolean;
 }
+
+export interface FsRenameOptions extends FsCallOptions {}
 
 export interface FsWatchOptions {
     recursive?: boolean;
     filter?: readonly string[];
     timeoutSeconds?: number;
     signal?: AbortSignal;
+}
+
+function resolveFsDeadlineMs(options?: FsCallOptions): number | undefined {
+    const timeoutSeconds = options?.timeoutSeconds;
+    if (timeoutSeconds === undefined) {
+        return undefined;
+    }
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+        throw new Error("timeoutSeconds must be a positive number");
+    }
+    return Date.now() + timeoutSeconds * 1000;
+}
+
+function makeGrpcCallOptions(deadlineMs: number | undefined): { deadline: Date } | undefined {
+    if (deadlineMs === undefined) {
+        return undefined;
+    }
+    if (Date.now() >= deadlineMs) {
+        throw new SandboxStreamError("timeout", "filesystem operation timed out");
+    }
+    return { deadline: new Date(deadlineMs) };
+}
+
+function attachFsCallLifecycle(
+    call: { cancel(): void },
+    manager: SandboxSessionManager,
+    generation: number | undefined,
+    signal: AbortSignal | undefined,
+): () => void {
+    const untrack = typeof manager.trackCall === "function" ? manager.trackCall(call, generation) : () => {};
+    const onAbort = (): void => {
+        try {
+            call.cancel();
+        } catch {
+            // ignore
+        }
+    };
+    if (signal) {
+        if (signal.aborted) {
+            onAbort();
+        } else {
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+    }
+    return () => {
+        if (signal) {
+            signal.removeEventListener("abort", onAbort);
+        }
+        untrack();
+    };
 }
 
 export interface FileOpenOptions {
@@ -317,7 +376,10 @@ export class SandboxFile {
     }
 }
 
-export type ExecFallbackFn = (argv: readonly string[]) => Promise<{ exitCode: number; stderr: Uint8Array }>;
+export type ExecFallbackFn = (
+    argv: readonly string[],
+    options?: FsCallOptions,
+) => Promise<{ exitCode: number; stderr: Uint8Array }>;
 
 let createSandboxFilesystemImpl!: (
     manager: SandboxSessionManager,
@@ -367,27 +429,43 @@ export class SandboxFilesystem {
         ): SandboxFilesystem => new SandboxFilesystem(manager, sandboxId, replica, execFallback);
     }
 
-    public async stat(path: string): Promise<FileInfo> {
+    public async stat(path: string, options?: FsStatOptions): Promise<FileInfo> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const req: FsStatRequest = { path: clean };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem stat aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             try {
                 const resp = await new Promise<FsStatResponse>((resolve, reject) => {
-                    session.client.FsStat(req, session.metadata, (err, res) => {
+                    let cleanup: (() => void) | undefined;
+                    const cb = (err: unknown, res?: FsStatResponse): void => {
+                        cleanup?.();
                         if (err) {
                             reject(err);
                         } else {
                             resolve(res ?? {});
                         }
-                    });
+                    };
+                    const call = callOpts
+                        ? session.client.FsStat(req, session.metadata, callOpts, cb)
+                        : session.client.FsStat(req, session.metadata, cb);
+                    cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                 });
                 return fileInfoFromProto(resp.info);
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem stat aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0) {
@@ -401,9 +479,9 @@ export class SandboxFilesystem {
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
     }
 
-    public async exists(path: string): Promise<boolean> {
+    public async exists(path: string, options?: FsStatOptions): Promise<boolean> {
         try {
-            await this.stat(path);
+            await this.stat(path, options);
             return true;
         } catch (err) {
             if (err instanceof SandboxStreamError && err.code === "not_found") {
@@ -415,6 +493,8 @@ export class SandboxFilesystem {
 
     public async list(path: string, options?: FsListOptions): Promise<FileInfo[]> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const maxEntries = options?.maxEntries ?? 0;
         if (maxEntries < 0) {
             throw new Error("maxEntries must be >= 0");
@@ -426,24 +506,41 @@ export class SandboxFilesystem {
         };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem list aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             const entries: FileInfo[] = [];
             try {
                 await new Promise<void>((resolve, reject) => {
-                    const call = session.client.FsList(req, session.metadata);
+                    const call = callOpts
+                        ? session.client.FsList(req, session.metadata, callOpts)
+                        : session.client.FsList(req, session.metadata);
+                    const cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                     call.on("data", (chunk: FsListChunk) => {
                         for (const entry of chunk.entries) {
                             entries.push(fileInfoFromProto(entry));
                         }
                     });
-                    call.on("error", reject);
-                    call.on("end", resolve);
+                    call.on("error", (err: unknown) => {
+                        cleanup();
+                        reject(err);
+                    });
+                    call.on("end", () => {
+                        cleanup();
+                        resolve();
+                    });
                 });
                 return entries;
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem list aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0 && entries.length === 0) {
@@ -463,6 +560,8 @@ export class SandboxFilesystem {
 
     public async read(path: string, options?: FsReadOptions): Promise<Uint8Array> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const offset = options?.offset ?? 0;
         const length = options?.length ?? 0;
         if (offset < 0 || length < 0) {
@@ -471,24 +570,41 @@ export class SandboxFilesystem {
         const req: FsReadRequest = { path: clean, offset, length };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem read aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             const chunks: Uint8Array[] = [];
             try {
                 await new Promise<void>((resolve, reject) => {
-                    const call = session.client.FsRead(req, session.metadata);
+                    const call = callOpts
+                        ? session.client.FsRead(req, session.metadata, callOpts)
+                        : session.client.FsRead(req, session.metadata);
+                    const cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                     call.on("data", (chunk: FsReadChunk) => {
                         if (chunk.data.length > 0) {
                             chunks.push(chunk.data);
                         }
                     });
-                    call.on("error", reject);
-                    call.on("end", resolve);
+                    call.on("error", (err: unknown) => {
+                        cleanup();
+                        reject(err);
+                    });
+                    call.on("end", () => {
+                        cleanup();
+                        resolve();
+                    });
                 });
                 return concatUint8Arrays(chunks);
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem read aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0 && chunks.length === 0) {
@@ -506,13 +622,15 @@ export class SandboxFilesystem {
         return this.read(path, options);
     }
 
-    public async readText(path: string): Promise<string> {
-        const raw = await this.read(path);
+    public async readText(path: string, options?: FsReadOptions): Promise<string> {
+        const raw = await this.read(path, options);
         return textDecoder.decode(raw);
     }
 
     public async write(path: string, data: Uint8Array | string, options?: FsWriteOptions): Promise<FileInfo> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const raw = typeof data === "string" ? textEncoder.encode(data) : data;
         const header: FsWriteHeader = {
             path: clean,
@@ -524,38 +642,61 @@ export class SandboxFilesystem {
 
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem write aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             try {
                 const resp = await new Promise<FsWriteResponse>((resolve, reject) => {
                     let settled = false;
+                    let cleanup: (() => void) | undefined;
                     const done = (fn: () => void): void => {
                         if (!settled) {
                             settled = true;
+                            cleanup?.();
                             fn();
                         }
                     };
-                    const call = session.client.FsWrite(session.metadata, (err, res) => {
+                    const cb = (err: unknown, res?: FsWriteResponse): void => {
                         if (err) {
                             done(() => reject(err));
                         } else {
                             done(() => resolve(res ?? { bytesWritten: raw.length }));
                         }
-                    });
+                    };
+                    const call = callOpts
+                        ? session.client.FsWrite(session.metadata, callOpts, cb)
+                        : session.client.FsWrite(session.metadata, cb);
+                    cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                     call.on("error", (err) => {
                         done(() => reject(err));
                     });
                     (async () => {
                         try {
+                            if (settled || signal?.aborted) {
+                                return;
+                            }
                             const headerFrame: FsWriteChunk = { frame: "header", header };
                             await writeGrpcFrame(call, headerFrame);
                             for (let offset = 0; offset < raw.length; offset += FS_WRITE_CHUNK_SIZE) {
+                                if (settled || signal?.aborted) {
+                                    return;
+                                }
                                 const slice = raw.subarray(offset, Math.min(offset + FS_WRITE_CHUNK_SIZE, raw.length));
                                 await writeGrpcFrame(call, { frame: "data", data: slice });
                             }
+                            if (settled || signal?.aborted) {
+                                return;
+                            }
                             await writeGrpcFrame(call, { frame: "finish", finish: true });
+                            if (settled || signal?.aborted) {
+                                return;
+                            }
                             call.end();
                         } catch (err) {
                             try {
@@ -583,6 +724,9 @@ export class SandboxFilesystem {
                     isSymlink: false,
                 };
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem write aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0) {
@@ -606,6 +750,8 @@ export class SandboxFilesystem {
 
     public async mkdir(path: string, options?: FsMkdirOptions): Promise<FileInfo> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const req: FsMkdirRequest = {
             path: clean,
             createParents: options?.createParents ?? true,
@@ -613,22 +759,36 @@ export class SandboxFilesystem {
         };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem mkdir aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             try {
                 const resp = await new Promise<FsMkdirResponse>((resolve, reject) => {
-                    session.client.FsMkdir(req, session.metadata, (err, res) => {
+                    let cleanup: (() => void) | undefined;
+                    const cb = (err: unknown, res?: FsMkdirResponse): void => {
+                        cleanup?.();
                         if (err) {
                             reject(err);
                         } else {
                             resolve(res ?? {});
                         }
-                    });
+                    };
+                    const call = callOpts
+                        ? session.client.FsMkdir(req, session.metadata, callOpts, cb)
+                        : session.client.FsMkdir(req, session.metadata, cb);
+                    cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                 });
                 return fileInfoFromProto(resp.info);
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem mkdir aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0) {
@@ -644,28 +804,44 @@ export class SandboxFilesystem {
 
     public async remove(path: string, options?: FsRemoveOptions): Promise<void> {
         const clean = checkAbsPath(path);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const req: FsRemoveRequest = {
             path: clean,
             recursive: options?.recursive ?? false,
         };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem remove aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             try {
                 await new Promise<void>((resolve, reject) => {
-                    session.client.FsRemove(req, session.metadata, (err) => {
+                    let cleanup: (() => void) | undefined;
+                    const cb = (err: unknown): void => {
+                        cleanup?.();
                         if (err) {
                             reject(err);
                         } else {
                             resolve();
                         }
-                    });
+                    };
+                    const call = callOpts
+                        ? session.client.FsRemove(req, session.metadata, callOpts, cb)
+                        : session.client.FsRemove(req, session.metadata, cb);
+                    cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                 });
                 return;
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem remove aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0) {
@@ -679,28 +855,44 @@ export class SandboxFilesystem {
         throw new SandboxStreamError("unauthenticated", "authentication failed after session refresh");
     }
 
-    public async rename(oldPath: string, newPath: string): Promise<FileInfo | undefined> {
+    public async rename(oldPath: string, newPath: string, options?: FsRenameOptions): Promise<FileInfo | undefined> {
         const cleanOld = checkAbsPath(oldPath);
         const cleanNew = checkAbsPath(newPath);
+        const signal = options?.signal;
+        const deadlineMs = resolveFsDeadlineMs(options);
         const req: FsRenameRequest = { oldPath: cleanOld, newPath: cleanNew };
         let staleToken: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "filesystem rename aborted");
+            }
+            const callOpts = makeGrpcCallOptions(deadlineMs);
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal,
             });
             try {
                 const resp = await new Promise<FsRenameResponse>((resolve, reject) => {
-                    session.client.FsRename(req, session.metadata, (err, res) => {
+                    let cleanup: (() => void) | undefined;
+                    const cb = (err: unknown, res?: FsRenameResponse): void => {
+                        cleanup?.();
                         if (err) {
                             reject(err);
                         } else {
                             resolve(res ?? {});
                         }
-                    });
+                    };
+                    const call = callOpts
+                        ? session.client.FsRename(req, session.metadata, callOpts, cb)
+                        : session.client.FsRename(req, session.metadata, cb);
+                    cleanup = attachFsCallLifecycle(call, this.manager, session.generation, signal);
                 });
                 return resp.info ? fileInfoFromProto(resp.info) : undefined;
             } catch (err) {
+                if (signal?.aborted) {
+                    throw new SandboxStreamError("cancelled", "filesystem rename aborted");
+                }
                 if (isGrpcAuthError(err)) {
                     this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     if (attempt === 0) {
@@ -709,14 +901,21 @@ export class SandboxFilesystem {
                     }
                 }
                 if (isGrpcUnimplementedError(err) && this.execFallback) {
-                    const existingTarget = await this.stat(cleanNew).catch(() => undefined);
-                    if (existingTarget?.isDir) {
+                    const remainingSeconds =
+                        deadlineMs !== undefined ? Math.max(0.001, (deadlineMs - Date.now()) / 1000) : undefined;
+                    const res = await this.execFallback(
+                        ["sh", "-c", 'if [ -d "$2" ]; then exit 3; fi; exec mv -- "$1" "$2"', "_", cleanOld, cleanNew],
+                        {
+                            signal,
+                            timeoutSeconds: remainingSeconds,
+                        },
+                    );
+                    if (res.exitCode === 3) {
                         throw new SandboxStreamError(
                             "failed_precondition",
                             `cannot rename ${cleanOld} onto existing directory ${cleanNew}`,
                         );
                     }
-                    const res = await this.execFallback(["mv", "--", cleanOld, cleanNew]);
                     if (res.exitCode !== 0) {
                         const detail = textDecoder.decode(res.stderr).trim();
                         const code = detail.toLowerCase().includes("no such file") ? "not_found" : "invalid_argument";
@@ -726,7 +925,13 @@ export class SandboxFilesystem {
                         );
                     }
                     try {
-                        return await this.stat(cleanNew);
+                        return await this.stat(cleanNew, {
+                            signal,
+                            timeoutSeconds:
+                                deadlineMs !== undefined
+                                    ? Math.max(0.001, (deadlineMs - Date.now()) / 1000)
+                                    : undefined,
+                        });
                     } catch {
                         return undefined;
                     }
@@ -769,8 +974,13 @@ export class SandboxFilesystem {
             const session = await this.manager.getSession(this.sandboxId, this.replica, {
                 forceRefresh: attempt > 0,
                 staleToken,
+                signal: options?.signal,
             });
             const call = session.client.FsWatch(req, session.metadata);
+            const untrack =
+                typeof this.manager.trackCall === "function"
+                    ? this.manager.trackCall(call, session.generation)
+                    : () => {};
             const buffer: FileWatchEvent[] = [];
             let ended = false;
             let streamErr: unknown;
@@ -845,6 +1055,7 @@ export class SandboxFilesystem {
                 if (options?.signal) {
                     options.signal.removeEventListener("abort", onAbort);
                 }
+                untrack();
                 try {
                     call.cancel();
                 } catch {

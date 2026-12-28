@@ -1344,7 +1344,7 @@ export class Image {
                     err.code === "unavailable" ||
                     err.code === "timeout" ||
                     status === 429 ||
-                    (typeof status === "number" && status >= 500)
+                    (typeof status === "number" && status >= 500 && status !== 501)
                 );
             }
             return false;

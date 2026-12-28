@@ -73,6 +73,12 @@ export interface SessionServiceGrpcClient {
         metadata: grpc.Metadata,
         callback: (err: grpc.ServiceError | null, response?: FsStatResponse) => void,
     ): grpc.ClientUnaryCall;
+    FsStat(
+        request: FsStatRequest,
+        metadata: grpc.Metadata,
+        options: grpc.CallOptions,
+        callback: (err: grpc.ServiceError | null, response?: FsStatResponse) => void,
+    ): grpc.ClientUnaryCall;
     FsList(
         request: FsListRequest,
         metadata: grpc.Metadata,
@@ -87,9 +93,20 @@ export interface SessionServiceGrpcClient {
         metadata: grpc.Metadata,
         callback: (err: grpc.ServiceError | null, response?: FsWriteResponse) => void,
     ): grpc.ClientWritableStream<FsWriteChunk>;
+    FsWrite(
+        metadata: grpc.Metadata,
+        options: grpc.CallOptions,
+        callback: (err: grpc.ServiceError | null, response?: FsWriteResponse) => void,
+    ): grpc.ClientWritableStream<FsWriteChunk>;
     FsMkdir(
         request: FsMkdirRequest,
         metadata: grpc.Metadata,
+        callback: (err: grpc.ServiceError | null, response?: FsMkdirResponse) => void,
+    ): grpc.ClientUnaryCall;
+    FsMkdir(
+        request: FsMkdirRequest,
+        metadata: grpc.Metadata,
+        options: grpc.CallOptions,
         callback: (err: grpc.ServiceError | null, response?: FsMkdirResponse) => void,
     ): grpc.ClientUnaryCall;
     FsRemove(
@@ -97,9 +114,21 @@ export interface SessionServiceGrpcClient {
         metadata: grpc.Metadata,
         callback: (err: grpc.ServiceError | null, response?: FsRemoveResponse) => void,
     ): grpc.ClientUnaryCall;
+    FsRemove(
+        request: FsRemoveRequest,
+        metadata: grpc.Metadata,
+        options: grpc.CallOptions,
+        callback: (err: grpc.ServiceError | null, response?: FsRemoveResponse) => void,
+    ): grpc.ClientUnaryCall;
     FsRename(
         request: FsRenameRequest,
         metadata: grpc.Metadata,
+        callback: (err: grpc.ServiceError | null, response?: FsRenameResponse) => void,
+    ): grpc.ClientUnaryCall;
+    FsRename(
+        request: FsRenameRequest,
+        metadata: grpc.Metadata,
+        options: grpc.CallOptions,
         callback: (err: grpc.ServiceError | null, response?: FsRenameResponse) => void,
     ): grpc.ClientUnaryCall;
     FsWatch(
@@ -230,6 +259,7 @@ export interface ActiveSession {
     readonly client: SessionServiceGrpcClient;
     readonly credentials: SessionCredentials;
     readonly metadata: grpc.Metadata;
+    readonly generation?: number;
 }
 
 interface InFlightMint {
@@ -251,6 +281,8 @@ export class SandboxSessionManager {
     private readonly clients: Map<string, SessionServiceGrpcClient> = new Map();
     private readonly credentials: Map<string, SessionCredentials> = new Map();
     private readonly inFlightMints: Map<string, InFlightMint> = new Map();
+    private readonly activeCalls: Set<{ cancel(): void }> = new Set();
+    private readonly onCloseHooks: Set<() => void> = new Set();
     private closeGeneration = 0;
 
     constructor(mintSession: SessionMinter, options?: SandboxSessionManagerOptions) {
@@ -263,7 +295,14 @@ export class SandboxSessionManager {
             ? { ...DEFAULT_GRPC_OPTIONS, ...options.grpcOptions }
             : { ...DEFAULT_GRPC_OPTIONS };
         // Keep cached session JWTs and internal maps non-enumerable so inspection never leaks tokens.
-        for (const prop of ["mintSession", "clients", "credentials", "inFlightMints"] as const) {
+        for (const prop of [
+            "mintSession",
+            "clients",
+            "credentials",
+            "inFlightMints",
+            "activeCalls",
+            "onCloseHooks",
+        ] as const) {
             Object.defineProperty(this, prop, {
                 value: this[prop],
                 enumerable: false,
@@ -352,7 +391,7 @@ export class SandboxSessionManager {
                     Promise.all([this.getOrCreateClient(fast.brokerUrl, generation), createAuthMetadata(fast.token)]),
                     signal,
                 );
-                return { client, credentials: fast, metadata };
+                return { client, credentials: fast, metadata, generation };
             }
         }
 
@@ -390,7 +429,26 @@ export class SandboxSessionManager {
             Promise.all([this.getOrCreateClient(creds.brokerUrl, generation), createAuthMetadata(creds.token)]),
             signal,
         );
-        return { client, credentials: creds, metadata };
+        return { client, credentials: creds, metadata, generation };
+    }
+
+    public trackCall(call: { cancel(): void }, generation?: number): () => void {
+        if (generation !== undefined && this.closeGeneration !== generation) {
+            try {
+                call.cancel();
+            } catch {
+                // Ignore cancel errors on already-finished calls.
+            }
+            return () => {};
+        }
+        this.activeCalls.add(call);
+        return () => {
+            this.activeCalls.delete(call);
+        };
+    }
+
+    public registerCloseHook(hook: () => void): void {
+        this.onCloseHooks.add(hook);
     }
 
     public invalidate(sandboxId: string, replica = 0, token?: string, scopes?: readonly string[]): void {
@@ -416,6 +474,15 @@ export class SandboxSessionManager {
 
     public close(): void {
         this.closeGeneration++;
+        const calls = Array.from(this.activeCalls);
+        this.activeCalls.clear();
+        for (const call of calls) {
+            try {
+                call.cancel();
+            } catch {
+                // Ignore cancel errors during shutdown.
+            }
+        }
         const clients = Array.from(this.clients.values());
         this.clients.clear();
         this.credentials.clear();
@@ -425,6 +492,15 @@ export class SandboxSessionManager {
                 client.close();
             } catch {
                 // Ignore close errors during shutdown.
+            }
+        }
+        const hooks = Array.from(this.onCloseHooks);
+        this.onCloseHooks.clear();
+        for (const hook of hooks) {
+            try {
+                hook();
+            } catch {
+                // Ignore cleanup hook errors during shutdown.
             }
         }
     }
@@ -440,6 +516,7 @@ Object.defineProperty(SandboxSessionManager.prototype, Symbol.for("nodejs.util.i
 
 interface ClientSessionManagerEntry {
     defaultManager?: SandboxSessionManager;
+    customManagers: Map<string, SandboxSessionManager>;
     all: Set<SandboxSessionManager>;
 }
 
@@ -448,10 +525,34 @@ const clientSessionManagers = new WeakMap<object, ClientSessionManagerEntry>();
 function getOrCreateClientEntry(client: SandboxHttpClient): ClientSessionManagerEntry {
     let entry = clientSessionManagers.get(client);
     if (!entry) {
-        entry = { all: new Set() };
+        entry = { customManagers: new Map(), all: new Set() };
         clientSessionManagers.set(client, entry);
     }
     return entry;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+}
+
+function customManagerCacheKey(options: SandboxSessionManagerOptions): string | undefined {
+    if (options.clock !== undefined) {
+        return undefined;
+    }
+    const insecure = options.insecure ?? false;
+    const refreshMarginMs = options.refreshMarginMs ?? DEFAULT_REFRESH_MARGIN_MS;
+    const certHex = options.rootCertificates ? bytesToHex(options.rootCertificates) : null;
+    const mergedGrpc = options.grpcOptions
+        ? { ...DEFAULT_GRPC_OPTIONS, ...options.grpcOptions }
+        : { ...DEFAULT_GRPC_OPTIONS };
+    const sortedGrpc = Object.keys(mergedGrpc)
+        .sort()
+        .map((k) => [k, mergedGrpc[k]]);
+    return JSON.stringify([insecure, refreshMarginMs, certHex, sortedGrpc]);
 }
 
 export function getSessionManagerForClient(
@@ -467,8 +568,24 @@ export function getSessionManagerForClient(
             options.refreshMarginMs !== undefined ||
             options.clock !== undefined)
     ) {
+        const cacheKey = customManagerCacheKey(options);
+        if (cacheKey !== undefined) {
+            const cached = entry.customManagers.get(cacheKey);
+            if (cached) {
+                return cached;
+            }
+        }
         const custom = new SandboxSessionManager(createSessionMinter(client), options);
         entry.all.add(custom);
+        if (cacheKey !== undefined) {
+            entry.customManagers.set(cacheKey, custom);
+        }
+        custom.registerCloseHook(() => {
+            entry.all.delete(custom);
+            if (cacheKey !== undefined && entry.customManagers.get(cacheKey) === custom) {
+                entry.customManagers.delete(cacheKey);
+            }
+        });
         return custom;
     }
     if (entry.defaultManager) {
@@ -484,7 +601,7 @@ export function closeSandboxStreams(client?: SandboxHttpClient): void {
     if (client !== undefined) {
         const entry = clientSessionManagers.get(client);
         if (entry) {
-            for (const manager of entry.all) {
+            for (const manager of Array.from(entry.all)) {
                 manager.close();
             }
         }
@@ -493,7 +610,7 @@ export function closeSandboxStreams(client?: SandboxHttpClient): void {
     for (const defaultClient of getDefaultSandboxClients()) {
         const entry = clientSessionManagers.get(defaultClient);
         if (entry) {
-            for (const manager of entry.all) {
+            for (const manager of Array.from(entry.all)) {
                 manager.close();
             }
         }

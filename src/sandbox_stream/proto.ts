@@ -702,9 +702,12 @@ export function encodeExecStart(msg: ExecStart): Uint8Array {
         w.writeTag(6, WIRE_LENGTH_DELIMITED);
         w.writeString(msg.workdir);
     }
-    if (msg.timeoutSeconds && msg.timeoutSeconds > 0) {
+    if (msg.timeoutSeconds !== undefined && msg.timeoutSeconds > 0) {
+        if (!Number.isFinite(msg.timeoutSeconds) || Math.ceil(msg.timeoutSeconds) > 0xffffffff) {
+            throw new RangeError(`timeoutSeconds must be <= ${0xffffffff}, got ${msg.timeoutSeconds}`);
+        }
         w.writeTag(7, WIRE_VARINT);
-        w.writeVarint32(msg.timeoutSeconds);
+        w.writeVarint32(Math.min(0xffffffff, Math.ceil(msg.timeoutSeconds)));
     }
     if (msg.secretNames) {
         for (const secret of msg.secretNames) {
@@ -1586,9 +1589,12 @@ export function encodeFsWatchRequest(msg: FsWatchRequest): Uint8Array {
         w.writeTag(3, WIRE_LENGTH_DELIMITED);
         w.writeBytes(packed.finish());
     }
-    if (msg.timeoutSeconds && msg.timeoutSeconds > 0) {
+    if (msg.timeoutSeconds !== undefined && msg.timeoutSeconds > 0) {
+        if (!Number.isFinite(msg.timeoutSeconds) || Math.ceil(msg.timeoutSeconds) > 0xffffffff) {
+            throw new RangeError(`timeoutSeconds must be <= ${0xffffffff}, got ${msg.timeoutSeconds}`);
+        }
         w.writeTag(4, WIRE_VARINT);
-        w.writeVarint32(msg.timeoutSeconds);
+        w.writeVarint32(Math.min(0xffffffff, Math.ceil(msg.timeoutSeconds)));
     }
     return w.finish();
 }

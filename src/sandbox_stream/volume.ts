@@ -80,6 +80,7 @@ export interface VolumeCreateOptions {
 
 export interface VolumeListFilesOptions {
     path?: string;
+    /** When `false` (default), returns direct child files plus synthesized `{ type: "dir" }` entries for nested prefixes. */
     recursive?: boolean;
     generation?: number;
     client?: SandboxHttpClient;
@@ -581,6 +582,7 @@ export class Volume {
                 const { data } = await apiRequest(client, "POST", `sandboxes/volumes/${quoted}/commit`, {
                     json: body,
                     abortSignal: signal,
+                    maxRetries: 0,
                 });
                 const commit = volumeCommitFromRecord(asRecord(data));
                 this.applyCommit(commit);
@@ -624,7 +626,8 @@ export class Volume {
 
     /**
      * Upload bytes to `remotePath` inside the volume via presigned object storage
-     * and commit a new generation (with automatic CAS retry on 409 conflict).
+     * and commit a new generation. Automatic CAS retries on 409 conflict are
+     * last-writer-wins for concurrent writes to the same path.
      */
     public async putBytes(
         remotePath: string,
@@ -829,8 +832,9 @@ export class Volume {
     }
 
     /**
-     * Delete `remotePath` from the volume by committing a new generation
-     * (with automatic CAS retry on 409 conflict).
+     * Delete `remotePath` from the volume by committing a new generation.
+     * Automatic CAS retries on 409 conflict are last-writer-wins for concurrent
+     * writes or deletes to the same path.
      */
     public async removeFile(remotePath: string, options?: VolumeRemoveFileOptions): Promise<VolumeCommit> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
@@ -862,6 +866,13 @@ export class Volume {
         }
     }
 
+    /**
+     * List entries under `options.path` via `GET /sandboxes/volumes/{name}/files`.
+     *
+     * When `options.recursive` is `false` (default), returns direct child files
+     * plus one synthesized `{ type: "dir", size: 0 }` entry per distinct nested
+     * child segment. Pass `{ recursive: true }` to list all descendant files.
+     */
     public listFiles(options?: VolumeListFilesOptions): Promise<VolumeFileEntry[]>;
     public listFiles(client: SandboxHttpClient, options?: VolumeListFilesOptions): Promise<VolumeFileEntry[]>;
     public async listFiles(
@@ -889,30 +900,68 @@ export class Volume {
             baseParams.path = options.path;
         }
 
+        const recursive = options?.recursive ?? false;
         const results: VolumeFileEntry[] = [];
         const seenAfter = new Set<string>();
         let after: string | undefined;
 
         const filterResults = (entries: VolumeFileEntry[]): VolumeFileEntry[] => {
-            if (options?.recursive !== false) {
+            if (recursive) {
                 return entries;
             }
             const rawPrefix = options?.path ? options.path.replace(/^\/+/, "").replace(/\/+$/, "") : "";
             const dirPrefix = rawPrefix ? `${rawPrefix}/` : "";
-            return entries.filter((entry) => {
+            const out: VolumeFileEntry[] = [];
+            const seenDirs = new Set<string>();
+            for (const entry of entries) {
+                const leadingSlash = entry.path.startsWith("/");
                 const normPath = entry.path.replace(/^\/+/, "").replace(/\/+$/, "");
+                if (!normPath) {
+                    continue;
+                }
+                let rel: string;
                 if (!dirPrefix) {
-                    return normPath.length > 0 && !normPath.includes("/");
+                    rel = normPath;
+                } else if (normPath === rawPrefix) {
+                    out.push(entry);
+                    continue;
+                } else if (!normPath.startsWith(dirPrefix)) {
+                    continue;
+                } else {
+                    rel = normPath.slice(dirPrefix.length);
                 }
-                if (normPath === rawPrefix) {
-                    return true;
+                if (!rel) {
+                    continue;
                 }
-                if (!normPath.startsWith(dirPrefix)) {
-                    return false;
+                const slash = rel.indexOf("/");
+                if (slash < 0) {
+                    if (entry.type === "dir" || entry.type === "directory") {
+                        const dirKey = `${dirPrefix}${rel}`;
+                        if (seenDirs.has(dirKey)) {
+                            continue;
+                        }
+                        seenDirs.add(dirKey);
+                    }
+                    out.push(entry);
+                } else {
+                    const childDir = rel.slice(0, slash);
+                    if (!childDir) {
+                        continue;
+                    }
+                    const dirKey = `${dirPrefix}${childDir}`;
+                    if (seenDirs.has(dirKey)) {
+                        continue;
+                    }
+                    seenDirs.add(dirKey);
+                    out.push({
+                        path: leadingSlash ? `/${dirKey}` : dirKey,
+                        name: childDir,
+                        type: "dir",
+                        size: 0,
+                    });
                 }
-                const rel = normPath.slice(dirPrefix.length);
-                return rel.length > 0 && !rel.includes("/");
-            });
+            }
+            return out;
         };
 
         try {

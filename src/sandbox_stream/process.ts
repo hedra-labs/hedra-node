@@ -307,8 +307,11 @@ export function resolveExecWorkdirAndTimeout(options?: {
         throw new Error("cannot specify both 'timeoutSeconds' and 'timeout'");
     }
     const timeoutSeconds = options?.timeoutSeconds ?? options?.timeout;
-    if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)) {
-        throw new Error("timeoutSeconds must be a positive number");
+    if (
+        timeoutSeconds !== undefined &&
+        (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || Math.ceil(timeoutSeconds) > 0xffffffff)
+    ) {
+        throw new Error(`timeoutSeconds must be a positive number <= ${0xffffffff}`);
     }
     return {
         workdir: options?.workdir ?? options?.cwd,
