@@ -982,12 +982,27 @@ class MockSessionBroker {
                     return;
                 }
                 let header: { path: string; append?: boolean; mode?: number } | null = null;
+                let finished = false;
+                let protocolErr: string | null = null;
                 const chunks: Uint8Array[] = [];
                 call.on("data", (chunk: FsWriteChunk) => {
+                    if (protocolErr) {
+                        return;
+                    }
+                    if (finished) {
+                        protocolErr = "unexpected frame after filesystem finish";
+                        return;
+                    }
                     if (chunk.frame === "header") {
                         header = chunk.header;
                     } else if (chunk.frame === "data") {
                         chunks.push(chunk.data);
+                    } else if (chunk.frame === "finish") {
+                        if (!chunk.finish) {
+                            protocolErr = "invalid filesystem finish";
+                            return;
+                        }
+                        finished = true;
                     }
                 });
                 call.on("end", () => {
@@ -998,8 +1013,24 @@ class MockSessionBroker {
                             cb(err);
                             return;
                         }
+                        if (protocolErr) {
+                            cb({
+                                code: grpc.status.INVALID_ARGUMENT,
+                                details: protocolErr,
+                                message: protocolErr,
+                            } as grpc.ServiceError);
+                            return;
+                        }
                         if (!header) {
                             cb({ code: grpc.status.INVALID_ARGUMENT, message: "missing header" } as grpc.ServiceError);
+                            return;
+                        }
+                        if (!finished) {
+                            cb({
+                                code: grpc.status.INVALID_ARGUMENT,
+                                details: "filesystem upload ended before finish",
+                                message: "filesystem upload ended before finish",
+                            } as grpc.ServiceError);
                             return;
                         }
                         const incoming = Buffer.concat(chunks);
@@ -9884,6 +9915,106 @@ void check;
             // Truncate cleanly after entry 1 (header 512 + data block 512 = 1024 bytes), dropping entry 2 & trailer
             const truncatedAtBoundary = fullTar.subarray(0, 1024);
             expect(() => decodeTarArchive(truncatedAtBoundary)).toThrow(/end-of-archive/);
+        });
+
+        it("FsWrite protocol (hedra-compute#1486): encodes finish=3 bool and sends finish=true exactly once before EOF for empty and non-empty writes", async () => {
+            // 1. Wire-format round-trip for FsWriteChunk.finish (field 3, varint bool)
+            const encTrue = encodeFsWriteChunk({ frame: "finish", finish: true });
+            expect(Array.from(encTrue)).toEqual([0x18, 0x01]);
+            expect(decodeFsWriteChunk(encTrue)).toEqual({ frame: "finish", finish: true });
+
+            const encFalse = encodeFsWriteChunk({ frame: "finish", finish: false });
+            expect(Array.from(encFalse)).toEqual([0x18, 0x00]);
+            expect(decodeFsWriteChunk(encFalse)).toEqual({ frame: "finish", finish: false });
+
+            // 2. Capture exact FsWriteChunk frame sequence emitted by SandboxFilesystem.write
+            const recordedSequences: FsWriteChunk[][] = [];
+            const fakeGrpcClient = {
+                FsWrite: (_md: grpc.Metadata, cb: (err: grpc.ServiceError | null, res?: FsWriteResponse) => void) => {
+                    const frames: FsWriteChunk[] = [];
+                    recordedSequences.push(frames);
+                    let totalBytes = 0;
+                    const emitter = new EventEmitter() as EventEmitter & {
+                        write(chunk: FsWriteChunk): boolean;
+                        end(): void;
+                        cancel(): void;
+                    };
+                    emitter.write = (chunk: FsWriteChunk) => {
+                        frames.push(chunk);
+                        if (chunk.frame === "data") {
+                            totalBytes += chunk.data.length;
+                        }
+                        return true;
+                    };
+                    emitter.end = () => {
+                        queueMicrotask(() => cb(null, { bytesWritten: totalBytes }));
+                    };
+                    emitter.cancel = () => {};
+                    return emitter as unknown as grpc.ClientWritableStream<FsWriteChunk>;
+                },
+                close: () => {},
+            } as unknown as SessionServiceGrpcClient;
+
+            const fakeMgr = new SandboxSessionManager(async () => ({
+                token: "tok-finish-seq",
+                brokerUrl: "https://finish.broker:443",
+                expiresAt: new Date(Date.now() + 3600_000),
+            }));
+            (fakeMgr as unknown as { clients: Map<string, SessionServiceGrpcClient> }).clients.set(
+                "https://finish.broker:443",
+                fakeGrpcClient,
+            );
+            const fakeFs = createSandboxFilesystem(fakeMgr, "sb_finish", 0);
+
+            // Empty write -> [header, finish(true)]
+            const emptyInfo = await fakeFs.write("/workspace/empty.txt", new Uint8Array(0));
+            expect(emptyInfo.size).toBe(0);
+            expect(recordedSequences[0].map((f) => f.frame)).toEqual(["header", "finish"]);
+            expect(recordedSequences[0][1]).toEqual({ frame: "finish", finish: true });
+
+            // Non-empty multi-chunk (> 256 KiB) atomic write -> [header, data, data, finish(true)]
+            const multiChunk = new Uint8Array(300 * 1024 + 17).fill(0x5a);
+            const bigInfo = await fakeFs.write("/workspace/big.bin", multiChunk, { atomic: true });
+            expect(bigInfo.size).toBe(multiChunk.length);
+            const seq = recordedSequences[1];
+            expect(seq[0].frame).toBe("header");
+            expect(seq.slice(1, -1).every((f) => f.frame === "data")).toBe(true);
+            expect(seq.slice(1, -1).length).toBe(2);
+            expect(seq[seq.length - 1]).toEqual({ frame: "finish", finish: true });
+            expect(seq.filter((f) => f.frame === "finish")).toHaveLength(1);
+
+            // 3. End-to-end against real gRPC MockBroker (now enforcing finish=true):
+            //    empty write, non-empty write, and SandboxFile flush all succeed,
+            //    while a raw call omitting finish=true is rejected with INVALID_ARGUMENT.
+            const stream = createSandboxStream(client, "sandbox_fswrite_strict");
+            const emptyRes = await stream.fs.writeBytes("/workspace/strict-empty.bin", new Uint8Array(0));
+            expect(emptyRes.size).toBe(0);
+            const textRes = await stream.fs.writeText("/workspace/strict-hello.txt", "hello finish");
+            expect(textRes.size).toBe(12);
+            expect(await stream.fs.readText("/workspace/strict-hello.txt")).toBe("hello finish");
+
+            const fh = await stream.fs.open("/workspace/strict-file.txt", "w");
+            await fh.write("buffered-finish");
+            await fh.close();
+            expect(await stream.fs.readText("/workspace/strict-file.txt")).toBe("buffered-finish");
+
+            // Prove strict MockBroker actually rejects a stream that omits finish=true
+            const internalMgr = (stream as unknown as { manager: SandboxSessionManager }).manager;
+            const sess = await internalMgr.getSession("sandbox_fswrite_strict", 0);
+            await expect(
+                new Promise<FsWriteResponse>((resolve, reject) => {
+                    const rawCall = sess.client.FsWrite(sess.metadata, (err, res) => {
+                        if (err) {
+                            reject(err);
+                        } else {
+                            resolve(res ?? { bytesWritten: 0 });
+                        }
+                    });
+                    rawCall.write({ frame: "header", header: { path: "/workspace/missing-finish.txt" } });
+                    rawCall.write({ frame: "data", data: textEncoder.encode("oops") });
+                    rawCall.end();
+                }),
+            ).rejects.toMatchObject({ code: grpc.status.INVALID_ARGUMENT });
         });
     });
 });

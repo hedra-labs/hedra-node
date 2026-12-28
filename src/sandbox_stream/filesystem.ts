@@ -555,6 +555,7 @@ export class SandboxFilesystem {
                                 const slice = raw.subarray(offset, Math.min(offset + FS_WRITE_CHUNK_SIZE, raw.length));
                                 await writeGrpcFrame(call, { frame: "data", data: slice });
                             }
+                            await writeGrpcFrame(call, { frame: "finish", finish: true });
                             call.end();
                         } catch (err) {
                             try {

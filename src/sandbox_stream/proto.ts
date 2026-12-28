@@ -203,6 +203,7 @@ export interface FsWriteHeader {
 export type FsWriteChunk =
     | { frame: "header"; header: FsWriteHeader }
     | { frame: "data"; data: Uint8Array }
+    | { frame: "finish"; finish: boolean }
     | { frame: "none" };
 
 export interface FsWriteResponse {
@@ -1356,6 +1357,9 @@ export function encodeFsWriteChunk(msg: FsWriteChunk): Uint8Array {
     } else if (msg.frame === "data") {
         w.writeTag(2, WIRE_LENGTH_DELIMITED);
         w.writeBytes(msg.data);
+    } else if (msg.frame === "finish") {
+        w.writeTag(3, WIRE_VARINT);
+        w.writeBool(msg.finish);
     }
     return w.finish();
 }
@@ -1369,6 +1373,8 @@ export function decodeFsWriteChunk(buf: Uint8Array): FsWriteChunk {
             out = { frame: "header", header: decodeFsWriteHeader(r.readBytes()) };
         } else if (fieldNumber === 2 && wireType === WIRE_LENGTH_DELIMITED) {
             out = { frame: "data", data: r.readBytes() };
+        } else if (fieldNumber === 3 && wireType === WIRE_VARINT) {
+            out = { frame: "finish", finish: r.readBool() };
         } else {
             r.skip(wireType);
         }
