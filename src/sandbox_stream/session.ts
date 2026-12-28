@@ -40,7 +40,11 @@ export interface SessionCredentials {
     readonly expiresAt: Date;
 }
 
-export type SessionMinter = (sandboxId: string, replica: number) => Promise<SessionCredentials>;
+export type SessionMinter = (
+    sandboxId: string,
+    replica: number,
+    scopes?: readonly string[],
+) => Promise<SessionCredentials>;
 
 export interface SandboxSessionManagerOptions {
     insecure?: boolean;
@@ -205,10 +209,11 @@ export function parseSessionCredentials(payload: unknown): SessionCredentials {
 }
 
 export function createSessionMinter(client: SandboxHttpClient): SessionMinter {
-    return async (sandboxId: string, replica: number): Promise<SessionCredentials> => {
+    return async (sandboxId: string, replica: number, scopes?: readonly string[]): Promise<SessionCredentials> => {
         const quoted = encodeURIComponent(sandboxId);
         const { data } = await apiRequest(client, "POST", `sandboxes/${quoted}/session`, {
             params: { replica },
+            ...(scopes && scopes.length > 0 ? { json: { scopes: [...scopes] } } : {}),
         });
         return parseSessionCredentials(data);
     };
@@ -218,6 +223,7 @@ export interface GetSessionOptions {
     forceRefresh?: boolean;
     staleToken?: string;
     signal?: AbortSignal;
+    scopes?: readonly string[];
 }
 
 export interface ActiveSession {
@@ -253,7 +259,9 @@ export class SandboxSessionManager {
         this.rootCertificates = options?.rootCertificates;
         this.refreshMarginMs = options?.refreshMarginMs ?? DEFAULT_REFRESH_MARGIN_MS;
         this.clock = options?.clock ?? (() => new Date());
-        this.grpcOptions = options?.grpcOptions ? { ...options.grpcOptions } : { ...DEFAULT_GRPC_OPTIONS };
+        this.grpcOptions = options?.grpcOptions
+            ? { ...DEFAULT_GRPC_OPTIONS, ...options.grpcOptions }
+            : { ...DEFAULT_GRPC_OPTIONS };
         // Keep cached session JWTs and internal maps non-enumerable so inspection never leaks tokens.
         for (const prop of ["mintSession", "clients", "credentials", "inFlightMints"] as const) {
             Object.defineProperty(this, prop, {
@@ -273,8 +281,16 @@ export class SandboxSessionManager {
         return "SandboxSessionManager {}";
     }
 
-    private keyFor(sandboxId: string, replica: number): string {
-        return `${sandboxId}\u0000${replica}`;
+    private normalizeScopes(scopes?: readonly string[]): string[] | undefined {
+        if (!scopes || scopes.length === 0) {
+            return undefined;
+        }
+        return Array.from(new Set(scopes));
+    }
+
+    private keyFor(sandboxId: string, replica: number, scopes?: readonly string[]): string {
+        const scopeKey = scopes && scopes.length > 0 ? [...new Set(scopes)].sort().join(",") : "";
+        return `${sandboxId}\u0000${replica}\u0000${scopeKey}`;
     }
 
     private isValid(creds: SessionCredentials): boolean {
@@ -325,7 +341,8 @@ export class SandboxSessionManager {
         }
         const forceRefresh = options?.forceRefresh ?? false;
         const staleToken = options?.staleToken;
-        const key = this.keyFor(sandboxId, replica);
+        const scopes = this.normalizeScopes(options?.scopes);
+        const key = this.keyFor(sandboxId, replica, scopes);
         const generation = this.closeGeneration;
 
         const fast = this.credentials.get(key);
@@ -342,7 +359,9 @@ export class SandboxSessionManager {
         let inFlight = this.inFlightMints.get(key);
         if (!inFlight || inFlight.generation !== generation) {
             const mintPromise = (async (): Promise<SessionCredentials> => {
-                const minted = await this.mintSession(sandboxId, replica);
+                const minted = scopes
+                    ? await this.mintSession(sandboxId, replica, scopes)
+                    : await this.mintSession(sandboxId, replica);
                 if (this.closeGeneration === generation) {
                     this.credentials.set(key, minted);
                 }
@@ -374,8 +393,17 @@ export class SandboxSessionManager {
         return { client, credentials: creds, metadata };
     }
 
-    public invalidate(sandboxId: string, replica = 0, token?: string): void {
-        const key = this.keyFor(sandboxId, replica);
+    public invalidate(sandboxId: string, replica = 0, token?: string, scopes?: readonly string[]): void {
+        if (token === undefined && scopes === undefined) {
+            const prefix = `${sandboxId}\u0000${replica}\u0000`;
+            for (const key of Array.from(this.credentials.keys())) {
+                if (key.startsWith(prefix)) {
+                    this.credentials.delete(key);
+                }
+            }
+            return;
+        }
+        const key = this.keyFor(sandboxId, replica, scopes);
         const cached = this.credentials.get(key);
         if (!cached) {
             return;
@@ -410,12 +438,27 @@ Object.defineProperty(SandboxSessionManager.prototype, Symbol.for("nodejs.util.i
     configurable: true,
 });
 
-const clientSessionManagers = new WeakMap<object, SandboxSessionManager>();
+interface ClientSessionManagerEntry {
+    defaultManager?: SandboxSessionManager;
+    all: Set<SandboxSessionManager>;
+}
+
+const clientSessionManagers = new WeakMap<object, ClientSessionManagerEntry>();
+
+function getOrCreateClientEntry(client: SandboxHttpClient): ClientSessionManagerEntry {
+    let entry = clientSessionManagers.get(client);
+    if (!entry) {
+        entry = { all: new Set() };
+        clientSessionManagers.set(client, entry);
+    }
+    return entry;
+}
 
 export function getSessionManagerForClient(
     client: SandboxHttpClient,
     options?: SandboxSessionManagerOptions,
 ): SandboxSessionManager {
+    const entry = getOrCreateClientEntry(client);
     if (
         options &&
         (options.insecure !== undefined ||
@@ -424,29 +467,35 @@ export function getSessionManagerForClient(
             options.refreshMarginMs !== undefined ||
             options.clock !== undefined)
     ) {
-        return new SandboxSessionManager(createSessionMinter(client), options);
+        const custom = new SandboxSessionManager(createSessionMinter(client), options);
+        entry.all.add(custom);
+        return custom;
     }
-    const existing = clientSessionManagers.get(client);
-    if (existing) {
-        return existing;
+    if (entry.defaultManager) {
+        return entry.defaultManager;
     }
     const created = new SandboxSessionManager(createSessionMinter(client));
-    clientSessionManagers.set(client, created);
+    entry.defaultManager = created;
+    entry.all.add(created);
     return created;
 }
 
 export function closeSandboxStreams(client?: SandboxHttpClient): void {
     if (client !== undefined) {
-        const manager = clientSessionManagers.get(client);
-        if (manager) {
-            manager.close();
+        const entry = clientSessionManagers.get(client);
+        if (entry) {
+            for (const manager of entry.all) {
+                manager.close();
+            }
         }
         return;
     }
     for (const defaultClient of getDefaultSandboxClients()) {
-        const manager = clientSessionManagers.get(defaultClient);
-        if (manager) {
-            manager.close();
+        const entry = clientSessionManagers.get(defaultClient);
+        if (entry) {
+            for (const manager of entry.all) {
+                manager.close();
+            }
         }
     }
 }

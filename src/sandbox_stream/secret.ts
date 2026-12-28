@@ -75,16 +75,51 @@ function parseDotenvContent(content: string): Record<string, string> {
         const key = line.slice(0, eqIdx).trim();
         let val = line.slice(eqIdx + 1).trim();
 
-        if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
-            val = val
-                .slice(1, -1)
-                .replace(/\\n/g, "\n")
-                .replace(/\\r/g, "\r")
-                .replace(/\\t/g, "\t")
-                .replace(/\\"/g, '"')
-                .replace(/\\\\/g, "\\");
-        } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
-            val = val.slice(1, -1);
+        if (val.startsWith('"')) {
+            let parsed = "";
+            let closed = false;
+            let i = 1;
+            while (i < val.length) {
+                const ch = val[i];
+                if (ch === "\\" && i + 1 < val.length) {
+                    const next = val[i + 1];
+                    if (next === "n") {
+                        parsed += "\n";
+                    } else if (next === "r") {
+                        parsed += "\r";
+                    } else if (next === "t") {
+                        parsed += "\t";
+                    } else if (next === '"') {
+                        parsed += '"';
+                    } else if (next === "\\") {
+                        parsed += "\\";
+                    } else {
+                        parsed += `\\${next}`;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (ch === '"') {
+                    const trailing = val.slice(i + 1).trim();
+                    if (trailing === "" || trailing.startsWith("#")) {
+                        closed = true;
+                        break;
+                    }
+                }
+                parsed += ch;
+                i++;
+            }
+            if (closed) {
+                val = parsed;
+            }
+        } else if (val.startsWith("'")) {
+            const closeIdx = val.indexOf("'", 1);
+            if (closeIdx > 0) {
+                const trailing = val.slice(closeIdx + 1).trim();
+                if (trailing === "" || trailing.startsWith("#")) {
+                    val = val.slice(1, closeIdx);
+                }
+            }
         } else {
             // Strip inline comments preceded by whitespace on unquoted lines.
             const commentIdx = val.search(/\s+#/);

@@ -708,6 +708,13 @@ export class SandboxFilesystem {
                     }
                 }
                 if (isGrpcUnimplementedError(err) && this.execFallback) {
+                    const existingTarget = await this.stat(cleanNew).catch(() => undefined);
+                    if (existingTarget?.isDir) {
+                        throw new SandboxStreamError(
+                            "failed_precondition",
+                            `cannot rename ${cleanOld} onto existing directory ${cleanNew}`,
+                        );
+                    }
                     const res = await this.execFallback(["mv", "--", cleanOld, cleanNew]);
                     if (res.exitCode !== 0) {
                         const detail = textDecoder.decode(res.stderr).trim();
@@ -753,7 +760,7 @@ export class SandboxFilesystem {
             path: clean,
             recursive: options?.recursive ?? false,
             filter: enumFilter,
-            timeoutSeconds,
+            timeoutSeconds: timeoutSeconds > 0 ? Math.ceil(timeoutSeconds) : 0,
         };
 
         let staleToken: string | undefined;

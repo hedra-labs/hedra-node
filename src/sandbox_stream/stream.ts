@@ -52,6 +52,8 @@ import {
 const STDIN_CHUNK_SIZE = 32 << 10;
 const STDERR_MAX = 64 << 10;
 const PROBE_MAX = 4 << 10;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+const LOGS_SESSION_SCOPES: readonly string[] = ["sandbox:read"];
 
 const UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -';
 const UPLOAD_SCRIPT_GZ =
@@ -361,23 +363,25 @@ export class TTYSession {
 
         if (this.timeoutSeconds !== undefined && this.timeoutSeconds > 0) {
             const deadlineMs = computeClientExecDeadlineMs(this.timeoutSeconds);
-            this.timeoutTimer = setTimeout(() => {
-                this.timeoutTimer = undefined;
-                if (this.outputEnded || this._exitCode !== null) {
-                    return;
-                }
-                this._timedOut = true;
-                this._closed = true;
-                this.streamClosed = true;
-                this._exitCode = 124;
-                this.outputEnded = true;
-                try {
-                    this.call.cancel();
-                } catch {
-                    // ignore
-                }
-                this.notify();
-            }, deadlineMs);
+            if (deadlineMs <= MAX_SET_TIMEOUT_MS) {
+                this.timeoutTimer = setTimeout(() => {
+                    this.timeoutTimer = undefined;
+                    if (this.outputEnded || this._exitCode !== null) {
+                        return;
+                    }
+                    this._timedOut = true;
+                    this._closed = true;
+                    this.streamClosed = true;
+                    this._exitCode = 124;
+                    this.outputEnded = true;
+                    try {
+                        this.call.cancel();
+                    } catch {
+                        // ignore
+                    }
+                    this.notify();
+                }, deadlineMs);
+            }
         }
 
         this.attachCall(call, internalOptions?.retryCtx?.initialToken ?? "", 0);
@@ -911,6 +915,11 @@ export class PortForward {
                 this.activeCalls.add(call);
                 let remoteTransferred = false;
                 let headersConfirmed = attempt > 0;
+                const onCallMetadata = (): void => {
+                    headersConfirmed = true;
+                    attempt0Chunks = [];
+                };
+                call.once("metadata", onCallMetadata);
                 if (socket.readableEnded) {
                     // The client's FIN arrived while minting (attempt 0) or between attempts, while no 'end' listener was attached.
                     attempt0LocalEnded = true;
@@ -957,11 +966,6 @@ export class PortForward {
                             } else {
                                 resolve();
                             }
-                        };
-
-                        const onCallMetadata = (): void => {
-                            headersConfirmed = true;
-                            attempt0Chunks = [];
                         };
 
                         const halfCloseCall = (): void => {
@@ -1069,6 +1073,7 @@ export class PortForward {
                         const onCallErr = (err: unknown): void => {
                             if (
                                 attempt === 0 &&
+                                !headersConfirmed &&
                                 !remoteTransferred &&
                                 !attempt0ReplayOverflow &&
                                 isGrpcAuthError(err)
@@ -1090,7 +1095,6 @@ export class PortForward {
                             finish();
                         };
 
-                        call.once("metadata", onCallMetadata);
                         call.on("data", onCallData);
                         call.on("error", onCallErr);
                         call.on("end", onCallEnd);
@@ -1115,7 +1119,13 @@ export class PortForward {
                     if (isGrpcAuthError(err)) {
                         this.manager.invalidate(this.sandboxId, this.replica, session.credentials.token);
                     }
-                    if (attempt === 0 && !remoteTransferred && !attempt0ReplayOverflow && isGrpcAuthError(err)) {
+                    if (
+                        attempt === 0 &&
+                        !headersConfirmed &&
+                        !remoteTransferred &&
+                        !attempt0ReplayOverflow &&
+                        isGrpcAuthError(err)
+                    ) {
                         staleToken = session.credentials.token;
                         continue;
                     }
@@ -1825,6 +1835,7 @@ export class SandboxStream {
             await writeGrpcFrame(call, startFrame);
         } catch (err) {
             if (!tty.isRetryingAuth && !isGrpcAuthError(err)) {
+                await tty.close();
                 throw fromGrpcError(err);
             }
         }
@@ -1855,6 +1866,7 @@ export class SandboxStream {
                 forceRefresh: attempt > 0,
                 staleToken,
                 signal: options?.signal,
+                scopes: LOGS_SESSION_SCOPES,
             });
             const call = session.client.Logs(req, session.metadata);
             const decoders = new Map<string, TextDecoder>();
@@ -1933,7 +1945,12 @@ export class SandboxStream {
                     if (ended) {
                         if (streamErr !== undefined) {
                             if (isGrpcAuthError(streamErr)) {
-                                this.manager.invalidate(this._sandboxId, this._replica, session.credentials.token);
+                                this.manager.invalidate(
+                                    this._sandboxId,
+                                    this._replica,
+                                    session.credentials.token,
+                                    LOGS_SESSION_SCOPES,
+                                );
                                 if (attempt === 0 && !yieldedAny) {
                                     staleToken = session.credentials.token;
                                     shouldRetry = true;

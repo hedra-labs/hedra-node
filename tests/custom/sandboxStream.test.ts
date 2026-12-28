@@ -35,6 +35,7 @@ import {
     Volume,
 } from "../../src/index.js";
 import { fromGrpcError } from "../../src/sandbox_stream/errors.js";
+import { createSandboxFilesystem } from "../../src/sandbox_stream/filesystem.js";
 import {
     apiRequest,
     createUploadBodyStream,
@@ -105,8 +106,13 @@ import {
     type PortServerFrame,
     Stream,
 } from "../../src/sandbox_stream/proto.js";
-import { createSessionMinter, SandboxSessionManager } from "../../src/sandbox_stream/session.js";
-import { createSandboxStream } from "../../src/sandbox_stream/stream.js";
+import {
+    createSessionMinter,
+    DEFAULT_GRPC_OPTIONS,
+    SandboxSessionManager,
+    type SessionServiceGrpcClient,
+} from "../../src/sandbox_stream/session.js";
+import { createSandboxStream, createSandboxStreamInternal } from "../../src/sandbox_stream/stream.js";
 import {
     assertSafeWindowsPathPart,
     decodeTarArchive,
@@ -166,6 +172,7 @@ class MockSessionBroker {
     public failAllExecsWith: grpc.ServiceError | null = null;
     public onExecStart: (() => void) | null = null;
     public execCallCount = 0;
+    public logsCallCount = 0;
     public portForwardCallCount = 0;
     public failLogsAfterFirstChunkWith: grpc.ServiceError | null = null;
     public unimplementedRename = false;
@@ -192,6 +199,7 @@ class MockSessionBroker {
         this.failAllExecsWith = null;
         this.onExecStart = null;
         this.execCallCount = 0;
+        this.logsCallCount = 0;
         this.portForwardCallCount = 0;
         this.failLogsAfterFirstChunkWith = null;
         this.unimplementedRename = false;
@@ -650,6 +658,7 @@ class MockSessionBroker {
             },
 
             Logs: (call: grpc.ServerWritableStream<LogsRequest, LogChunk>) => {
+                this.logsCallCount++;
                 const auth = this.checkAuth(call.metadata);
                 if (!auth.ok) {
                     call.emit("error", auth.err);
@@ -6804,10 +6813,13 @@ void check;
             }
 
             // 3. Token invalidation on UNAUTHENTICATED in logs (after chunk 1), fs.stat, and fs.rename (2nd attempt)
-            // 3a. logs: fails UNAUTHENTICATED after chunk 1 (no retry) -> must invalidate cached token!
+            // 3a. logs: fails UNAUTHENTICATED after chunk 1 (no retry) -> must invalidate its own read-only cached token!
             broker.validTokens = new Set(["tok-logs-1"]);
             api.nextSessionToken = "tok-logs-1";
-            await sb.exec(["true"]); // warm tok-logs-1
+            // Warm read-only logs token (distinct from exec's general-purpose session cache)
+            for await (const _line of sb.logs()) {
+                // drain
+            }
             broker.failLogsAfterFirstChunkWith = {
                 code: grpc.status.UNAUTHENTICATED,
                 details: "token revoked mid-logs",
@@ -6820,10 +6832,12 @@ void check;
                     }
                 })(),
             ).rejects.toMatchObject({ code: "unauthenticated" });
-            const execAfterLogs = broker.execCallCount;
-            await sb.exec(["true"]);
-            // MUST be 1 exec call (NOT 2), proving logs() invalidated tok-logs-1!
-            expect(broker.execCallCount).toBe(execAfterLogs + 1);
+            const logsAfterFail = broker.logsCallCount;
+            for await (const _line of sb.logs()) {
+                // drain
+            }
+            // MUST be 1 logs call (NOT 2), proving logs() invalidated tok-logs-1!
+            expect(broker.logsCallCount).toBe(logsAfterFail + 1);
 
             // 3b. fs.stat: both attempts fail UNAUTHENTICATED -> must invalidate 2nd attempt's token!
             broker.validTokens = new Set(["tok-fs-good"]);
@@ -9055,6 +9069,821 @@ void check;
             } finally {
                 await fs.rm(tmp, { recursive: true, force: true });
             }
+        });
+    });
+
+    describe("Audit fixes: read-only logs, volume identity/listing/abort, writeGrpcFrame, PortForward, Image, Secret, Filesystem, Tar, and session cleanup", () => {
+        const jsonResponse = (status: number, body: unknown, headers?: Record<string, string>): Response =>
+            new Response(JSON.stringify(body), {
+                status,
+                headers: { "Content-Type": "application/json", ...headers },
+            });
+
+        it("N1: logs() requests sandbox:read alone, preserves paused compute across logs/follow/refresh, and isolates cache/dedup from exec()", async () => {
+            let paused = true;
+            let mintSeq = 0;
+            const sessionMints: Array<{ body: unknown; token: string }> = [];
+            let releaseLogMint: (() => void) | undefined;
+            let delayNextLogMint = false;
+
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/session`, async (req, res) => {
+                const body = req.body as { scopes?: string[] } | undefined;
+                const isReadOnly =
+                    Array.isArray(body?.scopes) && body.scopes.length === 1 && body.scopes[0] === "sandbox:read";
+                if (!isReadOnly) {
+                    paused = false;
+                }
+                if (isReadOnly && delayNextLogMint) {
+                    delayNextLogMint = false;
+                    await new Promise<void>((resolve) => {
+                        releaseLogMint = resolve;
+                    });
+                }
+                mintSeq++;
+                const token = isReadOnly ? `tok-ro-${mintSeq}` : `tok-rw-${mintSeq}`;
+                broker.validTokens.add(token);
+                sessionMints.push({ body: body ?? null, token });
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/json");
+                res.end(
+                    JSON.stringify({
+                        token,
+                        broker_url: broker.address,
+                        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+                    }),
+                );
+                return true;
+            });
+
+            try {
+                // 1. Plain logs() requests sandbox:read and leaves compute paused
+                const lines: string[] = [];
+                for await (const line of sb.logs()) {
+                    lines.push(line);
+                }
+                expect(lines.length).toBeGreaterThan(0);
+                expect(paused).toBe(true);
+                expect(sessionMints).toHaveLength(1);
+                expect(sessionMints[0].body).toEqual({ scopes: ["sandbox:read"] });
+
+                // 2. logs({ follow: true }) reuses cached read-only token and leaves compute paused
+                const followLines: string[] = [];
+                for await (const line of sb.logs({ follow: true })) {
+                    followLines.push(line);
+                }
+                expect(followLines.length).toBeGreaterThan(0);
+                expect(paused).toBe(true);
+                expect(sessionMints).toHaveLength(1);
+
+                // 3. Expired read-only token triggers refresh with sandbox:read and leaves compute paused
+                broker.validTokens.delete(sessionMints[0].token);
+                const refreshedLines: string[] = [];
+                for await (const line of sb.logs()) {
+                    refreshedLines.push(line);
+                }
+                expect(refreshedLines.length).toBeGreaterThan(0);
+                expect(paused).toBe(true);
+                expect(sessionMints).toHaveLength(2);
+                expect(sessionMints[1].body).toEqual({ scopes: ["sandbox:read"] });
+
+                // 4. Concurrent logs() and exec() do NOT share in-flight mint or cached credentials
+                broker.validTokens.delete(sessionMints[1].token);
+                client.closeSandboxStreams();
+                delayNextLogMint = true;
+
+                const logsPromise = (async () => {
+                    const out: string[] = [];
+                    for await (const line of sb.logs()) {
+                        out.push(line);
+                    }
+                    return out;
+                })();
+                const execPromise = sb.exec(["echo", "concurrent"]);
+                // Give logs mint a tick to enter in-flight state, then release it
+                await new Promise((r) => setTimeout(r, 20));
+                releaseLogMint?.();
+
+                const [concurrentLogs, execRes] = await Promise.all([logsPromise, execPromise]);
+                expect(concurrentLogs.length).toBeGreaterThan(0);
+                expect(execRes.stdout).toContain("concurrent");
+                expect(paused).toBe(false); // exec woke it, not logs
+                const lastTwo = sessionMints.slice(-2);
+                expect(
+                    lastTwo.some((m) => JSON.stringify(m.body) === JSON.stringify({ scopes: ["sandbox:read"] })),
+                ).toBe(true);
+                expect(lastTwo.some((m) => m.body === null)).toBe(true);
+            } finally {
+                api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/session`);
+            }
+        });
+
+        it("N2: Volume CAS conflict retry refuses to mutate a recreated volume with a different ID, while retrying same-ID conflicts", async () => {
+            let commitAttempts = 0;
+            let currentVol = {
+                id: "vol_A",
+                name: "identity-vol",
+                generation: 2,
+                file_count: 1,
+                total_bytes: 10,
+                storage_class: "STANDARD",
+            };
+            const identityClient = new HedraClient({
+                apiKey: "sk_vol_id",
+                baseUrl: "https://vol-id.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    const method = init?.method ?? "GET";
+                    if (method === "GET" && url.endsWith("/sandboxes/volumes/identity-vol")) {
+                        return jsonResponse(200, currentVol);
+                    }
+                    if (method === "POST" && url.endsWith("/sandboxes/volumes/identity-vol/files/upload-url")) {
+                        return jsonResponse(200, { exists: true });
+                    }
+                    if (method === "POST" && url.endsWith("/sandboxes/volumes/identity-vol/commit")) {
+                        commitAttempts++;
+                        const body = JSON.parse(String(init?.body ?? "{}")) as {
+                            expected_volume_id?: string;
+                            expected_generation?: number;
+                        };
+                        if (body.expected_volume_id !== currentVol.id) {
+                            return jsonResponse(409, {
+                                error: { code: "conflict", message: "volume recreated" },
+                            });
+                        }
+                        if (body.expected_generation !== currentVol.generation) {
+                            return jsonResponse(409, {
+                                error: { code: "conflict", message: "generation mismatch" },
+                            });
+                        }
+                        currentVol = { ...currentVol, generation: currentVol.generation + 1 };
+                        return jsonResponse(200, {
+                            id: `cmt_${currentVol.generation}`,
+                            volume_id: currentVol.id,
+                            generation: currentVol.generation,
+                            total_bytes: 10,
+                            file_count: 1,
+                        });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+
+            // 1. Same-ID generation conflict retries and succeeds
+            const volSame = await Volume.get(identityClient, "identity-vol");
+            currentVol = { ...currentVol, generation: 3 }; // concurrent writer bumped generation on same vol_A
+            commitAttempts = 0;
+            const cOk = await volSame.putBytes("ok.txt", "hello", { client: identityClient });
+            expect(cOk.generation).toBe(4);
+            expect(cOk.volumeId).toBe("vol_A");
+            expect(commitAttempts).toBe(2);
+
+            // 2. Recreated volume (vol_A -> vol_B): removeFile refuses to send a 2nd commit and keeps vol_A
+            const volForDelete = await Volume.get(identityClient, "identity-vol");
+            expect(volForDelete.id).toBe("vol_A");
+            currentVol = { ...currentVol, id: "vol_B", generation: 0 };
+            commitAttempts = 0;
+            await expect(volForDelete.removeFile("model.bin", { client: identityClient })).rejects.toMatchObject({
+                code: "conflict",
+                details: {
+                    expected_volume_id: "vol_A",
+                    current_volume_id: "vol_B",
+                },
+            });
+            expect(commitAttempts).toBe(1);
+            expect(volForDelete.id).toBe("vol_A");
+
+            // 3. Recreated volume (vol_A -> vol_B): putBytes also refuses to send a 2nd commit
+            commitAttempts = 0;
+            await expect(
+                volForDelete.putBytes("weights.bin", "payload", { client: identityClient }),
+            ).rejects.toMatchObject({
+                code: "conflict",
+                details: {
+                    expected_volume_id: "vol_A",
+                    current_volume_id: "vol_B",
+                },
+            });
+            expect(commitAttempts).toBe(1);
+            expect(volForDelete.id).toBe("vol_A");
+        });
+
+        it("N3: Volume.listFiles rejects unsupported historical generation and filters recursive: false across pages", async () => {
+            const seenUrls: string[] = [];
+            const listClient = new HedraClient({
+                apiKey: "sk_vol_list",
+                baseUrl: "https://vol-list.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input) => {
+                    const urlStr = String(input);
+                    seenUrls.push(urlStr);
+                    const url = new URL(urlStr);
+                    const after = url.searchParams.get("after");
+                    if (!after) {
+                        return jsonResponse(200, {
+                            files: [
+                                { path: "models/a.bin", size_bytes: 10 },
+                                { path: "models/v1/nested.bin", size_bytes: 20 },
+                            ],
+                            next: "models/v1/nested.bin",
+                        });
+                    }
+                    return jsonResponse(200, {
+                        files: [
+                            { path: "models/b.bin", size_bytes: 30 },
+                            { path: "models/v2/deep/file.bin", size_bytes: 40 },
+                            { path: "models_other/x.bin", size_bytes: 50 },
+                        ],
+                        next: null,
+                    });
+                },
+            });
+
+            const vol = Volume.fromName("list-vol");
+
+            // Historical generation listing must fail explicitly instead of silently returning current generation
+            await expect(vol.listFiles(listClient, { generation: 1 })).rejects.toMatchObject({
+                name: "SandboxStreamError",
+                code: "unimplemented",
+            });
+            expect(seenUrls).toHaveLength(0);
+
+            // Non-recursive listing across 2 pages filters to direct children only and omits unsupported params
+            const nonRecursive = await vol.listFiles(listClient, { path: "models/", recursive: false });
+            expect(nonRecursive.map((f) => f.path)).toEqual(["models/a.bin", "models/b.bin"]);
+            expect(seenUrls).toHaveLength(2);
+            expect(seenUrls[0]).not.toContain("recursive=");
+            expect(seenUrls[0]).not.toContain("generation=");
+
+            // Recursive listing returns all files across pages
+            const recursive = await vol.listFiles(listClient, { path: "models/", recursive: true });
+            expect(recursive.map((f) => f.path)).toEqual([
+                "models/a.bin",
+                "models/v1/nested.bin",
+                "models/b.bin",
+                "models/v2/deep/file.bin",
+                "models_other/x.bin",
+            ]);
+        });
+
+        it("N4: Volume.putBytes & removeFile honor AbortSignal across verify, conflict reload, and commit", async () => {
+            // 1. Abort inside presigned PUT response -> no verify, no commit
+            const acAfterPut = new AbortController();
+            let verifyCalls = 0;
+            let commitCalls = 0;
+            const afterPutClient = new HedraClient({
+                apiKey: "sk_vol_abort",
+                baseUrl: "https://vol-abort.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/files/upload-url")) {
+                        return jsonResponse(200, {
+                            exists: false,
+                            upload: { url: "https://blob.hedra.test/put-obj", headers: {} },
+                        });
+                    }
+                    if (url === "https://blob.hedra.test/put-obj") {
+                        acAfterPut.abort();
+                        return new Response("", { status: 200 });
+                    }
+                    if (url.endsWith("/files/verify")) {
+                        verifyCalls++;
+                        return jsonResponse(200, { ok: true });
+                    }
+                    if (url.endsWith("/commit")) {
+                        commitCalls++;
+                        return jsonResponse(200, {
+                            id: "c1",
+                            volume_id: "v1",
+                            generation: 1,
+                            total_bytes: 1,
+                            file_count: 1,
+                        });
+                    }
+                    if (init?.method === "GET" && url.endsWith("/sandboxes/volumes/abort-vol")) {
+                        return jsonResponse(200, { id: "v1", name: "abort-vol", generation: 0 });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const vol1 = await Volume.get(afterPutClient, "abort-vol");
+            await expect(
+                vol1.putBytes("a.bin", new Uint8Array(8 * 1024 * 1024 + 8), {
+                    client: afterPutClient,
+                    signal: acAfterPut.signal,
+                }),
+            ).rejects.toMatchObject({ code: "cancelled" });
+            expect(verifyCalls).toBe(0);
+            expect(commitCalls).toBe(0);
+
+            // 2. Abort during files/verify -> no commit
+            const acDuringVerify = new AbortController();
+            verifyCalls = 0;
+            commitCalls = 0;
+            const duringVerifyClient = new HedraClient({
+                apiKey: "sk_vol_abort2",
+                baseUrl: "https://vol-abort2.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/files/upload-url")) {
+                        return jsonResponse(200, { exists: true });
+                    }
+                    if (url.endsWith("/files/verify")) {
+                        verifyCalls++;
+                        acDuringVerify.abort();
+                        if (init?.signal?.aborted) {
+                            throw new DOMException("Aborted", "AbortError");
+                        }
+                        return jsonResponse(200, { ok: true });
+                    }
+                    if (url.endsWith("/commit")) {
+                        commitCalls++;
+                        return jsonResponse(200, {
+                            id: "c1",
+                            volume_id: "v1",
+                            generation: 1,
+                            total_bytes: 1,
+                            file_count: 1,
+                        });
+                    }
+                    if (url.endsWith("/sandboxes/volumes/abort-vol")) {
+                        return jsonResponse(200, { id: "v1", name: "abort-vol", generation: 0 });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const vol2 = await Volume.get(duringVerifyClient, "abort-vol");
+            await expect(
+                vol2.putBytes("b.bin", new Uint8Array(8 * 1024 * 1024 + 8), {
+                    client: duringVerifyClient,
+                    signal: acDuringVerify.signal,
+                }),
+            ).rejects.toMatchObject({ code: "cancelled" });
+            expect(verifyCalls).toBe(1);
+            expect(commitCalls).toBe(0);
+
+            // 3. Abort after first 409 conflict (during reload) -> no 2nd commit
+            const acAfterConflict = new AbortController();
+            commitCalls = 0;
+            let reloads = 0;
+            const conflictAbortClient = new HedraClient({
+                apiKey: "sk_vol_abort3",
+                baseUrl: "https://vol-abort3.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/files/upload-url")) {
+                        return jsonResponse(200, { exists: true });
+                    }
+                    if (url.endsWith("/commit")) {
+                        commitCalls++;
+                        return jsonResponse(409, { error: { code: "conflict", message: "stale generation" } });
+                    }
+                    if (url.endsWith("/sandboxes/volumes/abort-vol")) {
+                        reloads++;
+                        if (reloads > 1) {
+                            acAfterConflict.abort();
+                            if (init?.signal?.aborted) {
+                                throw new DOMException("Aborted", "AbortError");
+                            }
+                        }
+                        return jsonResponse(200, { id: "v1", name: "abort-vol", generation: reloads });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const vol3 = await Volume.get(conflictAbortClient, "abort-vol");
+            await expect(
+                vol3.putBytes("c.bin", "data", { client: conflictAbortClient, signal: acAfterConflict.signal }),
+            ).rejects.toMatchObject({ code: "cancelled" });
+            expect(commitCalls).toBe(1);
+
+            // 4. Abort while POST /commit is already in flight -> preserves outcome_unknown: true
+            const acInFlightCommit = new AbortController();
+            const inFlightCommitClient = new HedraClient({
+                apiKey: "sk_vol_abort4",
+                baseUrl: "https://vol-abort4.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/volumes/abort-vol")) {
+                        return jsonResponse(200, { id: "v1", name: "abort-vol", generation: 0 });
+                    }
+                    if (url.endsWith("/commit")) {
+                        return await new Promise<Response>((_resolve, reject) => {
+                            init?.signal?.addEventListener(
+                                "abort",
+                                () => reject(new DOMException("Aborted", "AbortError")),
+                                {
+                                    once: true,
+                                },
+                            );
+                            setTimeout(() => acInFlightCommit.abort(), 15);
+                        });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const vol4 = await Volume.get(inFlightCommitClient, "abort-vol");
+            await expect(
+                vol4.removeFile("c.bin", { client: inFlightCommitClient, signal: acInFlightCommit.signal }),
+            ).rejects.toMatchObject({
+                code: "cancelled",
+                details: { outcome_unknown: true },
+            });
+        });
+
+        it("Agy 2.1: writeGrpcFrame preserves gRPC status errors on backpressured FsWrite (retries UNAUTHENTICATED and surfaces PERMISSION_DENIED)", async () => {
+            let fsWriteCalls = 0;
+            let mintCount = 0;
+            let mode: "unauth_then_ok" | "permission_denied" = "unauth_then_ok";
+
+            const fakeGrpcClient = {
+                FsWrite: (_md: grpc.Metadata, cb: (err: grpc.ServiceError | null, res?: FsWriteResponse) => void) => {
+                    fsWriteCalls++;
+                    const attempt = fsWriteCalls;
+                    const emitter = new EventEmitter() as EventEmitter & {
+                        write(chunk: FsWriteChunk): boolean;
+                        end(): void;
+                        cancel(): void;
+                    };
+                    emitter.write = () => {
+                        if (mode === "unauth_then_ok" && attempt === 1) {
+                            queueMicrotask(() => {
+                                emitter.emit("status", {
+                                    code: grpc.status.UNAUTHENTICATED,
+                                    details: "token expired",
+                                });
+                                cb({
+                                    code: grpc.status.UNAUTHENTICATED,
+                                    details: "token expired",
+                                    name: "Error",
+                                    message: "token expired",
+                                    metadata: new grpc.Metadata(),
+                                });
+                            });
+                            return false;
+                        }
+                        if (mode === "permission_denied") {
+                            queueMicrotask(() => {
+                                emitter.emit("status", {
+                                    code: grpc.status.PERMISSION_DENIED,
+                                    details: "write denied",
+                                });
+                                cb({
+                                    code: grpc.status.PERMISSION_DENIED,
+                                    details: "write denied",
+                                    name: "Error",
+                                    message: "write denied",
+                                    metadata: new grpc.Metadata(),
+                                });
+                            });
+                            return false;
+                        }
+                        return true;
+                    };
+                    emitter.end = () => {
+                        queueMicrotask(() => cb(null, { bytesWritten: 5 }));
+                    };
+                    emitter.cancel = () => {};
+                    return emitter as unknown as grpc.ClientWritableStream<FsWriteChunk>;
+                },
+                close: () => {},
+            } as unknown as SessionServiceGrpcClient;
+
+            const manager = new SandboxSessionManager(async () => {
+                mintCount++;
+                return {
+                    token: `tok-fswrite-${mintCount}`,
+                    brokerUrl: "https://fake.broker:443",
+                    expiresAt: new Date(Date.now() + 3600_000),
+                };
+            });
+            // Inject fake gRPC client directly into manager's client pool
+            (manager as unknown as { clients: Map<string, SessionServiceGrpcClient> }).clients.set(
+                "https://fake.broker:443",
+                fakeGrpcClient,
+            );
+
+            const sfs = createSandboxFilesystem(manager, "sb_fswrite", 0);
+
+            // 1. Backpressured UNAUTHENTICATED 'status' triggers token refresh & succeeds on retry
+            const info = await sfs.write("/workspace/big.bin", "hello");
+            expect(info.size).toBe(5);
+            expect(fsWriteCalls).toBe(2);
+            expect(mintCount).toBe(2);
+
+            // 2. Backpressured PERMISSION_DENIED 'status' surfaces permission_denied (not cancelled)
+            mode = "permission_denied";
+            await expect(sfs.write("/workspace/denied.bin", "hello")).rejects.toMatchObject({
+                code: "permission_denied",
+            });
+        });
+
+        it("Opus #4 / Agy 2.2: PortForward does not retry UNAUTHENTICATED after initial metadata clears the replay buffer", async () => {
+            let pfCalls = 0;
+            const fakeGrpcClient = {
+                PortForward: () => {
+                    pfCalls++;
+                    const emitter = new EventEmitter() as EventEmitter & {
+                        write(chunk: PortClientFrame): boolean;
+                        end(): void;
+                        cancel(): void;
+                        pause(): void;
+                        resume(): void;
+                    };
+                    let sawData = false;
+                    emitter.write = (frame: PortClientFrame) => {
+                        if (frame.frame === "open") {
+                            queueMicrotask(() => {
+                                emitter.emit("metadata", new grpc.Metadata());
+                            });
+                        } else if (frame.frame === "data" && !sawData) {
+                            sawData = true;
+                            queueMicrotask(() => {
+                                emitter.emit("error", {
+                                    code: grpc.status.UNAUTHENTICATED,
+                                    details: "auth rejected after headers",
+                                });
+                            });
+                        }
+                        return true;
+                    };
+                    emitter.end = () => {};
+                    emitter.cancel = () => {};
+                    emitter.pause = () => {};
+                    emitter.resume = () => {};
+                    return emitter as unknown as grpc.ClientDuplexStream<PortClientFrame, PortServerFrame>;
+                },
+                close: () => {},
+            } as unknown as SessionServiceGrpcClient;
+
+            const manager = new SandboxSessionManager(async () => ({
+                token: "tok-pf-meta",
+                brokerUrl: "https://pf-meta.broker:443",
+                expiresAt: new Date(Date.now() + 3600_000),
+            }));
+            (manager as unknown as { clients: Map<string, SessionServiceGrpcClient> }).clients.set(
+                "https://pf-meta.broker:443",
+                fakeGrpcClient,
+            );
+
+            const stream = createSandboxStreamInternal(manager, "sb_pf_meta", 0);
+            const pf = await stream.portForward(8080);
+            try {
+                await new Promise<void>((resolve) => {
+                    const sock = net.createConnection({ host: pf.localHost, port: pf.localPort }, () => {
+                        sock.write("GET / HTTP/1.1\r\n\r\n");
+                    });
+                    sock.on("error", () => {});
+                    sock.on("close", () => resolve());
+                });
+                expect(pfCalls).toBe(1);
+            } finally {
+                await pf.close();
+            }
+        });
+
+        it("Opus #1 / Agy 2.3: Image.build retries transient poll errors and cancels promptly when a poll stalls past timeout", async () => {
+            // 1. Transient poll failure (network error) retries and succeeds
+            let pollCount = 0;
+            const flakyPollClient = new HedraClient({
+                apiKey: "sk_img_poll",
+                baseUrl: "https://img-poll.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/builds")) {
+                        return jsonResponse(201, { id: "bld_flaky", status: "queued" });
+                    }
+                    if (url.endsWith("/sandboxes/builds/bld_flaky")) {
+                        pollCount++;
+                        if (pollCount === 1) {
+                            throw new TypeError("fetch failed");
+                        }
+                        return jsonResponse(200, {
+                            id: "bld_flaky",
+                            status: "succeeded",
+                            image: "registry.hedra.local/img:flaky-ok",
+                        });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const imgRef = await Image.fromRegistry("alpine:3.20")
+                .runCommands("echo flaky")
+                .build(flakyPollClient, { pollInterval: 0.01, timeout: 5 });
+            expect(imgRef).toBe("registry.hedra.local/img:flaky-ok");
+            expect(pollCount).toBe(2);
+
+            // 2. Stalled GET poll is bounded by remaining timeout, cancels the build, and reports buildId
+            let cancelCalled = false;
+            const stalledPollClient = new HedraClient({
+                apiKey: "sk_img_stall",
+                baseUrl: "https://img-stall.hedra.test/v3",
+                maxRetries: 0,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/sandboxes/builds")) {
+                        return jsonResponse(201, { id: "bld_stalled", status: "building" });
+                    }
+                    if (url.endsWith("/sandboxes/builds/bld_stalled/cancel")) {
+                        cancelCalled = true;
+                        return jsonResponse(200, { id: "bld_stalled", status: "cancelled" });
+                    }
+                    if (url.endsWith("/sandboxes/builds/bld_stalled")) {
+                        return await new Promise<Response>((_resolve, reject) => {
+                            init?.signal?.addEventListener(
+                                "abort",
+                                () => reject(init.signal?.reason ?? new DOMException("Timeout", "AbortError")),
+                                { once: true },
+                            );
+                        });
+                    }
+                    return jsonResponse(404, { error: { code: "not_found", message: "unexpected" } });
+                },
+            });
+            const t0 = Date.now();
+            await expect(
+                Image.fromRegistry("alpine:3.20")
+                    .runCommands("echo stall")
+                    .build(stalledPollClient, { pollInterval: 0.02, timeout: 0.25 }),
+            ).rejects.toMatchObject({
+                name: "SandboxBuildError",
+                code: "timeout",
+                buildId: "bld_stalled",
+            });
+            expect(cancelCalled).toBe(true);
+            expect(Date.now() - t0).toBeLessThan(3000);
+        });
+
+        it("Opus #2: exec, spawn, and execTty reject aliased Secret.fromName({ envVar }) while allowing plain refs", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const aliased = Secret.fromName("DB_PASSWORD", { envVar: "PGPASSWORD" });
+            await expect(sb.exec(["env"], { secrets: [aliased] })).rejects.toThrow(/cannot alias envVar/);
+            await expect(sb.spawn(["env"], { secrets: [aliased] })).rejects.toThrow(/cannot alias envVar/);
+            await expect(sb.execTty(["env"], { secrets: [aliased] })).rejects.toThrow(/cannot alias envVar/);
+
+            const plain = Secret.fromName("DB_PASSWORD");
+            const res = await sb.exec(["echo", "ok"], { secrets: [plain] });
+            expect(res.exitCode).toBe(0);
+            expect(broker.recordedExecs[broker.recordedExecs.length - 1]?.secretNames).toEqual(["DB_PASSWORD"]);
+        });
+
+        it("Opus #5 / Agy 2.4: Image.addLocalFile resolves symlinked source files to regular file bytes", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-img-symlink-"));
+            try {
+                const targetFile = path.join(tmp, "real-config.json");
+                const linkFile = path.join(tmp, "config-link.json");
+                await fs.writeFile(targetFile, '{"hello":"symlink-target"}');
+                await fs.symlink(targetFile, linkFile);
+
+                const img = Image.fromRegistry("alpine:3.20").addLocalFile(linkFile, "/app/config.json");
+                await img.build(client, { pollInterval: 0.01 });
+
+                const gz = Array.from(api.uploadedBlobs.values()).pop() as Buffer;
+                const entries = decodeTarArchive(new Uint8Array(zlib.gunzipSync(gz)));
+                const staged = entries.find((e) => e.name.endsWith("config-link.json"));
+                expect(staged).toBeDefined();
+                expect(staged?.type).toBe("file");
+                expect(textDecoder.decode(staged?.data)).toBe('{"hello":"symlink-target"}');
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("Opus #6: SandboxFilesystem.rename fallback refuses renaming onto an existing directory", async () => {
+            const stream = createSandboxStream(client, "sandbox_rename_dir");
+            const sfs = stream.fs;
+            await sfs.mkdir("/workspace/target-dir", { createParents: true });
+            await sfs.writeText("/workspace/source.txt", "keep me");
+
+            broker.unimplementedRename = true;
+            await expect(sfs.rename("/workspace/source.txt", "/workspace/target-dir")).rejects.toMatchObject({
+                code: "failed_precondition",
+            });
+            expect(await sfs.exists("/workspace/source.txt")).toBe(true);
+            expect(await sfs.exists("/workspace/target-dir/source.txt")).toBe(false);
+        });
+
+        it("Opus #7: Secret.fromDotenv parses inline comments after quotes and single-pass double-quote escapes", async () => {
+            const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-dotenv-"));
+            try {
+                const envFile = path.join(tmp, ".env");
+                await fs.writeFile(
+                    envFile,
+                    [
+                        'QUOTED_COMMENT="value" # trailing note',
+                        "SINGLE_COMMENT='single' # trailing note",
+                        'ESCAPED_BS_N="a\\\\nb"',
+                        'REAL_NEWLINE="line1\\nline2"',
+                        'ESCAPED_QUOTE="say \\"hi\\"" # note',
+                    ].join("\n"),
+                );
+                const secret = await Secret.fromDotenv(envFile);
+                expect(secret.resolveInlineEntries()).toEqual({
+                    QUOTED_COMMENT: "value",
+                    SINGLE_COMMENT: "single",
+                    ESCAPED_BS_N: "a\\nb",
+                    REAL_NEWLINE: "line1\nline2",
+                    ESCAPED_QUOTE: 'say "hi"',
+                });
+            } finally {
+                await fs.rm(tmp, { recursive: true, force: true });
+            }
+        });
+
+        it("Opus #8 / Agy 2.5: closeSandboxStreams closes custom-option managers, grpcOptions merges defaults, and failed spawn/execTty start writes clean up timers", async () => {
+            // 1. Custom-option sandboxStream manager is closed by client.closeSandboxStreams()
+            const customClient = new HedraClient({
+                apiKey: "sk_custom_mgr",
+                baseUrl: `${api.baseUrl}/v3`,
+            });
+            const customStream = customClient.sandboxStream("sandbox_custom_mgr", {
+                refreshMarginMs: 1_000,
+                grpcOptions: { "grpc.initial_reconnect_backoff_ms": 500 },
+            });
+            // Check grpcOptions merged defaults rather than dropping them
+            const internalMgr = (
+                customStream as unknown as {
+                    manager: SandboxSessionManager & {
+                        grpcOptions: Record<string, string | number>;
+                        clients: Map<string, SessionServiceGrpcClient>;
+                    };
+                }
+            ).manager;
+            expect(internalMgr.grpcOptions["grpc.max_receive_message_length"]).toBe(
+                DEFAULT_GRPC_OPTIONS["grpc.max_receive_message_length"],
+            );
+            expect(internalMgr.grpcOptions["grpc.initial_reconnect_backoff_ms"]).toBe(500);
+
+            // Inject a spy gRPC client to verify close() is called on closeSandboxStreams()
+            let closedCount = 0;
+            internalMgr.clients.set("https://custom.broker:443", {
+                close: () => {
+                    closedCount++;
+                },
+            } as unknown as SessionServiceGrpcClient);
+
+            customClient.closeSandboxStreams();
+            expect(closedCount).toBe(1);
+
+            // 2. Synchronous throw from call.write on startFrame leaves zero pending timeout timers in spawn() & execTty()
+            vi.useFakeTimers();
+            try {
+                const throwingGrpcClient = {
+                    Exec: () => {
+                        const emitter = new EventEmitter() as EventEmitter & {
+                            write(): boolean;
+                            end(): void;
+                            cancel(): void;
+                        };
+                        emitter.write = () => {
+                            throw new Error("sync write failure");
+                        };
+                        emitter.end = () => {};
+                        emitter.cancel = () => {};
+                        return emitter as unknown as grpc.ClientDuplexStream<ExecClientFrame, ExecServerFrame>;
+                    },
+                    close: () => {},
+                } as unknown as SessionServiceGrpcClient;
+
+                const mgr = new SandboxSessionManager(async () => ({
+                    token: "tok-timer-leak",
+                    brokerUrl: "https://timer.broker:443",
+                    expiresAt: new Date(Date.now() + 3600_000),
+                }));
+                (mgr as unknown as { clients: Map<string, SessionServiceGrpcClient> }).clients.set(
+                    "https://timer.broker:443",
+                    throwingGrpcClient,
+                );
+                const stream = createSandboxStreamInternal(mgr, "sb_timer", 0);
+
+                await expect(stream.spawn(["echo", "x"], { timeoutSeconds: 60 })).rejects.toBeInstanceOf(
+                    SandboxStreamError,
+                );
+                expect(vi.getTimerCount()).toBe(0);
+
+                await expect(stream.execTty(["sh"], { timeoutSeconds: 60 })).rejects.toBeInstanceOf(SandboxStreamError);
+                expect(vi.getTimerCount()).toBe(0);
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it("Opus #9: decodeTarArchive rejects a tar archive truncated at a file boundary without end-of-archive zero blocks", () => {
+            const fullTar = encodeTarArchive([
+                { name: "dir/a.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("alpha") },
+                { name: "dir/b.txt", type: "file", mode: 0o644, mtime: 0, data: textEncoder.encode("beta") },
+            ]);
+            expect(decodeTarArchive(fullTar).map((e) => e.name)).toEqual(["dir/a.txt", "dir/b.txt"]);
+
+            // Truncate cleanly after entry 1 (header 512 + data block 512 = 1024 bytes), dropping entry 2 & trailer
+            const truncatedAtBoundary = fullTar.subarray(0, 1024);
+            expect(() => decodeTarArchive(truncatedAtBoundary)).toThrow(/end-of-archive/);
         });
     });
 });

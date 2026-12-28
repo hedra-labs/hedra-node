@@ -6,6 +6,7 @@ import type { SandboxSessionManager } from "./session.js";
 import { concatUint8Arrays } from "./tar.js";
 
 const STDIN_CHUNK_SIZE = 32 << 10;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -62,18 +63,31 @@ export function writeGrpcFrame<T>(
             cleanup();
             reject(new SandboxStreamError("cancelled", "gRPC stream closed before write drained"));
         };
+        const onStatus = (status: unknown): void => {
+            cleanup();
+            if (
+                typeof status === "object" &&
+                status !== null &&
+                typeof (status as { code?: unknown }).code === "number" &&
+                (status as { code: number }).code !== 0
+            ) {
+                reject(fromGrpcError(status));
+                return;
+            }
+            reject(new SandboxStreamError("cancelled", "gRPC stream closed before write drained"));
+        };
         const cleanup = (): void => {
             remove("drain", onDrain);
             remove("error", onError);
             remove("close", onClosed);
             remove("end", onClosed);
-            remove("status", onClosed);
+            remove("status", onStatus);
         };
         call.once("drain", onDrain);
         call.once("error", onError);
         call.once("close", onClosed);
         call.once("end", onClosed);
-        call.once("status", onClosed);
+        call.once("status", onStatus);
     });
 }
 
@@ -253,6 +267,11 @@ export function resolveExecSecretsAndEnv(options?: {
                 addSecretName(item);
             } else if (item instanceof Secret) {
                 if (item.kind === "ref" && item.name) {
+                    if (item.envVar !== undefined && item.envVar !== item.name) {
+                        throw new Error(
+                            `Secret.fromName(${JSON.stringify(item.name)}, { envVar: ${JSON.stringify(item.envVar)} }) cannot alias envVar in exec/spawn/execTty; pass it to Sandbox.create({ secrets: [...] }) instead`,
+                        );
+                    }
                     addSecretName(item.name);
                 } else if (item.kind === "dict") {
                     Object.assign(mergedEnv, item.resolveInlineEntries());
@@ -377,21 +396,23 @@ export class SandboxProcess {
 
         if (this.timeoutSeconds !== undefined && this.timeoutSeconds > 0) {
             const deadlineMs = computeClientExecDeadlineMs(this.timeoutSeconds);
-            this.timeoutTimer = setTimeout(() => {
-                this.timeoutTimer = undefined;
-                if (this.finalized || this._returncode !== null) {
-                    return;
-                }
-                this._timedOut = true;
-                this.killed = true;
-                this._returncode = 124;
-                try {
-                    this.call.cancel();
-                } catch {
-                    // ignore
-                }
-                this.finalize();
-            }, deadlineMs);
+            if (deadlineMs <= MAX_SET_TIMEOUT_MS) {
+                this.timeoutTimer = setTimeout(() => {
+                    this.timeoutTimer = undefined;
+                    if (this.finalized || this._returncode !== null) {
+                        return;
+                    }
+                    this._timedOut = true;
+                    this.killed = true;
+                    this._returncode = 124;
+                    try {
+                        this.call.cancel();
+                    } catch {
+                        // ignore
+                    }
+                    this.finalize();
+                }, deadlineMs);
+            }
         }
 
         this.attachCall(call, internalOptions?.retryCtx?.initialToken ?? "", 0);
@@ -632,6 +653,7 @@ export class SandboxProcess {
                 await writeGrpcFrame(call, startFrame);
             } catch (err) {
                 if (!proc.retryingAuth && !isGrpcAuthError(err)) {
+                    await proc.kill();
                     throw fromGrpcError(err);
                 }
             }

@@ -112,6 +112,7 @@ export interface VolumeReadFileOptions {
 
 export interface VolumeRemoveFileOptions {
     client?: SandboxHttpClient;
+    signal?: AbortSignal;
 }
 
 export interface VolumeCommitsOptions {
@@ -360,23 +361,26 @@ export class Volume {
         return { name: this.name, path: validateMountPath(mountPath) };
     }
 
+    private async fetchInfo(client: SandboxHttpClient, signal?: AbortSignal): Promise<VolumeInfo> {
+        try {
+            const { data } = await apiRequest(client, "GET", `sandboxes/volumes/${encodeURIComponent(this.name)}`, {
+                abortSignal: signal,
+            });
+            return volumeInfoFromRecord(asRecord(data), this.name);
+        } catch (err) {
+            mapVolumeError(err, `GET /sandboxes/volumes/${this.name}`, true);
+        }
+    }
+
     /**
      * Reload volume metadata (`id`, `generation`, `fileCount`, `totalBytes`,
      * `storageClass`) from `GET /sandboxes/volumes/{name}`.
      */
     public async reload(client?: SandboxHttpClient): Promise<Volume> {
         const resolvedClient = client ?? getDefaultSandboxClient();
-        try {
-            const { data } = await apiRequest(
-                resolvedClient,
-                "GET",
-                `sandboxes/volumes/${encodeURIComponent(this.name)}`,
-            );
-            this.applyInfo(volumeInfoFromRecord(asRecord(data), this.name));
-            return this;
-        } catch (err) {
-            mapVolumeError(err, `GET /sandboxes/volumes/${this.name}`, true);
-        }
+        const info = await this.fetchInfo(resolvedClient);
+        this.applyInfo(info);
+        return this;
     }
 
     // ------------------------------------------------------------ Static Lifecycle
@@ -535,19 +539,39 @@ export class Volume {
             puts: Array<{ path: string; sha256: string; size_bytes: number; mode?: number }>;
             deletes?: string[];
         },
+        signal?: AbortSignal,
     ): Promise<VolumeCommit> {
-        if (this._generation === undefined) {
-            await this.reload(client);
+        if (signal?.aborted) {
+            throw new SandboxStreamError("cancelled", "volume commit aborted");
         }
+        if (this._generation === undefined) {
+            const initialInfo = await this.fetchInfo(client, signal);
+            if (this._id !== undefined && initialInfo.id !== undefined && initialInfo.id !== this._id) {
+                throw new SandboxStreamError(
+                    "conflict",
+                    `volume ${this.name} identity changed from ${this._id} to ${initialInfo.id}; refusing to commit against a different volume`,
+                    {
+                        volume: this.name,
+                        expected_volume_id: this._id,
+                        current_volume_id: initialInfo.id,
+                    },
+                );
+            }
+            this.applyInfo(initialInfo);
+        }
+        const pinnedVolumeId = this._id;
         const quoted = encodeURIComponent(this.name);
 
         for (let attempt = 0; attempt <= MAX_COMMIT_RETRIES; attempt++) {
+            if (signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "volume commit aborted");
+            }
             const body: Record<string, unknown> = {
                 expected_generation: this._generation ?? 0,
                 puts: mutation.puts,
             };
-            if (this._id !== undefined) {
-                body.expected_volume_id = this._id;
+            if (pinnedVolumeId !== undefined) {
+                body.expected_volume_id = pinnedVolumeId;
             }
             if (mutation.deletes && mutation.deletes.length > 0) {
                 body.deletes = mutation.deletes;
@@ -556,13 +580,40 @@ export class Volume {
             try {
                 const { data } = await apiRequest(client, "POST", `sandboxes/volumes/${quoted}/commit`, {
                     json: body,
+                    abortSignal: signal,
                 });
                 const commit = volumeCommitFromRecord(asRecord(data));
                 this.applyCommit(commit);
                 return commit;
             } catch (err) {
+                if (signal?.aborted) {
+                    const details =
+                        err instanceof SandboxStreamError
+                            ? { ...err.details, volume: this.name, outcome_unknown: true }
+                            : { volume: this.name, outcome_unknown: true };
+                    throw new SandboxStreamError(
+                        "cancelled",
+                        "volume commit aborted after request was submitted; outcome is unknown",
+                        details,
+                    );
+                }
                 if (isCasConflict(err) && attempt < MAX_COMMIT_RETRIES) {
-                    await this.reload(client);
+                    if (signal?.aborted) {
+                        throw new SandboxStreamError("cancelled", "volume commit aborted");
+                    }
+                    const freshInfo = await this.fetchInfo(client, signal);
+                    if (pinnedVolumeId !== undefined && freshInfo.id !== undefined && freshInfo.id !== pinnedVolumeId) {
+                        throw new SandboxStreamError(
+                            "conflict",
+                            `volume ${this.name} identity changed from ${pinnedVolumeId} to ${freshInfo.id}; refusing to retry commit against a different volume`,
+                            {
+                                volume: this.name,
+                                expected_volume_id: pinnedVolumeId,
+                                current_volume_id: freshInfo.id,
+                            },
+                        );
+                    }
+                    this.applyInfo(freshInfo);
                     continue;
                 }
                 mapVolumeError(err, `POST /sandboxes/volumes/${this.name}/commit`, true);
@@ -628,10 +679,15 @@ export class Volume {
             }
         }
 
+        if (options?.signal?.aborted) {
+            throw new SandboxStreamError("cancelled", "volume upload aborted");
+        }
+
         if (sizeBytes > VERIFY_THRESHOLD_BYTES) {
             try {
                 await apiRequest(client, "POST", `sandboxes/volumes/${quoted}/files/verify`, {
                     json: { sha256, size_bytes: sizeBytes },
+                    abortSignal: options?.signal,
                 });
             } catch (err) {
                 mapVolumeError(err, `POST /sandboxes/volumes/${this.name}/files/verify`, true);
@@ -646,7 +702,7 @@ export class Volume {
         if (options?.mode !== undefined) {
             putEntry.mode = options.mode;
         }
-        return this.commitWithCasRetry(client, { puts: [putEntry] });
+        return this.commitWithCasRetry(client, { puts: [putEntry] }, options?.signal);
     }
 
     /**
@@ -779,7 +835,7 @@ export class Volume {
     public async removeFile(remotePath: string, options?: VolumeRemoveFileOptions): Promise<VolumeCommit> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const client = options?.client ?? getDefaultSandboxClient();
-        return this.commitWithCasRetry(client, { puts: [], deletes: [cleanPath] });
+        return this.commitWithCasRetry(client, { puts: [], deletes: [cleanPath] }, options?.signal);
     }
 
     /**
@@ -816,6 +872,14 @@ export class Volume {
         const options = hasClient ? maybeOptions : (clientOrOptions as VolumeListFilesOptions | undefined);
         const client: SandboxHttpClient = hasClient ? clientOrOptions : (options?.client ?? getDefaultSandboxClient());
 
+        if (options?.generation !== undefined) {
+            throw new SandboxStreamError(
+                "unimplemented",
+                "listing files for a specific volume generation is not supported by /v3/sandboxes/volumes/{name}/files; only the current generation can be listed",
+                { volume: this.name, generation: options.generation },
+            );
+        }
+
         const baseParams: Record<string, string | number | boolean | undefined> = {};
         if (options?.path !== undefined) {
             const prefix = options.path.replace(/^\/+/, "");
@@ -824,16 +888,32 @@ export class Volume {
             }
             baseParams.path = options.path;
         }
-        if (options?.recursive !== undefined) {
-            baseParams.recursive = options.recursive;
-        }
-        if (options?.generation !== undefined) {
-            baseParams.generation = options.generation;
-        }
 
         const results: VolumeFileEntry[] = [];
         const seenAfter = new Set<string>();
         let after: string | undefined;
+
+        const filterResults = (entries: VolumeFileEntry[]): VolumeFileEntry[] => {
+            if (options?.recursive !== false) {
+                return entries;
+            }
+            const rawPrefix = options?.path ? options.path.replace(/^\/+/, "").replace(/\/+$/, "") : "";
+            const dirPrefix = rawPrefix ? `${rawPrefix}/` : "";
+            return entries.filter((entry) => {
+                const normPath = entry.path.replace(/^\/+/, "").replace(/\/+$/, "");
+                if (!dirPrefix) {
+                    return normPath.length > 0 && !normPath.includes("/");
+                }
+                if (normPath === rawPrefix) {
+                    return true;
+                }
+                if (!normPath.startsWith(dirPrefix)) {
+                    return false;
+                }
+                const rel = normPath.slice(dirPrefix.length);
+                return rel.length > 0 && !rel.includes("/");
+            });
+        };
 
         try {
             while (true) {
@@ -851,7 +931,7 @@ export class Volume {
                     for (const item of data) {
                         results.push(volumeFileFromRecord(asRecord(item)));
                     }
-                    return results;
+                    return filterResults(results);
                 }
                 const rec = asRecord(data);
                 const rawItems = Array.isArray(rec.files)
@@ -866,7 +946,7 @@ export class Volume {
                 }
                 const nextToken = rec.next;
                 if (typeof nextToken !== "string" || !nextToken || seenAfter.has(nextToken)) {
-                    return results;
+                    return filterResults(results);
                 }
                 seenAfter.add(nextToken);
                 after = nextToken;

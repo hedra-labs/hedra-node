@@ -290,12 +290,14 @@ export function decodeTarArchive(raw: Uint8Array): DecodedTarEntry[] {
     let nextLongLink: string | undefined;
     let nextPax: Record<string, string> = {};
     let globalPax: Record<string, string> = {};
+    let sawEofMarker = false;
 
     while (offset + BLOCK_SIZE <= raw.length) {
         const header = raw.subarray(offset, offset + BLOCK_SIZE);
         offset += BLOCK_SIZE;
 
         if (isZeroBlock(header)) {
+            sawEofMarker = true;
             if (offset + BLOCK_SIZE <= raw.length && isZeroBlock(raw.subarray(offset, offset + BLOCK_SIZE))) {
                 break;
             }
@@ -400,6 +402,10 @@ export function decodeTarArchive(raw: Uint8Array): DecodedTarEntry[] {
             linkname,
             data: type === "file" ? data.slice() : new Uint8Array(0),
         });
+    }
+
+    if (raw.length > 0 && !sawEofMarker) {
+        throw new SandboxStreamError("internal", "corrupt tar stream: unexpected EOF (missing end-of-archive marker)");
     }
 
     return entries;

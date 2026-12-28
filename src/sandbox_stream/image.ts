@@ -471,8 +471,10 @@ async function packBuildContext(
             const ignoreText = await fs.readFile(dockerignorePath, "utf-8");
             hasDockerignore = true;
             rules = parseIgnorePatterns(ignoreText.split(/\r?\n/));
-        } catch {
-            // No .dockerignore
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+                throw err;
+            }
         }
         const ctxEntries = await walkDirectoryEntries(root, rules, hasDockerignore);
         if (stagedSources.length > 0) {
@@ -497,7 +499,8 @@ async function packBuildContext(
             if (!st.isFile()) {
                 throw new Error(`addLocalFile: ${JSON.stringify(staged.localPath)} is not a regular file`);
             }
-            rawEntries.push({ arcname: staged.stagePrefix, fullPath: src });
+            const resolvedSrc = await fs.realpath(src);
+            rawEntries.push({ arcname: staged.stagePrefix, fullPath: resolvedSrc });
         } else {
             if (!st) {
                 throw new Error(`addLocalDir: ${JSON.stringify(staged.localPath)} does not exist`);
@@ -1327,6 +1330,28 @@ export class Image {
             );
         };
 
+        const isTransientBuildPollError = (err: unknown): boolean => {
+            if (options?.signal?.aborted) {
+                return false;
+            }
+            if (err instanceof SandboxUnreachableError) {
+                return true;
+            }
+            if (err instanceof SandboxStreamError) {
+                const status = err.details.http_status;
+                return (
+                    err.code === "unreachable" ||
+                    err.code === "unavailable" ||
+                    err.code === "timeout" ||
+                    status === 429 ||
+                    (typeof status === "number" && status >= 500)
+                );
+            }
+            return false;
+        };
+        let consecutiveTransientPollErrors = 0;
+        let pollRetryBackoffMs = 250;
+
         try {
             while (true) {
                 const status = String(buildData.status ?? "");
@@ -1376,13 +1401,60 @@ export class Image {
                 const remainingMs = deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : pollInterval * 1000;
                 await sleepMs(Math.min(pollInterval * 1000, remainingMs), options?.signal);
 
-                const { data: nextRaw } = await apiRequest(
-                    client,
-                    "GET",
-                    `sandboxes/builds/${encodeURIComponent(buildId)}`,
-                    { abortSignal: options?.signal },
-                );
-                buildData = asRecord(nextRaw);
+                if (deadlineMs !== null && Date.now() >= deadlineMs) {
+                    const cancelled = await cancelBuild();
+                    throw new SandboxBuildError("timeout", `image build ${buildId} timed out after ${timeout}s`, {
+                        buildId,
+                        details: cancelled ? undefined : { cleanup_failed: true },
+                    });
+                }
+
+                const pollTimeoutSeconds =
+                    deadlineMs !== null ? Math.min(60, Math.max(0.1, (deadlineMs - Date.now()) / 1000)) : undefined;
+                try {
+                    const { data: nextRaw } = await apiRequest(
+                        client,
+                        "GET",
+                        `sandboxes/builds/${encodeURIComponent(buildId)}`,
+                        {
+                            abortSignal: options?.signal,
+                            ...(pollTimeoutSeconds !== undefined ? { timeoutInSeconds: pollTimeoutSeconds } : {}),
+                        },
+                    );
+                    buildData = asRecord(nextRaw);
+                    consecutiveTransientPollErrors = 0;
+                    pollRetryBackoffMs = 250;
+                } catch (pollErr) {
+                    if (isTransientBuildPollError(pollErr)) {
+                        consecutiveTransientPollErrors++;
+                        if (deadlineMs !== null) {
+                            const postRemainingMs = deadlineMs - Date.now();
+                            if (postRemainingMs <= 0) {
+                                const cancelled = await cancelBuild();
+                                throw new SandboxBuildError(
+                                    "timeout",
+                                    `image build ${buildId} timed out after ${timeout}s`,
+                                    {
+                                        buildId,
+                                        details: cancelled ? undefined : { cleanup_failed: true },
+                                    },
+                                );
+                            }
+                            await sleepMs(Math.min(pollRetryBackoffMs, postRemainingMs), options?.signal);
+                            pollRetryBackoffMs = Math.min(pollRetryBackoffMs * 2, 2000);
+                            continue;
+                        }
+                        if (consecutiveTransientPollErrors <= 5) {
+                            await sleepMs(pollRetryBackoffMs, options?.signal);
+                            pollRetryBackoffMs = Math.min(pollRetryBackoffMs * 2, 2000);
+                            continue;
+                        }
+                    }
+                    if (pollErr instanceof SandboxStreamError && pollErr.details.build_id === undefined) {
+                        pollErr.details.build_id = buildId;
+                    }
+                    throw pollErr;
+                }
             }
         } catch (err) {
             if (options?.signal?.aborted && !cancelSent) {
