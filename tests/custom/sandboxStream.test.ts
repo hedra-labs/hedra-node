@@ -10650,5 +10650,145 @@ void check;
                 }
             }
         }, 20_000);
+
+        it("R8-fswrite follow-up: rejects out-of-range timeoutSeconds before grpc-js and manager.close() cancels hung rename exec fallback", async () => {
+            const stallServer = new grpc.Server();
+            const serviceDef = createSessionServiceDefinition();
+            let execStarted = false;
+            const onExecStart: Array<() => void> = [];
+            stallServer.addService(serviceDef as unknown as grpc.ServiceDefinition, {
+                FsRename: (
+                    _call: grpc.ServerUnaryCall<FsRenameRequest, FsRenameResponse>,
+                    cb: grpc.sendUnaryData<FsRenameResponse>,
+                ) => {
+                    cb({
+                        code: grpc.status.UNIMPLEMENTED,
+                        details: "FsRename not implemented",
+                        name: "Error",
+                        message: "FsRename not implemented",
+                        metadata: new grpc.Metadata(),
+                    });
+                },
+                Exec: (call: grpc.ServerDuplexStream<ExecClientFrame, ExecServerFrame>) => {
+                    call.on("data", () => {
+                        execStarted = true;
+                        for (const fn of onExecStart.splice(0)) {
+                            fn();
+                        }
+                        // Stall forever without returning exitCode
+                    });
+                },
+            });
+            const port = await new Promise<number>((resolve, reject) => {
+                stallServer.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, p) => {
+                    if (err) {
+                        reject(err);
+                    } else {
+                        resolve(p);
+                    }
+                });
+            });
+            const stallAddr = `http://127.0.0.1:${port}`;
+            const mgr = new SandboxSessionManager(
+                async () => ({
+                    token: "tok-ren-stall",
+                    brokerUrl: stallAddr,
+                    expiresAt: new Date(Date.now() + 3600_000),
+                }),
+                { insecure: true },
+            );
+            const stream = createSandboxStreamInternal(mgr, "sb_ren_stall", 0);
+
+            try {
+                // 1. Out-of-range timeoutSeconds (4e11, 0xffffffff + 1) rejects cleanly before calling grpc-js
+                for (const badTimeout of [4e11, 0xffffffff + 1]) {
+                    await expect(stream.fs.write("/workspace/a", "x", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(stream.fs.stat("/workspace/a", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(stream.fs.read("/workspace/a", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(stream.fs.list("/workspace", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(stream.fs.mkdir("/workspace/d", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(stream.fs.remove("/workspace/a", { timeoutSeconds: badTimeout })).rejects.toThrow(
+                        /timeoutSeconds/,
+                    );
+                    await expect(
+                        stream.fs.rename("/workspace/a", "/workspace/b", { timeoutSeconds: badTimeout }),
+                    ).rejects.toThrow(/timeoutSeconds/);
+                }
+
+                // 2. Fallback rename hitting timeout maps to SandboxStreamError("timeout"), not "invalid_argument"
+                await expect(
+                    stream.fs.rename("/workspace/a", "/workspace/b", { timeoutSeconds: 0.12 }),
+                ).rejects.toMatchObject({ code: "timeout" });
+
+                // 3. manager.close() cancels a hung exec-fallback rename promptly (no multi-second hang)
+                execStarted = false;
+                const hungRename = stream.fs.rename("/workspace/a", "/workspace/b");
+                if (!execStarted) {
+                    await new Promise<void>((resolve) => onExecStart.push(resolve));
+                }
+                const t0 = Date.now();
+                mgr.close();
+                await expect(hungRename).rejects.toMatchObject({ code: "cancelled" });
+                expect(Date.now() - t0).toBeLessThan(2000);
+            } finally {
+                mgr.close();
+                stallServer.forceShutdown();
+            }
+        });
+
+        it("R8-managers follow-up: custom-option handle reused after closeSandboxStreams re-registers and closes on subsequent closeSandboxStreams", async () => {
+            const c = new HedraClient({
+                apiKey: "sk_r8_reopen",
+                baseUrl: api.baseUrl,
+            });
+            const created = await c.sandboxes.create({ name: "reopen-custom", wait: false });
+            const stream1 = c.sandboxStream(created.id, { insecure: true });
+            const sb1 = await c.sandboxes.fromId(created.id, { brokerInsecure: true });
+
+            // 1. Both handles share one custom manager and open a real gRPC channel
+            const res1 = await stream1.exec(["true"]);
+            expect(res1.exitCode).toBe(0);
+            const mgr1 = (
+                stream1 as unknown as {
+                    manager: SandboxSessionManager & { clients: Map<string, SessionServiceGrpcClient> };
+                }
+            ).manager;
+            expect(mgr1.clients.size).toBe(1);
+
+            // 2. First closeSandboxStreams closes the channel and evicts mgr1 from entry.all
+            closeSandboxStreams(c);
+            expect(mgr1.clients.size).toBe(0);
+
+            // 3. Also create a newer handle with identical custom options while reusing old handle stream1 & sb1
+            const stream2 = c.sandboxStream(created.id, { insecure: true });
+            const mgr2 = (
+                stream2 as unknown as {
+                    manager: SandboxSessionManager & { clients: Map<string, SessionServiceGrpcClient> };
+                }
+            ).manager;
+            expect(mgr2).not.toBe(mgr1);
+
+            // Reusing stream1 & sb1 reopens a channel on mgr1, and stream2 opens a channel on mgr2
+            expect((await stream1.exec(["true"])).exitCode).toBe(0);
+            expect((await sb1.exec(["true"])).exitCode).toBe(0);
+            expect((await stream2.exec(["true"])).exitCode).toBe(0);
+            expect(mgr1.clients.size).toBe(1);
+            expect(mgr2.clients.size).toBe(1);
+
+            // 4. Second closeSandboxStreams MUST close BOTH the re-registered mgr1 AND mgr2 (no leaked channel!)
+            closeSandboxStreams(c);
+            expect(mgr1.clients.size).toBe(0);
+            expect(mgr2.clients.size).toBe(0);
+        });
     });
 });

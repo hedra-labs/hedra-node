@@ -1396,7 +1396,7 @@ export class SandboxStream {
                     signal: options?.signal,
                     timeoutSeconds: options?.timeoutSeconds,
                 });
-                return { exitCode: res.exitCode, stderr: res.stderr };
+                return { exitCode: res.exitCode, stderr: res.stderr, timedOut: res.timedOut };
             });
         }
         return this._fs;
@@ -1457,6 +1457,10 @@ export class SandboxStream {
                         ? { deadline: new Date(Date.now() + clientDeadlineMs + 3000) }
                         : undefined;
                 const call = session.client.Exec(session.metadata, callOptions);
+                const untrack =
+                    typeof this.manager.trackCall === "function"
+                        ? this.manager.trackCall(call, session.generation)
+                        : () => {};
 
                 const outChunks: Uint8Array[] = [];
                 const errChunks: Uint8Array[] = [];
@@ -1708,6 +1712,7 @@ export class SandboxStream {
                         // ignore
                     }
                 } finally {
+                    untrack();
                     if (timeoutTimer !== undefined) {
                         clearTimeout(timeoutTimer);
                         timeoutTimer = undefined;

@@ -283,6 +283,7 @@ export class SandboxSessionManager {
     private readonly inFlightMints: Map<string, InFlightMint> = new Map();
     private readonly activeCalls: Set<{ cancel(): void }> = new Set();
     private readonly onCloseHooks: Set<() => void> = new Set();
+    private readonly onReopenHooks: Set<() => void> = new Set();
     private closeGeneration = 0;
 
     constructor(mintSession: SessionMinter, options?: SandboxSessionManagerOptions) {
@@ -302,6 +303,7 @@ export class SandboxSessionManager {
             "inFlightMints",
             "activeCalls",
             "onCloseHooks",
+            "onReopenHooks",
         ] as const) {
             Object.defineProperty(this, prop, {
                 value: this[prop],
@@ -370,6 +372,13 @@ export class SandboxSessionManager {
             throw new SandboxStreamError("cancelled", "session manager has been closed");
         }
         this.clients.set(brokerUrl, grpcClient);
+        for (const hook of Array.from(this.onReopenHooks)) {
+            try {
+                hook();
+            } catch {
+                // Ignore reopen hook errors.
+            }
+        }
         return grpcClient;
     }
 
@@ -449,6 +458,10 @@ export class SandboxSessionManager {
 
     public registerCloseHook(hook: () => void): void {
         this.onCloseHooks.add(hook);
+    }
+
+    public registerReopenHook(hook: () => void): void {
+        this.onReopenHooks.add(hook);
     }
 
     public invalidate(sandboxId: string, replica = 0, token?: string, scopes?: readonly string[]): void {
@@ -576,16 +589,21 @@ export function getSessionManagerForClient(
             }
         }
         const custom = new SandboxSessionManager(createSessionMinter(client), options);
-        entry.all.add(custom);
-        if (cacheKey !== undefined) {
-            entry.customManagers.set(cacheKey, custom);
-        }
-        custom.registerCloseHook(() => {
+        const detach = (): void => {
             entry.all.delete(custom);
             if (cacheKey !== undefined && entry.customManagers.get(cacheKey) === custom) {
                 entry.customManagers.delete(cacheKey);
             }
-        });
+        };
+        const attach = (): void => {
+            entry.all.add(custom);
+            if (cacheKey !== undefined && !entry.customManagers.has(cacheKey)) {
+                entry.customManagers.set(cacheKey, custom);
+            }
+            custom.registerCloseHook(detach);
+        };
+        custom.registerReopenHook(attach);
+        attach();
         return custom;
     }
     if (entry.defaultManager) {

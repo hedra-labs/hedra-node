@@ -167,8 +167,8 @@ function resolveFsDeadlineMs(options?: FsCallOptions): number | undefined {
     if (timeoutSeconds === undefined) {
         return undefined;
     }
-    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
-        throw new Error("timeoutSeconds must be a positive number");
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || Math.ceil(timeoutSeconds) > 0xffffffff) {
+        throw new Error(`timeoutSeconds must be a positive number <= ${0xffffffff}`);
     }
     return Date.now() + timeoutSeconds * 1000;
 }
@@ -379,7 +379,7 @@ export class SandboxFile {
 export type ExecFallbackFn = (
     argv: readonly string[],
     options?: FsCallOptions,
-) => Promise<{ exitCode: number; stderr: Uint8Array }>;
+) => Promise<{ exitCode: number; stderr: Uint8Array; timedOut?: boolean }>;
 
 let createSandboxFilesystemImpl!: (
     manager: SandboxSessionManager,
@@ -910,6 +910,9 @@ export class SandboxFilesystem {
                             timeoutSeconds: remainingSeconds,
                         },
                     );
+                    if (res.timedOut || res.exitCode === 124) {
+                        throw new SandboxStreamError("timeout", `rename ${cleanOld} to ${cleanNew} timed out`);
+                    }
                     if (res.exitCode === 3) {
                         throw new SandboxStreamError(
                             "failed_precondition",
