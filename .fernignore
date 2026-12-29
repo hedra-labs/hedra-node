@@ -55,3 +55,15 @@ biome.json
 # entry is the only thing between the file and deletion on the next
 # regeneration -- a guard against removal, not against overwriting.
 justfile
+
+# Hand-patched generated file: rejects "." / ".." path parameters (and their
+# percent-encoded forms), which the URL parser would otherwise collapse,
+# redirecting e.g. models.listModelJobs("..") to GET /jobs. Fern's template
+# lacks this check, so a regeneration would silently revert the fix. Re-diff
+# against the generator's copy when bumping generatorVersion.
+src/core/url/encodePathParam.ts
+
+# Hand-written regression tests for the check above. Unlisted files are
+# deleted on regeneration.
+tests/unit/url/encodePathParam.test.ts
+tests/wire/pathParamDotSegments.test.ts
