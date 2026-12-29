@@ -599,8 +599,15 @@ export class Volume {
                         details,
                     );
                 }
-                if (err instanceof SandboxStreamError && (err.statusCode === 429 || (err.statusCode ?? 0) >= 500)) {
-                    // A gateway may have returned this error after the write reached the service.
+                if (err instanceof SandboxStreamError && isRouteUnavailableError(err, ["volume"])) {
+                    mapVolumeError(err, `POST /sandboxes/volumes/${this.name}/commit`, true);
+                }
+                if (
+                    err instanceof SandboxStreamError &&
+                    (err.details.http_status === undefined || err.statusCode === 429 || (err.statusCode ?? 0) >= 500)
+                ) {
+                    // Transport errors (connection reset, client timeout, truncated 200 body)
+                    // and 429/5xx responses may arrive after the write reached the service.
                     // Preserve a definitive server outcome if one was provided.
                     if (err.details.outcome === undefined && err.details.outcome_unknown === undefined) {
                         err.details.outcome_unknown = true;

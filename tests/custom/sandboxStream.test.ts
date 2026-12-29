@@ -10662,32 +10662,294 @@ void check;
             vi.useFakeTimers();
             const mint = vi.fn(() => new Promise<never>(() => {}));
             const manager = new SandboxSessionManager(mint);
-            const fs = createSandboxFilesystem(manager, "sb_deadline", 0);
+            const sfs = createSandboxFilesystem(manager, "sb_deadline", 0);
             try {
                 for (const timeoutSeconds of [Number.NaN, -1, Number.POSITIVE_INFINITY, 0x100000000]) {
-                    await expect(fs.watch("/workspace", { timeoutSeconds }).next()).rejects.toThrow(/timeoutSeconds/);
+                    await expect(sfs.watch("/workspace", { timeoutSeconds }).next()).rejects.toThrow(/timeoutSeconds/);
                 }
                 expect(mint).not.toHaveBeenCalled();
-                const pending = fs.stat("/workspace", { timeoutSeconds: 0.2 });
-                const observed = vi.fn();
-                void pending.catch(observed);
-                const first = expect(pending).rejects.toMatchObject({ code: "timeout" });
-                const abort = new AbortController();
-                const second = expect(
-                    fs.stat("/workspace", { timeoutSeconds: 10, signal: abort.signal }),
-                ).rejects.toMatchObject({ code: "cancelled" });
-                await vi.advanceTimersByTimeAsync(199);
-                expect(observed).not.toHaveBeenCalled();
-                await vi.advanceTimersByTimeAsync(1);
-                await first;
-                expect(mint).toHaveBeenCalledTimes(1);
-                abort.abort();
-                await second;
-                expect(vi.getTimerCount()).toBe(0);
+
+                // Loop over all 7 filesystem calls: each bounds the mint wait by timeoutSeconds
+                // without cancelling another waiter sharing the same in-flight mint, AND propagates
+                // `signal` when `timeoutSeconds` is omitted.
+                const ops: Array<(opts: { timeoutSeconds?: number; signal?: AbortSignal }) => Promise<unknown>> = [
+                    (o) => sfs.stat("/workspace", o),
+                    (o) => sfs.list("/workspace", o),
+                    (o) => sfs.read("/workspace/a", o),
+                    (o) => sfs.write("/workspace/a", "data", o),
+                    (o) => sfs.mkdir("/workspace/d", o),
+                    (o) => sfs.remove("/workspace/a", o),
+                    (o) => sfs.rename("/workspace/a", "/workspace/b", o),
+                ];
+                for (const op of ops) {
+                    const pending = op({ timeoutSeconds: 0.2 });
+                    const observed = vi.fn();
+                    void pending.catch(observed);
+                    const first = expect(pending).rejects.toMatchObject({ code: "timeout" });
+
+                    const abortTimed = new AbortController();
+                    const second = expect(op({ timeoutSeconds: 10, signal: abortTimed.signal })).rejects.toMatchObject({
+                        code: "cancelled",
+                    });
+
+                    // Signal propagation with NO timeoutSeconds (deadlineMs === undefined fast path)
+                    const abortNoTimeout = new AbortController();
+                    const third = expect(op({ signal: abortNoTimeout.signal })).rejects.toMatchObject({
+                        code: "cancelled",
+                    });
+
+                    await vi.advanceTimersByTimeAsync(199);
+                    expect(observed).not.toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(1);
+                    await first;
+                    expect(mint).toHaveBeenCalledTimes(1);
+
+                    abortNoTimeout.abort();
+                    await third;
+                    abortTimed.abort();
+                    await second;
+                    expect(vi.getTimerCount()).toBe(0);
+                }
             } finally {
                 manager.close();
                 vi.useRealTimers();
             }
+        });
+
+        it("R11-rename: bounds exec fallback session mint wait by deadlineMs and never starts exec past deadline", async () => {
+            const unimplServer = new grpc.Server();
+            const serviceDef = createSessionServiceDefinition();
+            let execCalls = 0;
+            let renameDelayMs = 0;
+            unimplServer.addService(serviceDef as unknown as grpc.ServiceDefinition, {
+                FsRename: (
+                    _call: grpc.ServerUnaryCall<FsRenameRequest, FsRenameResponse>,
+                    cb: grpc.sendUnaryData<FsRenameResponse>,
+                ) => {
+                    const reply = (): void =>
+                        cb({
+                            code: grpc.status.UNIMPLEMENTED,
+                            details: "FsRename not implemented",
+                            name: "Error",
+                            message: "FsRename not implemented",
+                            metadata: new grpc.Metadata(),
+                        });
+                    if (renameDelayMs > 0) {
+                        setTimeout(reply, renameDelayMs);
+                    } else {
+                        reply();
+                    }
+                },
+                Exec: (call: grpc.ServerDuplexStream<ExecClientFrame, ExecServerFrame>) => {
+                    execCalls++;
+                    call.write({ frame: "exitCode", exitCode: 0, exitTimedOut: false });
+                    call.end();
+                },
+            });
+            const port = await new Promise<number>((resolve, reject) => {
+                unimplServer.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, p) => {
+                    if (err) {
+                        reject(err);
+                    } else {
+                        resolve(p);
+                    }
+                });
+            });
+            const addr = `http://127.0.0.1:${port}`;
+            let mintSeq = 0;
+            let stuckMintTimer: ReturnType<typeof setTimeout> | undefined;
+            const mgr = new SandboxSessionManager(
+                async () => {
+                    mintSeq++;
+                    if (mintSeq === 1) {
+                        // Return a token already within refreshMarginMs so exec() must mint a fresh one
+                        return {
+                            token: "tok-expiring",
+                            brokerUrl: addr,
+                            expiresAt: new Date(Date.now() + 5_000),
+                        };
+                    }
+                    // Second mint (inside rename's exec fallback) stalls for 3s — far past timeoutSeconds
+                    await new Promise<void>((resolve) => {
+                        stuckMintTimer = setTimeout(resolve, 3_000);
+                    });
+                    return {
+                        token: "tok-late",
+                        brokerUrl: addr,
+                        expiresAt: new Date(Date.now() + 3600_000),
+                    };
+                },
+                { insecure: true },
+            );
+            const stream = createSandboxStreamInternal(mgr, "sb_r11_rename", 0);
+
+            try {
+                // 1. Slow/stuck mint inside exec fallback rejects with timeout around 0.25s and NEVER sends mv
+                const t0 = Date.now();
+                await expect(
+                    stream.fs.rename("/workspace/a", "/workspace/b", { timeoutSeconds: 0.25 }),
+                ).rejects.toMatchObject({ code: "timeout" });
+                const elapsed = Date.now() - t0;
+                expect(elapsed).toBeLessThan(1500);
+                expect(mintSeq).toBe(2);
+                expect(execCalls).toBe(0);
+
+                // 2. If deadlineMs already elapsed while FsRename returned UNIMPLEMENTED, never start execFallback
+                const mgr2 = new SandboxSessionManager(
+                    async () => ({
+                        token: "tok-fresh",
+                        brokerUrl: addr,
+                        expiresAt: new Date(Date.now() + 3600_000),
+                    }),
+                    { insecure: true },
+                );
+                let fallbackInvoked = 0;
+                const sfs2 = createSandboxFilesystem(mgr2, "sb_r11_elapsed", 0, async () => {
+                    fallbackInvoked++;
+                    return { exitCode: 0, stderr: new Uint8Array(0) };
+                });
+                renameDelayMs = 180;
+                try {
+                    await expect(
+                        sfs2.rename("/workspace/a", "/workspace/b", { timeoutSeconds: 0.1 }),
+                    ).rejects.toMatchObject({ code: "timeout" });
+                    expect(fallbackInvoked).toBe(0);
+                } finally {
+                    mgr2.close();
+                }
+            } finally {
+                if (stuckMintTimer !== undefined) {
+                    clearTimeout(stuckMintTimer);
+                }
+                mgr.close();
+                unimplServer.forceShutdown();
+            }
+        });
+
+        it("R11-commit: flags post-submit transport errors with outcome_unknown, maps 501 to unimplemented, keeps 503 aborted final, and preserves server outcome", async () => {
+            type Mode = "501" | "reset" | "timeout" | "truncated_200" | "503_aborted" | "500_with_outcome";
+            let mode: Mode = "501";
+            let commitPosts = 0;
+
+            const c = new HedraClient({
+                apiKey: "sk_r11_commit",
+                baseUrl: "https://r11-commit.hedra.test/v3",
+                maxRetries: 0,
+                timeoutInSeconds: 0.12,
+                fetch: async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith("/files/upload-url")) {
+                        return jsonResponse(200, { exists: true });
+                    }
+                    if (url.endsWith("/commit")) {
+                        commitPosts++;
+                        if (mode === "501") {
+                            return jsonResponse(501, {
+                                error: { code: "internal", message: "not implemented" },
+                            });
+                        }
+                        if (mode === "reset") {
+                            throw new TypeError("fetch failed: ECONNRESET");
+                        }
+                        if (mode === "timeout") {
+                            await new Promise<void>((_resolve, reject) => {
+                                init?.signal?.addEventListener(
+                                    "abort",
+                                    () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+                                    { once: true },
+                                );
+                            });
+                            return jsonResponse(200, {});
+                        }
+                        if (mode === "truncated_200") {
+                            return new Response('{"id":"cmt_1"', {
+                                status: 200,
+                                headers: { "Content-Type": "application/json" },
+                            });
+                        }
+                        if (mode === "503_aborted") {
+                            return jsonResponse(503, {
+                                error: { code: "aborted", message: "service unavailable" },
+                            });
+                        }
+                        return jsonResponse(500, {
+                            error: {
+                                code: "internal",
+                                message: "rejected before write",
+                                details: { outcome: "not_committed" },
+                            },
+                        });
+                    }
+                    return jsonResponse(200, { id: "vol_r11", name: "vol-r11", generation: 1 });
+                },
+            });
+            const vol = await Volume.get(c, "vol-r11");
+
+            // 1. 501 maps via mapVolumeError to unimplemented (not internal + outcome_unknown)
+            mode = "501";
+            commitPosts = 0;
+            try {
+                await vol.putBytes("a.txt", "hi", { client: c });
+                expect.unreachable("expected 501 error");
+            } catch (err) {
+                expect(err).toBeInstanceOf(SandboxStreamError);
+                const se = err as SandboxStreamError;
+                expect(se.code).toBe("unimplemented");
+                expect(se.message).toContain("volumes API");
+                expect(se.details.outcome_unknown).toBeUndefined();
+            }
+            expect(commitPosts).toBe(1);
+
+            // 2. Connection reset -> unreachable + outcome_unknown: true
+            mode = "reset";
+            commitPosts = 0;
+            await expect(vol.putBytes("a.txt", "hi", { client: c })).rejects.toMatchObject({
+                code: "unreachable",
+                details: { outcome_unknown: true },
+            });
+            expect(commitPosts).toBe(1);
+
+            // 3. Client timeout -> timeout + outcome_unknown: true
+            mode = "timeout";
+            commitPosts = 0;
+            await expect(vol.putBytes("a.txt", "hi", { client: c })).rejects.toMatchObject({
+                code: "timeout",
+                details: { outcome_unknown: true },
+            });
+            expect(commitPosts).toBe(1);
+
+            // 4. Truncated 200 body -> internal + outcome_unknown: true
+            mode = "truncated_200";
+            commitPosts = 0;
+            await expect(vol.putBytes("a.txt", "hi", { client: c })).rejects.toMatchObject({
+                code: "internal",
+                details: { outcome_unknown: true },
+            });
+            expect(commitPosts).toBe(1);
+
+            // 5. 503 with code "aborted" -> final (no CAS retry) with outcome_unknown: true
+            mode = "503_aborted";
+            commitPosts = 0;
+            await expect(vol.putBytes("a.txt", "hi", { client: c })).rejects.toMatchObject({
+                code: "aborted",
+                details: { http_status: 503, outcome_unknown: true },
+            });
+            expect(commitPosts).toBe(1);
+
+            // 6. Server's own `outcome` detail is preserved and outcome_unknown is NOT added
+            mode = "500_with_outcome";
+            commitPosts = 0;
+            try {
+                await vol.putBytes("a.txt", "hi", { client: c });
+                expect.unreachable("expected 500 error");
+            } catch (err) {
+                expect(err).toBeInstanceOf(SandboxStreamError);
+                const se = err as SandboxStreamError;
+                expect(se.code).toBe("internal");
+                expect(se.details.outcome).toBe("not_committed");
+                expect(se.details.outcome_unknown).toBeUndefined();
+            }
+            expect(commitPosts).toBe(1);
         });
 
         it("R8-fswrite follow-up: rejects out-of-range timeoutSeconds before grpc-js and manager.close() cancels hung rename exec fallback", async () => {

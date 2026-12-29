@@ -429,14 +429,21 @@ export class SandboxFilesystem {
         ): SandboxFilesystem => new SandboxFilesystem(manager, sandboxId, replica, execFallback);
     }
 
-    // Cancel only this caller's wait. Other callers can share the same session mint.
-    private async sessionForCall(deadlineMs: number | undefined, options: GetSessionOptions): Promise<ActiveSession> {
+    private async withDeadlineSignal<T>(
+        deadlineMs: number | undefined,
+        signal: AbortSignal | undefined,
+        timeoutMessage: string,
+        fn: (effectiveSignal: AbortSignal | undefined, remainingMs: number | undefined) => Promise<T>,
+    ): Promise<T> {
         if (deadlineMs === undefined) {
-            return this.manager.getSession(this.sandboxId, this.replica, options);
+            return fn(signal, undefined);
+        }
+        const initialRemaining = deadlineMs - Date.now();
+        if (initialRemaining <= 0) {
+            throw new SandboxStreamError("timeout", timeoutMessage);
         }
         const controller = new AbortController();
         const cancel = (): void => controller.abort();
-        const { signal } = options;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const arm = (): void => {
@@ -449,22 +456,33 @@ export class SandboxFilesystem {
             // JS timers overflow above 2^31-1 ms, while the API accepts uint32 seconds.
             timer = setTimeout(arm, Math.min(Math.ceil(remaining), 0x7fffffff));
         };
-        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) {
+            controller.abort();
+        } else {
+            signal?.addEventListener("abort", cancel, { once: true });
+        }
         arm();
         try {
-            return await this.manager.getSession(this.sandboxId, this.replica, {
-                ...options,
-                signal: controller.signal,
-            });
+            return await fn(controller.signal, deadlineMs - Date.now());
         } catch (err) {
             if (timedOut) {
-                throw new SandboxStreamError("timeout", "filesystem operation timed out");
+                throw new SandboxStreamError("timeout", timeoutMessage);
             }
             throw err;
         } finally {
             clearTimeout(timer);
             signal?.removeEventListener("abort", cancel);
         }
+    }
+
+    // Cancel only this caller's wait. Other callers can share the same session mint.
+    private async sessionForCall(deadlineMs: number | undefined, options: GetSessionOptions): Promise<ActiveSession> {
+        return this.withDeadlineSignal(deadlineMs, options.signal, "filesystem operation timed out", (effSignal) =>
+            this.manager.getSession(this.sandboxId, this.replica, {
+                ...options,
+                signal: effSignal,
+            }),
+        );
     }
 
     public async stat(path: string, options?: FsStatOptions): Promise<FileInfo> {
@@ -911,17 +929,34 @@ export class SandboxFilesystem {
                     }
                 }
                 if (isGrpcUnimplementedError(err) && this.execFallback) {
-                    const remainingSeconds =
-                        deadlineMs !== undefined ? Math.max(0.001, (deadlineMs - Date.now()) / 1000) : undefined;
-                    const res = await this.execFallback(
-                        ["sh", "-c", 'if [ -d "$2" ]; then exit 3; fi; exec mv -- "$1" "$2"', "_", cleanOld, cleanNew],
-                        {
-                            signal,
-                            timeoutSeconds: remainingSeconds,
+                    const execFallback = this.execFallback;
+                    const timeoutMsg = `rename ${cleanOld} to ${cleanNew} timed out`;
+                    const res = await this.withDeadlineSignal(
+                        deadlineMs,
+                        signal,
+                        timeoutMsg,
+                        (effSignal, remainingMs) => {
+                            if (remainingMs !== undefined && remainingMs <= 0) {
+                                throw new SandboxStreamError("timeout", timeoutMsg);
+                            }
+                            return execFallback(
+                                [
+                                    "sh",
+                                    "-c",
+                                    'if [ -d "$2" ]; then exit 3; fi; exec mv -- "$1" "$2"',
+                                    "_",
+                                    cleanOld,
+                                    cleanNew,
+                                ],
+                                {
+                                    signal: effSignal,
+                                    timeoutSeconds: remainingMs !== undefined ? remainingMs / 1000 : undefined,
+                                },
+                            );
                         },
                     );
                     if (res.timedOut || res.exitCode === 124) {
-                        throw new SandboxStreamError("timeout", `rename ${cleanOld} to ${cleanNew} timed out`);
+                        throw new SandboxStreamError("timeout", timeoutMsg);
                     }
                     if (res.exitCode === 3) {
                         throw new SandboxStreamError(
@@ -937,13 +972,14 @@ export class SandboxFilesystem {
                             detail || `mv ${cleanOld} ${cleanNew} exited ${res.exitCode}`,
                         );
                     }
+                    const statRemainingMs = deadlineMs !== undefined ? deadlineMs - Date.now() : undefined;
+                    if (statRemainingMs !== undefined && statRemainingMs <= 0) {
+                        return undefined;
+                    }
                     try {
                         return await this.stat(cleanNew, {
                             signal,
-                            timeoutSeconds:
-                                deadlineMs !== undefined
-                                    ? Math.max(0.001, (deadlineMs - Date.now()) / 1000)
-                                    : undefined,
+                            timeoutSeconds: statRemainingMs !== undefined ? statRemainingMs / 1000 : undefined,
                         });
                     } catch {
                         return undefined;
