@@ -102,7 +102,7 @@ jobs:
       - name: Write the resolved version into package.json
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
-        run: npm version --no-git-tag-version --allow-same-version "$VERSION"
+        run: npm version --no-git-tag-version --allow-same-version --ignore-scripts "$VERSION"
 
       # src/version.ts is stamped by Fern, not hand-maintained: it is deliberately NOT
       # .fernignore'd, and generate-sdks.yml pins --version to this repo's package.json
@@ -135,7 +135,7 @@ jobs:
         id: pack
         run: |
           set -euo pipefail
-          tarball="$(npm pack --silent)"
+          tarball="$(npm pack --silent --ignore-scripts)"
           echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
           echo "::notice::Packed ${tarball} ($(du -h "${tarball}" | cut -f1))."
 
@@ -173,6 +173,10 @@ jobs:
           gh release upload "$tag" "$TARBALL" --repo "${{ github.repository }}" --clobber
           echo "::notice::Attached ${TARBALL} to ${tag}."
 
+      # --ignore-scripts on every npm call that holds or precedes the token:
+      # package.json lifecycle hooks (prepack, prepublishOnly, ...) would
+      # otherwise run with NODE_AUTH_TOKEN in the environment.
+      #
       # `npm publish --dry-run` runs the full pack-and-validate path and reports
       # exactly what would be uploaded, without uploading. A `release: published`
       # run supplies no inputs, so DRY_RUN is the empty string and the real
@@ -185,8 +189,8 @@ jobs:
           set -euo pipefail
           if [ "${DRY_RUN}" = "true" ]; then
             echo "::notice::Dry run - packing only; nothing is uploaded to npm."
-            npm publish --access public --dry-run
+            npm publish --access public --ignore-scripts --dry-run
           else
             echo "::notice::Publishing to npm for real."
-            npm publish --access public
+            npm publish --access public --ignore-scripts
           fi

@@ -90,20 +90,55 @@ jobs:
 
           git fetch --no-tags origin main
           base="$(git merge-base origin/main HEAD)"
-          mapfile -t changed < <(git diff --name-only "$base" HEAD)
+          # --no-renames so a rename reports its source path too.
+          mapfile -t changed < <(git diff --name-only --no-renames "$base" HEAD)
           echo "Changed files (${#changed[@]}):"
           printf '  %s\n' "${changed[@]}"
 
+          # Hand-owned paths: everything .fernignore protects, read from the
+          # base so the PR cannot narrow it, plus build and publish inputs
+          # Fern never writes. Matched like Fern's protection matcher (exact
+          # path or directory prefix); a glob entry is matched as a glob.
+          mapfile -t protected < <(
+            git show "$base:.fernignore" \
+              | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*#/d' -e '/^!/d' -e '/^[[:space:]]*$/d'
+          )
+          protected+=(.fernignore .github/ scripts/ pnpm-lock.yaml pnpm-workspace.yaml .npmrc .pnpmfile.cjs)
+
           fail=0
           for f in "${changed[@]}"; do
-            case "$f" in
-              .github/*)
-                echo "FAIL: regeneration must not touch .github/ ($f)"; fail=1 ;;
-              .fernignore)
-                echo "FAIL: regeneration must not edit .fernignore"; fail=1 ;;
-            esac
+            # Fern Replay rewrites its ledger on every regeneration despite the
+            # .fernignore entry. Nothing in build or publish reads it.
+            if [[ "$f" == .fern/replay.lock ]]; then continue; fi
+            for p in "${protected[@]}"; do
+              p="${p#/}"; p="${p%/}"
+              if [[ "$p" == *[*?[]* ]]; then
+                # shellcheck disable=SC2053
+                [[ "$f" == $p || "$f" == $p/* ]] || continue
+              else
+                [[ "$f" == "$p" || "$f" == "$p"/* ]] || continue
+              fi
+              echo "FAIL: regeneration must not touch hand-owned path $f (protected by '$p')"
+              fail=1
+              break
+            done
           done
           [[ "$fail" -eq 0 ]]
+
+          # package.json is generated, but its scripts (including npm lifecycle
+          # hooks), files, dependencies and entry points feed build and publish.
+          # A regeneration may only move the version, the spec-version
+          # description and the generated subpath exports.
+          generated='del(.version, .description, .exports)'
+          if ! base_rest="$(git show "$base:package.json" | jq -S "$generated")" \
+            || ! head_rest="$(jq -S "$generated" package.json)"; then
+            echo "FAIL: could not parse package.json at the base or the head"; exit 1
+          fi
+          if [[ "$base_rest" != "$head_rest" ]]; then
+            echo "FAIL: regeneration changed package.json outside version/description/exports:"
+            diff <(printf '%s\n' "$base_rest") <(printf '%s\n' "$head_rest") || true
+            exit 1
+          fi
 
           manifest="$(jq -r .version package.json)"
           constant="$(sed -n 's/.*SDK_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' src/version.ts | head -1)"
