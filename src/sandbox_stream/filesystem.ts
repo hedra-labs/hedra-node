@@ -22,7 +22,7 @@ import {
     type FsWriteResponse,
     type ProtoTimestamp,
 } from "./proto.js";
-import type { SandboxSessionManager } from "./session.js";
+import type { ActiveSession, GetSessionOptions, SandboxSessionManager } from "./session.js";
 import { concatUint8Arrays } from "./tar.js";
 
 const FS_WRITE_CHUNK_SIZE = 256 << 10;
@@ -429,6 +429,44 @@ export class SandboxFilesystem {
         ): SandboxFilesystem => new SandboxFilesystem(manager, sandboxId, replica, execFallback);
     }
 
+    // Cancel only this caller's wait. Other callers can share the same session mint.
+    private async sessionForCall(deadlineMs: number | undefined, options: GetSessionOptions): Promise<ActiveSession> {
+        if (deadlineMs === undefined) {
+            return this.manager.getSession(this.sandboxId, this.replica, options);
+        }
+        const controller = new AbortController();
+        const cancel = (): void => controller.abort();
+        const { signal } = options;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        const arm = (): void => {
+            const remaining = deadlineMs - Date.now();
+            if (remaining <= 0) {
+                timedOut = true;
+                controller.abort();
+                return;
+            }
+            // JS timers overflow above 2^31-1 ms, while the API accepts uint32 seconds.
+            timer = setTimeout(arm, Math.min(Math.ceil(remaining), 0x7fffffff));
+        };
+        signal?.addEventListener("abort", cancel, { once: true });
+        arm();
+        try {
+            return await this.manager.getSession(this.sandboxId, this.replica, {
+                ...options,
+                signal: controller.signal,
+            });
+        } catch (err) {
+            if (timedOut) {
+                throw new SandboxStreamError("timeout", "filesystem operation timed out");
+            }
+            throw err;
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", cancel);
+        }
+    }
+
     public async stat(path: string, options?: FsStatOptions): Promise<FileInfo> {
         const clean = checkAbsPath(path);
         const signal = options?.signal;
@@ -439,12 +477,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem stat aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             try {
                 const resp = await new Promise<FsStatResponse>((resolve, reject) => {
                     let cleanup: (() => void) | undefined;
@@ -509,12 +543,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem list aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             const entries: FileInfo[] = [];
             try {
                 await new Promise<void>((resolve, reject) => {
@@ -573,12 +603,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem read aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             const chunks: Uint8Array[] = [];
             try {
                 await new Promise<void>((resolve, reject) => {
@@ -645,12 +671,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem write aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             try {
                 const resp = await new Promise<FsWriteResponse>((resolve, reject) => {
                     let settled = false;
@@ -762,12 +784,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem mkdir aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             try {
                 const resp = await new Promise<FsMkdirResponse>((resolve, reject) => {
                     let cleanup: (() => void) | undefined;
@@ -815,12 +833,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem remove aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             try {
                 await new Promise<void>((resolve, reject) => {
                     let cleanup: (() => void) | undefined;
@@ -866,12 +880,8 @@ export class SandboxFilesystem {
             if (signal?.aborted) {
                 throw new SandboxStreamError("cancelled", "filesystem rename aborted");
             }
+            const session = await this.sessionForCall(deadlineMs, { forceRefresh: attempt > 0, staleToken, signal });
             const callOpts = makeGrpcCallOptions(deadlineMs);
-            const session = await this.manager.getSession(this.sandboxId, this.replica, {
-                forceRefresh: attempt > 0,
-                staleToken,
-                signal,
-            });
             try {
                 const resp = await new Promise<FsRenameResponse>((resolve, reject) => {
                     let cleanup: (() => void) | undefined;
@@ -948,8 +958,8 @@ export class SandboxFilesystem {
     public async *watch(path: string, options?: FsWatchOptions): AsyncGenerator<FileWatchEvent> {
         const clean = checkAbsPath(path);
         const timeoutSeconds = options?.timeoutSeconds ?? 0;
-        if (timeoutSeconds < 0) {
-            throw new Error("timeoutSeconds must be >= 0");
+        if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || Math.ceil(timeoutSeconds) > 0xffffffff) {
+            throw new Error(`timeoutSeconds must be >= 0 and <= ${0xffffffff}`);
         }
         const enumFilter: number[] = [];
         if (options?.filter) {

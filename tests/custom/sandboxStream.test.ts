@@ -10320,6 +10320,7 @@ void check;
         it("R8 nits & mutation killers: commit maxRetries=0, timeout uint32 ceil/bounds, failed FsWrite no-finish, CAS exhausted, uncached-gen volume, .dockerignore ENOENT/EISDIR, build poll 429/5xx/cap, dotenv quotes, tar empty/zero, watch rounding, no-arg closeSandboxStreams", async () => {
             // 1. Volume commit POST passes maxRetries: 0 (no transport retry on 500)
             let commitFetchCalls = 0;
+            let commitStatus = 500;
             const commitClient = new HedraClient({
                 apiKey: "sk_commit_nr",
                 baseUrl: "https://commit-nr.hedra.test/v3",
@@ -10331,16 +10332,22 @@ void check;
                     }
                     if (url.endsWith("/commit")) {
                         commitFetchCalls++;
-                        return jsonResponse(500, { error: { code: "internal", message: "boom after commit" } });
+                        return jsonResponse(commitStatus, {
+                            error: { code: "internal", message: "boom after commit" },
+                        });
                     }
                     return jsonResponse(200, { id: "vol_nr", name: "vol-nr", generation: 1 });
                 },
             });
             const volNr = await Volume.get(commitClient, "vol-nr");
-            await expect(volNr.putBytes("a.txt", "hi", { client: commitClient })).rejects.toMatchObject({
-                code: "internal",
-            });
-            expect(commitFetchCalls).toBe(1);
+            for (commitStatus of [500, 503, 429]) {
+                commitFetchCalls = 0;
+                await expect(volNr.putBytes("a.txt", "hi", { client: commitClient })).rejects.toMatchObject({
+                    code: "internal",
+                    details: { http_status: commitStatus, outcome_unknown: true },
+                });
+                expect(commitFetchCalls).toBe(1);
+            }
 
             // 2. Exec & FsWatch timeout_seconds: Math.ceil rounding and > 0xffffffff rejection
             expect(decodeExecStart(encodeExecStart({ argv: ["x"], timeoutSeconds: 0.5 })).timeoutSeconds).toBe(1);
@@ -10650,6 +10657,38 @@ void check;
                 }
             }
         }, 20_000);
+
+        it("bounds filesystem session mint waits without cancelling another waiter", async () => {
+            vi.useFakeTimers();
+            const mint = vi.fn(() => new Promise<never>(() => {}));
+            const manager = new SandboxSessionManager(mint);
+            const fs = createSandboxFilesystem(manager, "sb_deadline", 0);
+            try {
+                for (const timeoutSeconds of [Number.NaN, -1, Number.POSITIVE_INFINITY, 0x100000000]) {
+                    await expect(fs.watch("/workspace", { timeoutSeconds }).next()).rejects.toThrow(/timeoutSeconds/);
+                }
+                expect(mint).not.toHaveBeenCalled();
+                const pending = fs.stat("/workspace", { timeoutSeconds: 0.2 });
+                const observed = vi.fn();
+                void pending.catch(observed);
+                const first = expect(pending).rejects.toMatchObject({ code: "timeout" });
+                const abort = new AbortController();
+                const second = expect(
+                    fs.stat("/workspace", { timeoutSeconds: 10, signal: abort.signal }),
+                ).rejects.toMatchObject({ code: "cancelled" });
+                await vi.advanceTimersByTimeAsync(199);
+                expect(observed).not.toHaveBeenCalled();
+                await vi.advanceTimersByTimeAsync(1);
+                await first;
+                expect(mint).toHaveBeenCalledTimes(1);
+                abort.abort();
+                await second;
+                expect(vi.getTimerCount()).toBe(0);
+            } finally {
+                manager.close();
+                vi.useRealTimers();
+            }
+        });
 
         it("R8-fswrite follow-up: rejects out-of-range timeoutSeconds before grpc-js and manager.close() cancels hung rename exec fallback", async () => {
             const stallServer = new grpc.Server();

@@ -599,6 +599,14 @@ export class Volume {
                         details,
                     );
                 }
+                if (err instanceof SandboxStreamError && (err.statusCode === 429 || (err.statusCode ?? 0) >= 500)) {
+                    // A gateway may have returned this error after the write reached the service.
+                    // Preserve a definitive server outcome if one was provided.
+                    if (err.details.outcome === undefined && err.details.outcome_unknown === undefined) {
+                        err.details.outcome_unknown = true;
+                    }
+                    throw err;
+                }
                 if (isCasConflict(err) && attempt < MAX_COMMIT_RETRIES) {
                     if (signal?.aborted) {
                         throw new SandboxStreamError("cancelled", "volume commit aborted");
