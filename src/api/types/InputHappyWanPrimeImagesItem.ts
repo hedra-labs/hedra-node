@@ -2,18 +2,15 @@
 
 import type * as Hedra from "../index.js";
 
-/**
- * Start frame. At most 10.4 MB.
- */
-export type InputKling21MasterStartImage =
+export type InputHappyWanPrimeImagesItem =
     /**
      * A file uploaded via POST /v3/files, referenced by the returned url. */
-    | Hedra.InputKling21MasterStartImage.Url
+    | Hedra.InputHappyWanPrimeImagesItem.Url
     /**
      * An existing asset you own, referenced by its id. */
-    | Hedra.InputKling21MasterStartImage.Asset;
+    | Hedra.InputHappyWanPrimeImagesItem.Asset;
 
-export namespace InputKling21MasterStartImage {
+export namespace InputHappyWanPrimeImagesItem {
     export interface Url {
         source: "url";
         /** A URL returned by POST /v3/files. */

@@ -7,11 +7,15 @@ export interface JobSummary {
     job_id: string;
     /** The resolved model id this job ran on. */
     model: string;
-    /** The quality level this job ran at; present only for models that offer quality levels. */
+    /** The level this job ran at, present only for models that offer levels. To replay flux-3.1-image, pass this value as input.mode. For other models use input.quality. */
     quality?: (string | null) | undefined;
     status: Hedra.JobStatus;
     /** ISO-8601 instant the job was submitted. */
     created_at: string;
     /** Who submitted the job: you, another member of your workspace, or its service key. Set on every listed job. */
     created_by?: (Hedra.SandboxCreator | null) | undefined;
+    /** Net cost of this job, the same value `GET /v3/jobs/{job_id}` returns; 0 when fully refunded; absent until charged and while a chat completion is in progress. */
+    cost?: (number | null) | undefined;
+    /** ISO-4217 currency code for `cost`. Present exactly when `cost` is. */
+    currency?: (string | null) | undefined;
 }

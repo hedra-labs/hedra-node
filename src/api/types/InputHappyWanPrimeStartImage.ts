@@ -3,17 +3,17 @@
 import type * as Hedra from "../index.js";
 
 /**
- * Start frame. At most 10.4 MB.
+ * Start frame. From 240px to 8000px on each side, with an aspect ratio from 0.125 to 8, and at most 30 MB.
  */
-export type InputCreatifyAuroraStartImage =
+export type InputHappyWanPrimeStartImage =
     /**
      * A file uploaded via POST /v3/files, referenced by the returned url. */
-    | Hedra.InputCreatifyAuroraStartImage.Url
+    | Hedra.InputHappyWanPrimeStartImage.Url
     /**
      * An existing asset you own, referenced by its id. */
-    | Hedra.InputCreatifyAuroraStartImage.Asset;
+    | Hedra.InputHappyWanPrimeStartImage.Asset;
 
-export namespace InputCreatifyAuroraStartImage {
+export namespace InputHappyWanPrimeStartImage {
     export interface Url {
         source: "url";
         /** A URL returned by POST /v3/files. */

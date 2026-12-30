@@ -6,12 +6,14 @@ import type * as Hedra from "../../../../index.js";
  * @example
  *     {
  *         input: {
- *             prompt: "prompt"
+ *             prompt: "prompt",
+ *             aspect_ratio: "16:9",
+ *             resolution: "1K"
  *         }
  *     }
  */
-export interface SubmitBodyKling16 {
-    input: Hedra.InputKling16;
+export interface SubmitBodyGptImage26Sunburst {
+    input: Hedra.InputGptImage26Sunburst;
     /** URL to receive a signed completion webhook. */
     webhook?: string | null;
 }
