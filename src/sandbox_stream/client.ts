@@ -248,29 +248,21 @@ export class HedraClient extends HedraClientBase {
                     }
                     return generated;
                 };
-                const boundCache = new Map<PropertyKey, unknown>();
+                const boundCache = new Map<PropertyKey, { owner: object; method: unknown; bound: unknown }>();
                 this._sandboxFacade = new Proxy(facade, {
                     get(target, prop, receiver) {
-                        if (boundCache.has(prop)) {
-                            return boundCache.get(prop);
-                        }
-                        if (prop in target) {
-                            const val = Reflect.get(target, prop, receiver);
-                            if (typeof val === "function") {
-                                const bound = val.bind(target);
-                                boundCache.set(prop, bound);
-                                return bound;
-                            }
+                        const owner = prop in target ? target : getGenerated();
+                        const val = Reflect.get(owner, prop, owner === target ? receiver : owner);
+                        if (typeof val !== "function") {
                             return val;
                         }
-                        const gen = getGenerated();
-                        const val = Reflect.get(gen, prop, gen);
-                        if (typeof val === "function") {
-                            const bound = val.bind(gen);
-                            boundCache.set(prop, bound);
-                            return bound;
+                        const cached = boundCache.get(prop);
+                        if (cached?.owner === owner && cached.method === val) {
+                            return cached.bound;
                         }
-                        return val;
+                        const bound = val.bind(owner);
+                        boundCache.set(prop, { owner, method: val, bound });
+                        return bound;
                     },
                     has(target, prop) {
                         if (prop in target) {

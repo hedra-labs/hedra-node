@@ -315,7 +315,7 @@ export class SandboxFile {
             if (typeof data === "string") {
                 throw new TypeError("binary file write() requires Uint8Array, not string");
             }
-            this.writeChunks.push(data.slice());
+            this.writeChunks.push(new Uint8Array(data));
             return data.length;
         }
         if (typeof data !== "string") {

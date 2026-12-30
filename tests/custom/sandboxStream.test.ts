@@ -2776,6 +2776,13 @@ describe("sandbox_stream SDK", () => {
             expect(await rf.read()).toBe("line2\n");
             await rf.close();
 
+            const binary = await sfs.open("/workspace/buffer.bin", "wb");
+            const input = Buffer.from([0, 1, 255]);
+            await binary.write(input);
+            input.fill(9);
+            await binary.close();
+            expect(await sfs.read("/workspace/buffer.bin")).toEqual(new Uint8Array([0, 1, 255]));
+
             // Watch events
             const events = [];
             for await (const ev of sfs.watch("/workspace", { filter: ["create", "modify"] })) {
@@ -4772,6 +4779,13 @@ void check;
                 expect(
                     await (proxiedClient.sandboxes as unknown as { stop(id: string): Promise<string> }).stop("sb_9"),
                 ).toBe("stopped:sb_9");
+                // Both methods were read above. Replacing either must take effect on the next call.
+                const proxied = proxiedClient.sandboxes as SandboxesClient & typeof fakeGenSandboxes;
+                const stub = new Sandbox(proxiedClient, { id: "sb_stub", status: "active" });
+                proxied.create = async () => stub;
+                proxied.stop = async (id) => `stub:${id}`;
+                expect(await proxied.create()).toBe(stub);
+                expect(await proxied.stop("sb_9")).toBe("stub:sb_9");
                 expect(JSON.stringify(proxiedClient.sandboxes)).not.toContain("sk_secret_proxy");
                 expect(util.inspect(proxiedClient.sandboxes, { depth: 5 })).not.toContain("sk_secret_proxy");
             } finally {
@@ -10827,7 +10841,14 @@ void check;
         });
 
         it("R11-commit: flags post-submit transport errors with outcome_unknown, maps 501 to unimplemented, keeps 503 aborted final, and preserves server outcome", async () => {
-            type Mode = "501" | "reset" | "timeout" | "truncated_200" | "503_aborted" | "500_with_outcome";
+            type Mode =
+                | "501"
+                | "reset"
+                | "timeout"
+                | "truncated_200"
+                | "503_aborted"
+                | "500_with_outcome"
+                | "500_known";
             let mode: Mode = "501";
             let commitPosts = 0;
 
@@ -10876,7 +10897,8 @@ void check;
                             error: {
                                 code: "internal",
                                 message: "rejected before write",
-                                details: { outcome: "not_committed" },
+                                details:
+                                    mode === "500_known" ? { outcome_unknown: false } : { outcome: "not_committed" },
                             },
                         });
                     }
@@ -10949,6 +10971,14 @@ void check;
                 expect(se.details.outcome).toBe("not_committed");
                 expect(se.details.outcome_unknown).toBeUndefined();
             }
+            expect(commitPosts).toBe(1);
+
+            mode = "500_known";
+            commitPosts = 0;
+            await expect(vol.putBytes("a.txt", "hi", { client: c })).rejects.toMatchObject({
+                code: "internal",
+                details: { http_status: 500, outcome_unknown: false },
+            });
             expect(commitPosts).toBe(1);
         });
 
