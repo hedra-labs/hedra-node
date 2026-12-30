@@ -4,11 +4,11 @@
  * Model-specific inputs for `elevenlabs-music`.
  */
 export interface InputElevenlabsMusic {
-    /** Generation prompt. */
+    /** Generation prompt. At most 4100 characters. */
     prompt: string;
     /** Length of the generated track, in milliseconds. Billed as whole seconds, rounded up. From 3000 to 600000. */
     duration_ms: number;
-    /** Words for the track to sing. Sent to the provider inside the prompt, which reads lyrics from the prompt text and places them across the requested length. Cannot be combined with `force_instrumental`. At most 10000 characters. */
+    /** Words for the track to sing. Sent to the provider inside the prompt, which reads lyrics from the prompt text and places them across the requested length. With `lyrics` set, `prompt` and `lyrics` together hold at most 4090 characters. Cannot be combined with `force_instrumental`. At most 10000 characters. */
     lyrics?: string | undefined;
     /** Compose without vocals. */
     force_instrumental?: boolean | undefined;

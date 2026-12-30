@@ -18,6 +18,8 @@ describe("JobsClient", () => {
                     status: "IN_QUEUE",
                     created_at: "2024-01-15T09:30:00Z",
                     created_by: { email: null, name: null, kind: "personal" },
+                    cost: 1.1,
+                    currency: "currency",
                 },
             ],
             next_cursor: "next_cursor",

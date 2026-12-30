@@ -12,9 +12,9 @@ export interface StatusResponse {
     /** The job this status describes. */
     job_id: string;
     status: Hedra.JobStatus;
-    /** Estimated fraction of the job completed, from 0 to 1 (not a percentage). While `estimated_completion_at` is non-null, this value is computed from the time since submission and that estimate, so it is only as accurate as the estimate, and it stays below 1. While an `IN_QUEUE` or `IN_PROGRESS` job's `estimated_completion_at` is null, `GET /v3/jobs/{job_id}/status` reports 0. A `COMPLETED` job reports 1. A `FAILED` job's value can be anything from 0 to 1 and does not show how far the job got. */
+    /** Estimated fraction of the job completed, from 0 to 1 (not a percentage). An `IN_QUEUE` job reports 0. While `IN_PROGRESS` with a non-null `estimated_completion_at`, this value is estimated from time since processing started (since submission when no start is recorded) and remaining work, so it is only as accurate as the estimate and stays below 1. While `estimated_completion_at` is null, `GET /v3/jobs/{job_id}/status` reports 0. A `COMPLETED` job reports 1. A `FAILED` job's value can be anything from 0 to 1 and does not show how far the job got. */
     progress?: (number | null) | undefined;
-    /** ISO-8601 instant this job is estimated to finish. A job can finish well before or after it. The estimate can change while the job runs, so read it from each poll. Null once the job is `COMPLETED` or `FAILED`, and while no estimate is available. The submit response also includes it; `GET /v3/jobs/{job_id}` and `GET /v3/jobs` do not. */
+    /** ISO-8601 instant of the job's initial completion estimate when one was recorded. A job can finish before or after it; once overdue, the timestamp stays fixed in the past rather than moving forward on each poll. Null once the job is `COMPLETED` or `FAILED`, and while no estimate is available. The submit response also includes it; `GET /v3/jobs/{job_id}` and `GET /v3/jobs` do not. */
     estimated_completion_at?: (string | null) | undefined;
     /** Lifecycle events newer than the `logs_after` cursor, oldest first. Present only when `logs_after` is supplied; absent from the stream's `status` frames. */
     logs?: (Hedra.JobLogItem[] | null) | undefined;

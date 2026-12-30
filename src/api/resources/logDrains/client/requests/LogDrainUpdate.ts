@@ -9,13 +9,13 @@ import type * as Hedra from "../../../../index.js";
 export interface LogDrainUpdate {
     /** New label; omitted means unchanged. */
     name?: string | null;
-    /** New destination; omitted means unchanged. */
+    /** New destination. If the scheme, host or effective port changes and custom headers are stored, supply headers again or clear them with {}. */
     url?: string | null;
     /** New wire format; omitted means unchanged. */
     format?: Hedra.LogDrainFormat | null;
     /** Rotates the signing secret. No conditional applies here: the drain may already hold one. Switching `format` to `ndjson` on a drain with no stored secret requires supplying one in the same request. */
     secret?: string | null;
-    /** Replaces the full header set; `{}` clears it. Omitted means unchanged. */
+    /** Replaces all custom headers. Send `{}` to clear them. Required when the destination origin changes and headers are stored. Otherwise omission keeps the existing headers. */
     headers?: Record<string, string | null> | null;
     /** Pause (false) or resume (true) the drain; omitted means unchanged. Re-enabling clears the auto-disable failure count. */
     enabled?: boolean | null;

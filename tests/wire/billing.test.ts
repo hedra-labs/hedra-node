@@ -106,7 +106,15 @@ describe("BillingClient", () => {
             total_jobs: 1,
             total_spent: 1.1,
             currency: "currency",
-            data: [{ key: "key", jobs: 1, spent: 1.1 }],
+            data: [
+                {
+                    key: "key",
+                    jobs: 1,
+                    spent: 1.1,
+                    categories: { gpu_sandboxes: 1.1, cpu_sandboxes: 1.1, model_apis: 1.1 },
+                    modality: "image",
+                },
+            ],
             members: [{ created_by: { email: null, name: null, kind: "personal" }, jobs: 1, spent: 1.1 }],
         };
 
