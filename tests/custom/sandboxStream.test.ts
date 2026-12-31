@@ -11376,8 +11376,14 @@ void check;
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
             [code, message] = ["feature_disabled", "Sandboxes are disabled"];
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            [code, message] = ["not_found", "Route not found"];
-            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
+            for ([code, message] of [
+                ["not_found", "Route not found"],
+                ["feature_disabled", "HTTP 404"],
+                ["unimplemented", "stop is not implemented"],
+            ] as const) {
+                await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
+            }
+            code = "not_found";
             for (message of [
                 "sandbox not found",
                 "not found",
@@ -11387,6 +11393,23 @@ void check;
             ]) {
                 await expect(sb.terminate()).resolves.toBeUndefined();
             }
+
+            // Nor is a stop confirmed by a status route that is off.
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ id: sb.id, status: "stopping" }));
+                return true;
+            });
+            message = "Sandboxes are not available.";
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                res.writeHead(404, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: { code, message } }));
+                return true;
+            });
+            const wait = { wait: true, pollInterval: 0.01 };
+            await expect(sb.terminate(wait)).rejects.toMatchObject({ code: "unimplemented" });
+            message = "sandbox not found";
+            await expect(sb.terminate(wait)).resolves.toBeUndefined();
         });
 
         it("stops the sandbox when create() is aborted while it opens a tunnel", async () => {
