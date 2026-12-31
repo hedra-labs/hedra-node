@@ -1,12 +1,12 @@
 import type * as grpc from "@grpc/grpc-js";
 import { fromGrpcError, isGrpcAuthError, SandboxStreamError } from "./errors.js";
+import { MAX_SET_TIMEOUT_MS } from "./http.js";
 import { type ExecClientFrame, type ExecServerFrame, type ExecStart, Stream } from "./proto.js";
 import { Secret } from "./secret.js";
-import type { SandboxSessionManager } from "./session.js";
+import { type SandboxSessionManager, trackUntilEnd } from "./session.js";
 import { concatUint8Arrays } from "./tar.js";
 
 const STDIN_CHUNK_SIZE = 32 << 10;
-const MAX_SET_TIMEOUT_MS = 2_147_483_647;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -15,6 +15,15 @@ export function normalizeInputBytes(data: Uint8Array | string): Uint8Array {
         return textEncoder.encode(data);
     }
     return data;
+}
+
+/**
+ * `data` as bytes of its own. A write resolves once grpc-js has queued the frame, which can be
+ * before it is serialized, so a queued frame must not share the caller's buffer.
+ * (`Buffer.prototype.slice` returns a view, not a copy.)
+ */
+export function copyInputBytes(data: Uint8Array | string): Uint8Array {
+    return typeof data === "string" ? textEncoder.encode(data) : new Uint8Array(data);
 }
 
 export function writeGrpcFrame<T>(
@@ -574,6 +583,7 @@ export class SandboxProcess {
                         ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(ctx.timeoutSeconds) + 3000) }
                         : undefined;
                 const newCall = session.client.Exec(session.metadata, callOptions);
+                trackUntilEnd(ctx.manager, newCall, session.generation);
                 const framesToReplay = [ctx.startFrame, ...this.pendingReplayWrites];
                 const shouldEnd = this.pendingReplayEnd;
                 this.pendingReplayWrites = [];
@@ -638,6 +648,7 @@ export class SandboxProcess {
                     ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
                     : undefined;
             const call = session.client.Exec(session.metadata, callOptions);
+            trackUntilEnd(manager, call, session.generation);
             const proc = new SandboxProcess(call, {
                 timeoutSeconds,
                 onAuthError: (token) => {
@@ -689,7 +700,7 @@ export class SandboxProcess {
     }
 
     public async writeStdin(data: Uint8Array | string): Promise<void> {
-        const raw = normalizeInputBytes(data);
+        const raw = copyInputBytes(data);
         if (raw.length === 0) {
             return;
         }
@@ -754,7 +765,7 @@ export class SandboxProcess {
     }
 
     public async wait(timeoutMs?: number): Promise<number> {
-        if (timeoutMs !== undefined) {
+        if (timeoutMs !== undefined && !(timeoutMs > MAX_SET_TIMEOUT_MS)) {
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 await Promise.race([

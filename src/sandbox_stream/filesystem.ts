@@ -312,8 +312,9 @@ export class SandboxFile {
             throw new Error(`file ${JSON.stringify(this._path)} is not open for writing (mode=${this._mode})`);
         }
         if (this.binary) {
-            if (typeof data === "string") {
-                throw new TypeError("binary file write() requires Uint8Array, not string");
+            // Not `instanceof`, which refuses a Uint8Array of another realm.
+            if (!ArrayBuffer.isView(data)) {
+                throw new TypeError(`binary file write() requires Uint8Array, not ${typeof data}`);
             }
             this.writeChunks.push(new Uint8Array(data));
             return data.length;

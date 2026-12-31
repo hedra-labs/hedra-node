@@ -13,6 +13,7 @@ import {
     isRouteUnavailableError,
     isSandboxHttpClient,
     parseOptionalDate,
+    raceWithAbortSignal,
     type SandboxHttpClient,
 } from "./http.js";
 import { assertWithinBufferedCopyLimit, MAX_BUFFERED_COPY_BYTES } from "./tar.js";
@@ -275,6 +276,8 @@ export class Volume {
     private _info: VolumeInfo | undefined;
     private _id: string | undefined;
     private _generation: number | undefined;
+    /** Settles when the last commit queued on this handle is done; never rejects. */
+    private commitTail: Promise<void> = Promise.resolve();
     private _fileCount: number | undefined;
     private _totalBytes: number | undefined;
     private _storageClass: string | undefined;
@@ -535,6 +538,35 @@ export class Volume {
     // ------------------------------------------------------------ Out-of-Band File I/O
 
     private async commitWithCasRetry(
+        client: SandboxHttpClient,
+        mutation: {
+            puts: Array<{ path: string; sha256: string; size_bytes: number; mode?: number }>;
+            deletes?: string[];
+        },
+        signal?: AbortSignal,
+    ): Promise<VolumeCommit> {
+        // The generation check covers the whole volume, so parallel writes through one handle
+        // would refuse each other. Their commits take turns; the uploads still run in parallel.
+        const previous = this.commitTail;
+        let release!: () => void;
+        this.commitTail = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        try {
+            await (signal ? raceWithAbortSignal(previous, signal) : previous);
+        } catch {
+            // Aborted while waiting: keep the order for the commits behind this one.
+            void previous.then(release);
+            throw new SandboxStreamError("cancelled", "volume commit aborted");
+        }
+        try {
+            return await this.commitInTurn(client, mutation, signal);
+        } finally {
+            release();
+        }
+    }
+
+    private async commitInTurn(
         client: SandboxHttpClient,
         mutation: {
             puts: Array<{ path: string; sha256: string; size_bytes: number; mode?: number }>;

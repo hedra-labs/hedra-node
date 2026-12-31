@@ -9,11 +9,14 @@ import {
     apiRequest,
     asRecord,
     CLEANUP_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_API_TIMEOUT_SECONDS,
     fetchArrayBufferWithTimeout,
     fetchWithTimeout,
+    getClientTimeoutSeconds,
     getDefaultSandboxClient,
     isRouteUnavailableError,
     isSandboxHttpClient,
+    MAX_SET_TIMEOUT_MS,
     mapFeatureUnavailableError,
     parseOptionalDate,
     type SandboxHttpClient,
@@ -746,6 +749,28 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
+/** Seconds one status request may take: the client's timeout, but not past `deadlineMs`. */
+function pollRequestTimeout(client: SandboxHttpClient, deadlineMs: number): number {
+    const remaining = Math.max(0.001, (deadlineMs - Date.now()) / 1000);
+    return Math.min(getClientTimeoutSeconds(client, DEFAULT_API_TIMEOUT_SECONDS), remaining);
+}
+
+/** A failure of one status request that says nothing about what it asked for. */
+function isTransientPollError(err: unknown): boolean {
+    if (!(err instanceof SandboxStreamError) || err.code === "unimplemented") {
+        return false;
+    }
+    const status = err.details.http_status;
+    return (
+        err instanceof SandboxUnreachableError ||
+        err.code === "unreachable" ||
+        err.code === "unavailable" ||
+        err.code === "timeout" ||
+        status === 429 ||
+        (typeof status === "number" && status >= 500 && status !== 501)
+    );
+}
+
 // ------------------------------------------------------------------ Sandbox Class
 
 /**
@@ -1072,6 +1097,9 @@ export class Sandbox {
                         protocol: spec.protocol,
                         inboundCidrAllowlist: options.inboundCidrAllowlist,
                     });
+                    if (options.signal?.aborted) {
+                        throw new SandboxStreamError("cancelled", "sandbox create aborted", { sandbox_id: sandbox.id });
+                    }
                 }
             } catch (err) {
                 // Stop the sandbox so a failed create does not keep running and billing. The bound
@@ -1606,7 +1634,12 @@ export class Sandbox {
 
     // ------------------------------------------------------------ Lifecycle
 
-    public async refresh(options?: { waitSeconds?: number; signal?: AbortSignal }): Promise<Sandbox> {
+    public async refresh(options?: {
+        waitSeconds?: number;
+        /** Seconds this request may take; the client's own timeout if omitted. */
+        timeoutSeconds?: number;
+        signal?: AbortSignal;
+    }): Promise<Sandbox> {
         const params: Record<string, number | undefined> = {};
         let clampedWait: number | undefined;
         if (options?.waitSeconds !== undefined && options.waitSeconds > 0) {
@@ -1617,7 +1650,7 @@ export class Sandbox {
         }
         const { data } = await apiRequest(this._client, "GET", `sandboxes/${encodeURIComponent(this.id)}`, {
             params: Object.keys(params).length > 0 ? params : undefined,
-            timeoutInSeconds: clampedWait !== undefined ? clampedWait + 15 : undefined,
+            timeoutInSeconds: options?.timeoutSeconds ?? (clampedWait !== undefined ? clampedWait + 15 : undefined),
             abortSignal: options?.signal,
         });
         this._data = asRecord(data);
@@ -1632,27 +1665,8 @@ export class Sandbox {
         const deadlineMs = Date.now() + timeout * 1000;
         let refreshedOnce = false;
 
-        const isTransientRefreshError = (err: unknown): boolean => {
-            if (options?.signal?.aborted) {
-                return false;
-            }
-            if (err instanceof SandboxUnreachableError) {
-                return true;
-            }
-            if (err instanceof SandboxStreamError) {
-                const status = err.details.http_status;
-                if (
-                    err.code === "unreachable" ||
-                    err.code === "unavailable" ||
-                    err.code === "timeout" ||
-                    status === 429 ||
-                    (typeof status === "number" && status >= 500)
-                ) {
-                    return true;
-                }
-            }
-            return false;
-        };
+        const isTransientRefreshError = (err: unknown): boolean =>
+            !options?.signal?.aborted && isTransientPollError(err);
 
         while (true) {
             const st = this.status;
@@ -1770,7 +1784,7 @@ export class Sandbox {
                     );
                 }
                 const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), remainingMs);
+                const timer = setTimeout(() => controller.abort(), Math.min(remainingMs, MAX_SET_TIMEOUT_MS));
                 const onOuterAbort = (): void => controller.abort();
                 options?.signal?.addEventListener("abort", onOuterAbort, { once: true });
                 try {
@@ -1995,6 +2009,10 @@ export class Sandbox {
             } catch (err) {
                 if (err instanceof SandboxStreamError) {
                     if (err.code === "not_found" || err.details.http_status === 404) {
+                        if (isRouteUnavailableError(err, ["sandbox"])) {
+                            // The route is missing or disabled: nothing was stopped.
+                            mapFeatureUnavailableError(err, "sandbox stops", ["sandbox"]);
+                        }
                         return;
                     }
                     if (
@@ -2025,7 +2043,7 @@ export class Sandbox {
             }
             await sleepMs(Math.min(pollInterval * 1000, remainingMs));
             try {
-                await this.refresh();
+                await this.refresh({ timeoutSeconds: pollRequestTimeout(this._client, deadlineMs) });
             } catch (err) {
                 if (
                     err instanceof SandboxStreamError &&
@@ -2033,7 +2051,9 @@ export class Sandbox {
                 ) {
                     return;
                 }
-                throw err;
+                if (!isTransientPollError(err)) {
+                    throw err;
+                }
             }
         }
     }
@@ -2290,9 +2310,13 @@ export class Sandbox {
                     this._client,
                     "GET",
                     `sandboxes/snapshots/${encodeURIComponent(snap.id)}`,
+                    { timeoutInSeconds: pollRequestTimeout(this._client, deadlineMs) },
                 );
                 snap = snapshotFromRecord(asRecord(nextRaw));
             } catch (err) {
+                if (isTransientPollError(err)) {
+                    continue;
+                }
                 mapFeatureUnavailableError(err, "sandbox snapshots", ["snapshot"]);
             }
         }

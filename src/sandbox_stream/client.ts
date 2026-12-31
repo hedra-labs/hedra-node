@@ -253,7 +253,11 @@ export class HedraClient extends HedraClientBase {
                     get(target, prop, receiver) {
                         const owner = prop in target ? target : getGenerated();
                         const val = Reflect.get(owner, prop, owner === target ? receiver : owner);
-                        if (typeof val !== "function") {
+                        // A method the caller assigned (a spy, a stub) comes back as it was given.
+                        if (
+                            typeof val !== "function" ||
+                            (owner === target && Object.getOwnPropertyDescriptor(target, prop) !== undefined)
+                        ) {
                             return val;
                         }
                         const cached = boundCache.get(prop);

@@ -56,12 +56,28 @@ function validateSecretValue(value: unknown, keyName: string): string {
     return value;
 }
 
+/** Index of the quote that closes `text`, which starts with `quote`, or -1. Only `"` has escapes. */
+function findClosingQuote(text: string, quote: string): number {
+    for (let i = 1; i < text.length; i++) {
+        if (quote === '"' && text[i] === "\\") {
+            i++;
+        } else if (text[i] === quote) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function trailingSpace(line: string): string {
+    return line.slice(line.trimEnd().length);
+}
+
 function parseDotenvContent(content: string): Record<string, string> {
     const result: Record<string, string> = {};
     const lines = content.split(/\r?\n/);
 
-    for (const rawLine of lines) {
-        let line = rawLine.trim();
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+        let line = lines[lineIdx].trim();
         if (!line || line.startsWith("#")) {
             continue;
         }
@@ -73,7 +89,27 @@ function parseDotenvContent(content: string): Record<string, string> {
             continue;
         }
         const key = line.slice(0, eqIdx).trim();
-        let val = line.slice(eqIdx + 1).trim();
+        const afterEq = line.slice(eqIdx + 1);
+        let val = afterEq.trim();
+
+        // A quoted value can run over several lines (a PEM key). It ends at the line that
+        // holds the closing quote. Without one, the line is kept raw on its own.
+        const quote = val[0];
+        if ((quote === '"' || quote === "'") && findClosingQuote(val, quote) < 0) {
+            let joined = `${afterEq.trimStart()}${trailingSpace(lines[lineIdx])}`;
+            for (let end = lineIdx + 1; end < lines.length; end++) {
+                joined += `\n${lines[end]}`;
+                const closeIdx = findClosingQuote(joined, quote);
+                if (closeIdx >= 0) {
+                    const trailing = joined.slice(closeIdx + 1).trim();
+                    if (trailing === "" || trailing.startsWith("#")) {
+                        val = joined.trim();
+                        lineIdx = end;
+                    }
+                    break;
+                }
+            }
+        }
 
         if (val.startsWith('"')) {
             let parsed = "";
@@ -121,10 +157,10 @@ function parseDotenvContent(content: string): Record<string, string> {
                 }
             }
         } else {
-            // Strip inline comments preceded by whitespace on unquoted lines.
-            const commentIdx = val.search(/\s+#/);
+            // Strip inline comments preceded by whitespace on unquoted lines, also after an empty value.
+            const commentIdx = afterEq.search(/\s+#/);
             if (commentIdx >= 0) {
-                val = val.slice(0, commentIdx).trim();
+                val = afterEq.slice(0, commentIdx).trim();
             }
         }
 

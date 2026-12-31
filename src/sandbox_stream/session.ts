@@ -519,6 +519,21 @@ export class SandboxSessionManager {
     }
 }
 
+/** Have `manager.close()` cancel `call`, until the call ends by itself. */
+export function trackUntilEnd(
+    manager: SandboxSessionManager,
+    call: { cancel(): void; once(event: string, listener: () => void): unknown },
+    generation?: number,
+): void {
+    if (typeof manager.trackCall !== "function") {
+        return;
+    }
+    const untrack = manager.trackCall(call, generation);
+    for (const event of ["status", "error", "end"]) {
+        call.once(event, untrack);
+    }
+}
+
 Object.defineProperty(SandboxSessionManager.prototype, Symbol.for("nodejs.util.inspect.custom"), {
     value(this: SandboxSessionManager): string {
         return this.toString();

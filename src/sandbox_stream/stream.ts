@@ -8,9 +8,10 @@ import {
     SandboxUnreachableError,
 } from "./errors.js";
 import { createSandboxFilesystem, type SandboxFilesystem } from "./filesystem.js";
-import type { SandboxHttpClient } from "./http.js";
+import { MAX_SET_TIMEOUT_MS, type SandboxHttpClient } from "./http.js";
 import {
     computeClientExecDeadlineMs,
+    copyInputBytes,
     normalizeInputBytes,
     resolveExecSecretsAndEnv,
     resolveExecWorkdirAndTimeout,
@@ -35,6 +36,7 @@ import {
     getSessionManagerForClient,
     type SandboxSessionManager,
     type SandboxSessionManagerOptions,
+    trackUntilEnd,
 } from "./session.js";
 import {
     assertWithinBufferedCopyLimit,
@@ -52,7 +54,6 @@ import {
 const STDIN_CHUNK_SIZE = 32 << 10;
 const STDERR_MAX = 64 << 10;
 const PROBE_MAX = 4 << 10;
-const MAX_SET_TIMEOUT_MS = 2_147_483_647;
 const LOGS_SESSION_SCOPES: readonly string[] = ["sandbox:read"];
 
 const UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -';
@@ -556,6 +557,7 @@ export class TTYSession {
                         ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(ctx.timeoutSeconds) + 3000) }
                         : undefined;
                 const newCall = session.client.Exec(session.metadata, callOptions);
+                trackUntilEnd(ctx.manager, newCall, session.generation);
                 const framesToReplay = [ctx.startFrame, ...this.pendingReplayWrites];
                 const shouldEnd = this.pendingReplayEnd;
                 this.pendingReplayWrites = [];
@@ -598,7 +600,7 @@ export class TTYSession {
     }
 
     public async sendStdin(data: Uint8Array | string): Promise<void> {
-        const raw = normalizeInputBytes(data);
+        const raw = copyInputBytes(data);
         if (raw.length === 0) {
             return;
         }
@@ -912,6 +914,7 @@ export class PortForward {
                     return;
                 }
                 const call = session.client.PortForward(session.metadata);
+                trackUntilEnd(this.manager, call, session.generation);
                 this.activeCalls.add(call);
                 let remoteTransferred = false;
                 let headersConfirmed = attempt > 0;
@@ -1511,7 +1514,7 @@ export class SandboxStream {
                 };
 
                 let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-                if (clientDeadlineMs !== undefined) {
+                if (clientDeadlineMs !== undefined && clientDeadlineMs <= MAX_SET_TIMEOUT_MS) {
                     timeoutTimer = setTimeout(() => {
                         timeoutTimer = undefined;
                         if (!streamEnded && !hasExitCode) {
@@ -1626,13 +1629,14 @@ export class SandboxStream {
                                         pendingStdinNext = Promise.resolve(raced.res);
                                         return;
                                     }
-                                    const rawChunk = raced.res.value;
-                                    if (rawChunk.length === 0) {
+                                    if (raced.res.value.length === 0) {
                                         continue;
                                     }
+                                    // The source may reuse its buffer for the next chunk.
+                                    const rawChunk = copyInputBytes(raced.res.value);
                                     if (attempt === 0 && !headersConfirmed && !stdinReplayOverflow) {
                                         if (stdinReplayBytes + rawChunk.length <= MAX_AUTH_REPLAY_BYTES) {
-                                            stdinReplayChunks.push(rawChunk.slice());
+                                            stdinReplayChunks.push(rawChunk);
                                             stdinReplayBytes += rawChunk.length;
                                         } else {
                                             stdinReplayOverflow = true;
@@ -1825,6 +1829,7 @@ export class SandboxStream {
                 ? { deadline: new Date(Date.now() + computeClientExecDeadlineMs(timeoutSeconds) + 3000) }
                 : undefined;
         const call = session.client.Exec(session.metadata, callOptions);
+        trackUntilEnd(this.manager, call, session.generation);
         const tty = createTtySessionImpl(call, {
             timeoutSeconds,
             onAuthError: (token) => {
@@ -1877,6 +1882,7 @@ export class SandboxStream {
                 scopes: LOGS_SESSION_SCOPES,
             });
             const call = session.client.Logs(req, session.metadata);
+            trackUntilEnd(this.manager, call, session.generation);
             const decoders = new Map<string, TextDecoder>();
             const buffer: LogChunkEvent[] = [];
             let ended = false;

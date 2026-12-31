@@ -11122,4 +11122,356 @@ void check;
             expect(mgr2.clients.size).toBe(0);
         });
     });
+
+    describe("Final review: long timeouts, reused input buffers, close() of open calls, polling, dotenv and volume commits", () => {
+        const LONG_SECONDS = 2_592_000; // 30 days: more milliseconds than setTimeout can hold
+
+        it("treats a timeout setTimeout cannot hold as long, not as 1 ms", async () => {
+            // setTimeout runs a delay above 2 ** 31 - 1 ms after 1 ms, so none may be asked for.
+            const delays = vi.spyOn(globalThis, "setTimeout");
+            try {
+                const sb = await Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    readyTimeout: Number.POSITIVE_INFINITY,
+                });
+                expect(sb.status).toBe("active");
+                // The mock broker's gRPC server overflows on such a deadline itself, so the result is not checked.
+                await sb.exec(["long"], { timeoutSeconds: LONG_SECONDS }).catch(() => {});
+
+                const proc = await sb.spawn(["cat"]);
+                const waited = Promise.all([proc.wait(Number.POSITIVE_INFINITY), proc.wait(LONG_SECONDS * 1000)]);
+                await proc.closeStdin();
+                await expect(waited).resolves.toEqual([0, 0]);
+
+                const timed = new HedraClient({
+                    apiKey: "k",
+                    baseUrl: api.baseUrl,
+                    maxRetries: 0,
+                    timeoutInSeconds: 5,
+                });
+                for (const timeoutInSeconds of [Number.POSITIVE_INFINITY, LONG_SECONDS]) {
+                    await apiRequest(timed, "GET", `sandboxes/${sb.id}`, { timeoutInSeconds });
+                }
+                const idle = new RequestIdleTimer(new AbortController().signal, () => {});
+                idle.arm(LONG_SECONDS * 1000);
+                idle.settle();
+                const tooLong = delays.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms > 2 ** 31 - 1);
+                expect(tooLong).toEqual([]);
+            } finally {
+                delays.mockRestore();
+            }
+        });
+
+        it("sends stdin as it was at the write, when the caller reuses its buffer", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const stdinOf = (): string =>
+                textDecoder.decode(broker.recordedExecs[broker.recordedExecs.length - 1].stdin);
+
+            const buf = Buffer.from("first");
+            const proc = await sb.spawn(["cat"]);
+            const write = proc.writeStdin(buf);
+            buf.fill("x");
+            await write;
+            await proc.closeStdin();
+            await proc.wait();
+            expect(stdinOf()).toBe("first");
+
+            closeSandboxStreams(client);
+            buf.write("again");
+            const tty = await sb.stream.execTty(["cat"]);
+            const send = tty.sendStdin(buf);
+            buf.fill("x");
+            await send;
+            await tty.sendEof();
+            for await (const _ of tty.readOutput()) {
+                // drain
+            }
+            expect(stdinOf()).toBe("again");
+
+            // A source that refills one buffer, and a retry that replays what it sent.
+            closeSandboxStreams(client);
+            async function* source(): AsyncGenerator<Uint8Array> {
+                for (const text of ["aaaaa", "bbbbb", "ccccc"]) {
+                    buf.write(text);
+                    yield buf;
+                }
+            }
+            api.nextSessionToken = "tok-stale";
+            broker.onExecStart = () => {
+                api.nextSessionToken = "tok-valid";
+            };
+            const before = broker.execCallCount;
+            expect((await sb.exec(["cat"], { stdin: source() })).stdout).toBe("aaaaabbbbbccccc");
+            expect(broker.execCallCount - before).toBe(2);
+        });
+
+        it("cancels open spawn, TTY, follow-logs and port-forward calls on closeSandboxStreams, and forgets ended ones", async () => {
+            const server = new grpc.Server();
+            const open: string[] = [];
+            const hang = (name: string) => (call: grpc.ServerDuplexStream<unknown, unknown>) => {
+                open.push(name);
+                call.on("cancelled", () => open.splice(open.indexOf(name), 1));
+                call.on("error", () => {});
+                call.resume?.();
+            };
+            server.addService(createSessionServiceDefinition() as unknown as grpc.ServiceDefinition, {
+                Exec: hang("exec"),
+                Logs: hang("logs"),
+                PortForward: hang("port"),
+            });
+            const port = await new Promise<number>((resolve, reject) => {
+                server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, bound) =>
+                    err ? reject(err) : resolve(bound),
+                );
+            });
+            const brokerUrl = api.brokerUrl;
+            api.brokerUrl = `http://127.0.0.1:${port}`;
+            const socket = new net.Socket();
+            try {
+                const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+                const proc = await sb.spawn(["sleep"]);
+                const tty = await sb.stream.execTty(["sh"]);
+                const ended = Promise.allSettled([
+                    proc.wait(),
+                    (async () => {
+                        for await (const _ of tty.readOutput()) {
+                            // none
+                        }
+                    })(),
+                    (async () => {
+                        for await (const _ of sb.stream.logs({ follow: true })) {
+                            // none
+                        }
+                    })(),
+                ]);
+                const forward = await sb.stream.portForward(80);
+                socket.on("error", () => {});
+                const socketClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+                socket.connect(forward.localPort, "127.0.0.1");
+                await vi.waitFor(() => expect([...open].sort()).toEqual(["exec", "exec", "logs", "port"]));
+
+                closeSandboxStreams(client);
+                for (const result of await ended) {
+                    expect(result).toMatchObject({ status: "rejected", reason: { code: "cancelled" } });
+                }
+                await socketClosed;
+                await vi.waitFor(() => expect(open).toEqual([]));
+                await forward.close();
+            } finally {
+                socket.destroy();
+                api.brokerUrl = brokerUrl;
+                server.forceShutdown();
+            }
+
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const proc = await sb.spawn(["cat"]);
+            const { activeCalls } = (sb.stream as unknown as { manager: { activeCalls: Set<unknown> } }).manager;
+            expect(activeCalls.size).toBe(1);
+            await proc.closeStdin();
+            await proc.wait();
+            for await (const _ of sb.stream.logs()) {
+                // drain
+            }
+            await vi.waitFor(() => expect(activeCalls.size).toBe(0));
+        }, 20_000);
+
+        it("returns a replaced sandbox method as it was given", () => {
+            Object.defineProperty(GeneratedHedraClient.prototype, "sandboxes", {
+                get: () => ({}),
+                configurable: true,
+            });
+            try {
+                const proxied = new HedraClient({ apiKey: "k", baseUrl: api.baseUrl });
+                const spy = vi.fn();
+                (proxied.sandboxes as unknown as { create: unknown }).create = spy;
+                expect(proxied.sandboxes.create).toBe(spy);
+            } finally {
+                delete (GeneratedHedraClient.prototype as unknown as Record<string, unknown>).sandboxes;
+            }
+        });
+
+        it("refuses a binary file write that is not bytes", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const file = await sb.fs.open("/workspace/n.bin", "wb");
+            await expect(file.write(5 as unknown as Uint8Array)).rejects.toThrow(/requires Uint8Array, not number/);
+            await expect(file.write("a")).rejects.toThrow(/requires Uint8Array, not string/);
+            await file.close();
+        });
+
+        it("keeps polling a snapshot and a stop through a dropped or failed status request", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            const json = (res: http.ServerResponse, status: number, body: unknown): boolean => {
+                res.writeHead(status, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(body));
+                return true;
+            };
+            // Dropped connection, then 503, then the answer.
+            const flaky = (final: unknown) => {
+                let polls = 0;
+                return (_req: HttpRequestRecord, res: http.ServerResponse): boolean => {
+                    polls++;
+                    if (polls === 1) {
+                        res.destroy();
+                        return true;
+                    }
+                    return polls === 2
+                        ? json(res, 503, { error: { code: "internal", message: "busy" } })
+                        : json(res, 200, final);
+                };
+            };
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/snapshots`, (_req, res) =>
+                json(res, 200, { id: "snap_f", status: "creating" }),
+            );
+            api.customHandlers.set("GET /v3/sandboxes/snapshots/snap_f", flaky({ id: "snap_f", status: "ready" }));
+            await expect(sb.snapshotFilesystem({ pollInterval: 0.01 })).resolves.toMatchObject({
+                id: "snap_f",
+                status: "ready",
+            });
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) =>
+                json(res, 200, { id: sb.id, status: "stopping" }),
+            );
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, flaky({ id: sb.id, status: "stopped" }));
+            await sb.terminate({ wait: true, pollInterval: 0.01 });
+            expect(sb.status).toBe("stopped");
+
+            // A status request that never answers does not outlast the caller's timeout.
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, () => true);
+            const started = Date.now();
+            await expect(sb.terminate({ wait: true, timeout: 0.3, pollInterval: 0.01 })).rejects.toMatchObject({
+                code: "timeout",
+            });
+            expect(Date.now() - started).toBeLessThan(5_000);
+        });
+
+        it("reports a missing stop route instead of a stopped sandbox", async () => {
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            let message = "Sandboxes are not available.";
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) => {
+                res.writeHead(404, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: { code: "not_found", message } }));
+                return true;
+            });
+            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
+            message = "sandbox not found";
+            await expect(sb.terminate()).resolves.toBeUndefined();
+        });
+
+        it("stops the sandbox when create() is aborted while it opens a tunnel", async () => {
+            const controller = new AbortController();
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_1/tunnels", () => {
+                controller.abort();
+                return false;
+            });
+            await expect(
+                Sandbox.create(client, {
+                    image: "ubuntu:24.04",
+                    wait: false,
+                    encryptedPorts: [8080],
+                    signal: controller.signal,
+                }),
+            ).rejects.toMatchObject({ code: "cancelled" });
+            expect(api.requests.some((r) => r.path === "/v3/sandboxes/sandbox_1/stop")).toBe(true);
+        });
+
+        it("reads multi-line quoted dotenv values and an empty value before a comment", async () => {
+            const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-env-ml-"));
+            try {
+                const file = path.join(dir, ".env");
+                const pem = "-----BEGIN PRIVATE KEY-----\nMIIabc==\n-----END PRIVATE KEY-----";
+                await fs.writeFile(
+                    file,
+                    `KEY="${pem}" # note\nONE='a\nb=1'\r\nEMPTY= # comment\nBLANK=\nSTRAY="open\nNEXT="shut"\nLAST=1\n`,
+                );
+                const secret = await Secret.fromDotenv(file);
+                expect(secret.resolveInlineEntries()).toEqual({
+                    KEY: pem,
+                    ONE: "a\nb=1",
+                    EMPTY: "",
+                    BLANK: "",
+                    STRAY: '"open',
+                    NEXT: "shut",
+                    LAST: "1",
+                });
+                expect(util.inspect(secret)).not.toContain("MIIabc");
+            } finally {
+                await fs.rm(dir, { recursive: true, force: true });
+            }
+        });
+
+        it("commits parallel writes of one volume in turn, and an aborted one gives up its turn", async () => {
+            const vol = await Volume.create(client, "parallel-vol");
+            let generation = 0;
+            let holdNext: Promise<void> | undefined;
+            const seen: string[] = [];
+            api.customHandlers.set("POST /v3/sandboxes/volumes/parallel-vol/commit", (req, res) => {
+                const body = req.body as { expected_generation: number; puts: Array<{ path: string }> };
+                const held = holdNext;
+                holdNext = undefined;
+                void (async () => {
+                    await (held ?? new Promise((r) => setTimeout(r, 5)));
+                    const stale = body.expected_generation !== generation;
+                    if (!stale) {
+                        generation++;
+                        seen.push(body.puts[0].path);
+                    }
+                    res.writeHead(stale ? 409 : 200, { "Content-Type": "application/json" });
+                    res.end(
+                        JSON.stringify(
+                            stale
+                                ? { error: { code: "conflict", message: "generation changed" } }
+                                : { volume_id: vol.info?.id, generation, file_count: seen.length, total_bytes: 1 },
+                        ),
+                    );
+                })();
+                return true;
+            });
+            const volumeRecord = { ...(vol.info as object) } as { id?: string };
+            api.customHandlers.set("GET /v3/sandboxes/volumes/parallel-vol", (_req, res) => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ id: volumeRecord.id, name: "parallel-vol", generation }));
+                return true;
+            });
+            const names = Array.from({ length: 10 }, (_, i) => `f${i}`);
+            await Promise.all(names.map((name) => vol.putBytes(name, name, { client })));
+            expect([...seen].sort()).toEqual(names);
+
+            let release!: () => void;
+            holdNext = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            const controller = new AbortController();
+            const first = vol.putBytes("held", "1", { client });
+            await vi.waitFor(() => expect(holdNext).toBeUndefined());
+            const aborted = vol.putBytes("aborted", "2", { client, signal: controller.signal });
+            const last = vol.putBytes("last", "3", { client });
+            await new Promise((r) => setTimeout(r, 50));
+            controller.abort();
+            await expect(aborted).rejects.toMatchObject({ code: "cancelled" });
+            release();
+            await Promise.all([first, last]);
+            expect(seen.slice(10)).toEqual(["held", "last"]);
+        });
+
+        it("keeps an unreadable mode on extraction and refuses a command that continues its line", async () => {
+            const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-mode-"));
+            try {
+                const entry = { mtime: 1_700_000_000, mode: 0 };
+                const tar = encodeTarArchive([
+                    { ...entry, name: "d", type: "dir", mode: 0o755 },
+                    { ...entry, name: "d/shadow", type: "file", data: textEncoder.encode("secret") },
+                ]);
+                await extractTarToLocal(tar, dir, "d", "d");
+                expect((await fs.stat(path.join(dir, "d", "shadow"))).mode & 0o777).toBe(0);
+            } finally {
+                await fs.rm(dir, { recursive: true, force: true });
+            }
+
+            const image = Image.fromRegistry("alpine:3.20");
+            for (const command of ["echo a \\", "echo a\\  "]) {
+                expect(() => image.runCommands(command, "echo b")).toThrow(/line continuation/);
+            }
+            expect(() => image.runCommands("echo a\\\\", "echo \\a")).not.toThrow();
+        });
+    });
 });

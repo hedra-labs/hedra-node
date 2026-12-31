@@ -994,7 +994,7 @@ export async function extractTarToLocal(
             }
         } else if (member.type === "file") {
             await replaceNonDir(target);
-            const handle = await fs.open(target, openFlags, mode || 0o644);
+            const handle = await fs.open(target, openFlags, mode);
             try {
                 if (member.data.length > 0) {
                     await handle.writeFile(member.data);
@@ -1032,7 +1032,7 @@ export async function extractTarToLocal(
     const mask = typeof process !== "undefined" && typeof process.umask === "function" ? process.umask() : 0o022;
     for (let i = pendingDirs.length - 1; i >= 0; i--) {
         const { dirPath, mode, mtime } = pendingDirs[i];
-        await fs.chmod(dirPath, (mode || 0o755) & ~mask).catch(() => {});
+        await fs.chmod(dirPath, mode & ~mask).catch(() => {});
         if (mtime > 0) {
             await fs.utimes(dirPath, mtime, mtime).catch(() => {});
         }

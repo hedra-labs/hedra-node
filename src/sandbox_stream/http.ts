@@ -124,7 +124,10 @@ function parseRetryAfterMs(headerValue: string | null | undefined): number | und
     return undefined;
 }
 
-function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+/** The longest delay `setTimeout` keeps: a larger one (or `Infinity`) fires after about 1 ms. */
+export const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+
+export function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     if (signal.aborted) {
         void promise.catch(() => {});
         return Promise.reject(signal.reason ?? new Error("aborted"));
@@ -193,7 +196,7 @@ async function raiseForHttpError(
     throw new SandboxStreamError("internal", `${method} /${path}: HTTP ${response.status}`, details);
 }
 
-const DEFAULT_API_TIMEOUT_SECONDS = 60;
+export const DEFAULT_API_TIMEOUT_SECONDS = 60;
 const DEFAULT_BLOB_TIMEOUT_SECONDS = 300;
 
 /**
@@ -364,10 +367,13 @@ export class RequestIdleTimer {
         }
         this.clear();
         if (durationMs !== undefined && !this.signal.aborted) {
-            this.timer = setTimeout(() => {
-                this.timer = undefined;
-                this.onTimeout();
-            }, durationMs);
+            this.timer = setTimeout(
+                () => {
+                    this.timer = undefined;
+                    this.onTimeout();
+                },
+                Math.min(durationMs, MAX_SET_TIMEOUT_MS),
+            );
         }
     }
 
@@ -741,7 +747,7 @@ export async function apiRequest(
     const timeoutMs =
         timeoutInSeconds > 0 && Number.isFinite(timeoutInSeconds) ? Math.round(timeoutInSeconds * 1000) : undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs !== undefined) {
+    if (timeoutMs !== undefined && timeoutMs <= MAX_SET_TIMEOUT_MS) {
         timeoutTimer = setTimeout(() => {
             timedOut = true;
             controller.abort(
@@ -754,7 +760,7 @@ export async function apiRequest(
     let text: string;
     const passthroughTimeout =
         clientOpts?.timeoutInSeconds !== undefined && timeoutInSeconds > clientOpts.timeoutInSeconds
-            ? timeoutInSeconds
+            ? Math.min(timeoutInSeconds, Math.floor(MAX_SET_TIMEOUT_MS / 1000))
             : undefined;
     try {
         response = await raceWithAbortSignal(
