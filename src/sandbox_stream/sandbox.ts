@@ -344,6 +344,7 @@ export interface CreateConnectTokenOptions {
 export interface SnapshotFilesystemOptions {
     excludePaths?: readonly string[];
     wait?: boolean;
+    /** Seconds to wait for the snapshot, 600 by default. The last status request gets 2 s to answer. */
     timeout?: number;
     pollInterval?: number;
 }
@@ -384,6 +385,7 @@ export interface TerminateOptions {
     /**
      * Seconds. Bounds the stop request and, with `wait`, the wait for the sandbox to stop.
      * When omitted, the stop request uses the client's request timeout and the wait defaults to 60 s.
+     * The last status request gets 2 s to answer, so the wait can end that much later.
      */
     timeout?: number;
     pollInterval?: number;
@@ -760,9 +762,12 @@ function pollRequestTimeout(client: SandboxHttpClient, deadlineMs: number): numb
     return Math.min(getClientTimeoutSeconds(client, DEFAULT_API_TIMEOUT_SECONDS), remaining);
 }
 
-/** A 404 that says sandboxes are off for this account or server, not that this one is gone. */
+/** A 404 that says the route is missing or sandboxes are off, not that this sandbox is gone. */
 function isSandboxesDisabledError(err: SandboxStreamError): boolean {
-    return err.code === "not_found" && /not (available|enabled)|unavailable|disabled/i.test(err.message);
+    return (
+        err.code === "not_found" &&
+        /\broute\b|unhandled|not (available|enabled)|unavailable|disabled/i.test(err.message)
+    );
 }
 
 /** A failure of one status request that says nothing about what it asked for. */

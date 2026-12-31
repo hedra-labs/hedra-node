@@ -11295,6 +11295,7 @@ void check;
             const file = await sb.fs.open("/workspace/n.bin", "wb");
             await expect(file.write(5 as unknown as Uint8Array)).rejects.toThrow(/Uint8Array.*not number/);
             const proc = await sb.spawn(["cat"]);
+            await expect(sb.fs.write("/workspace/n.bin", 5 as unknown as Uint8Array)).rejects.toThrow(/not number/);
             await expect(proc.writeStdin(5 as unknown as Uint8Array)).rejects.toThrow(/Uint8Array.*not number/);
             await proc.kill();
             await expect(file.write("a")).rejects.toThrow(/requires Uint8Array, not string/);
@@ -11343,9 +11344,9 @@ void check;
                 setTimeout(() => json(res, 200, { id: sb.id, status: "stopped" }), 50);
                 return true;
             });
-            await sb.terminate({ wait: true, timeout: 0.1, pollInterval: 0.1 });
+            await sb.terminate({ wait: true, timeout: 0.5, pollInterval: 0.5 });
 
-            // A status request that never answers does not outlast the caller's timeout.
+            // A status request that never answers is cut 2 s after it started, not after the client's timeout.
             api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, () => true);
             const started = Date.now();
             await expect(sb.terminate({ wait: true, timeout: 0.3, pollInterval: 0.01 })).rejects.toMatchObject({
@@ -11362,6 +11363,8 @@ void check;
                 res.end(JSON.stringify({ error: { code: "not_found", message } }));
                 return true;
             });
+            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
+            message = "Route not found";
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
             for (message of ["sandbox not found", "not found", "no such sandbox"]) {
                 await expect(sb.terminate()).resolves.toBeUndefined();
@@ -11491,6 +11494,10 @@ void check;
                 expect(() => image.runCommands(command, "echo b").toDockerfile()).toThrow(/line continuation/);
             }
             expect(() => image.runCommands("echo a\\\\", "echo \\a").toDockerfile()).not.toThrow();
+            const before = api.requests.length;
+            const withContext = image.addLocalFile(import.meta.filename, "/t.ts").runCommands("echo a \\");
+            await expect(withContext.build(client)).rejects.toThrow(/line continuation/);
+            expect(api.requests.length).toBe(before);
             const backtick = Image.fromDockerfileText("# escape=`\nFROM alpine:3.20\n");
             expect(() => backtick.runCommands("echo a `").toDockerfile()).toThrow(/line continuation/);
             expect(() => backtick.runCommands("dir C:\\").toDockerfile()).not.toThrow();

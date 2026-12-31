@@ -1184,6 +1184,7 @@ export class Image {
             }
         }
 
+        const dockerfile = this.renderWithDockerfileText(dockerfileSource); // refuses a bad step before any upload
         let contextUri: string | undefined;
         const stagedSources = this.collectStagedSources();
         if (this._contextDir !== undefined || stagedSources.length > 0) {
@@ -1243,7 +1244,6 @@ export class Image {
             }
         }
 
-        const dockerfile = this.renderWithDockerfileText(dockerfileSource);
         const buildPayload: Record<string, unknown> = {
             dockerfile,
             platform: this._platform,
