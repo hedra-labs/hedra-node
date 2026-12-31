@@ -11151,6 +11151,15 @@ void check;
                 });
                 for (const timeoutInSeconds of [Number.POSITIVE_INFINITY, LONG_SECONDS]) {
                     await apiRequest(timed, "GET", `sandboxes/${sb.id}`, { timeoutInSeconds });
+                    // The client's own timeout can be that long too.
+                    const patient = new HedraClient({
+                        apiKey: "k",
+                        baseUrl: api.baseUrl,
+                        maxRetries: 0,
+                        timeoutInSeconds,
+                    });
+                    await apiRequest(patient, "GET", `sandboxes/${sb.id}`);
+                    await apiRequest(patient, "GET", `sandboxes/${sb.id}`, { timeoutInSeconds: 5 });
                 }
                 const idle = new RequestIdleTimer(new AbortController().signal, () => {});
                 idle.arm(LONG_SECONDS * 1000);
@@ -11358,15 +11367,24 @@ void check;
         it("reports a missing stop route instead of a stopped sandbox", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
             let message = "Sandboxes are not available.";
+            let code = "not_found";
             api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) => {
                 res.writeHead(404, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ error: { code: "not_found", message } }));
+                res.end(JSON.stringify({ error: { code, message } }));
                 return true;
             });
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            message = "Route not found";
+            [code, message] = ["feature_disabled", "Sandboxes are disabled"];
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            for (message of ["sandbox not found", "not found", "no such sandbox"]) {
+            [code, message] = ["not_found", "Route not found"];
+            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
+            for (message of [
+                "sandbox not found",
+                "not found",
+                "no such sandbox",
+                'sandbox "route-planner" not found',
+                "sandbox disabled-route not found",
+            ]) {
                 await expect(sb.terminate()).resolves.toBeUndefined();
             }
         });
@@ -11495,12 +11513,14 @@ void check;
             }
             expect(() => image.runCommands("echo a\\\\", "echo \\a").toDockerfile()).not.toThrow();
             const before = api.requests.length;
-            const withContext = image.addLocalFile(import.meta.filename, "/t.ts").runCommands("echo a \\");
+            const withContext = image.addLocalFile(import.meta.filename, "/t.ts").runCommands("echo a \\", "echo b");
             await expect(withContext.build(client)).rejects.toThrow(/line continuation/);
             expect(api.requests.length).toBe(before);
             const backtick = Image.fromDockerfileText("# escape=`\nFROM alpine:3.20\n");
-            expect(() => backtick.runCommands("echo a `").toDockerfile()).toThrow(/line continuation/);
-            expect(() => backtick.runCommands("dir C:\\").toDockerfile()).not.toThrow();
+            expect(() => backtick.runCommands("echo a `").workdir("/w").toDockerfile()).toThrow(/line continuation/);
+            expect(() => backtick.runCommands("dir C:\\", "echo b").toDockerfile()).not.toThrow();
+            // Nothing follows the last one.
+            expect(image.runCommands("echo a \\").toDockerfile()).toMatch(/RUN echo a \\\n$/);
         });
     });
 });

@@ -1084,6 +1084,7 @@ export class Image {
 
         const esc = detectDockerfileEscapeChar(dockerfileText);
         let stageIdx = 0;
+        let continuedAt: number | undefined;
         for (const step of this._steps) {
             switch (step.kind) {
                 case "apt_install":
@@ -1106,11 +1107,10 @@ export class Image {
                 case "run_commands":
                     for (const command of step.commands) {
                         const end = command.trimEnd();
-                        if (end.endsWith(esc) && !end.endsWith(esc + esc)) {
-                            // The Dockerfile parser would join the next instruction to this one.
-                            throw new Error(`command cannot end with a line continuation ('${esc}')`);
-                        }
                         lines.push(`RUN ${command}`);
+                        if (end.endsWith(esc) && !end.endsWith(esc + esc)) {
+                            continuedAt ??= lines.length;
+                        }
                     }
                     break;
                 case "env": {
@@ -1144,6 +1144,10 @@ export class Image {
             }
         }
 
+        if (continuedAt !== undefined && continuedAt < lines.length) {
+            // The Dockerfile parser would join the next instruction to that command.
+            throw new Error(`a command before another step cannot end with a line continuation ('${esc}')`);
+        }
         return `${lines.join("\n")}\n`;
     }
 

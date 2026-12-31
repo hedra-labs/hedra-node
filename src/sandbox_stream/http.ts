@@ -758,9 +758,13 @@ export async function apiRequest(
 
     let response: Response;
     let text: string;
+    // The generated client arms a timer of its own, which must neither end the request before
+    // `timeoutInSeconds` nor be one that setTimeout cannot hold.
+    const maxTimeout = Math.floor(MAX_SET_TIMEOUT_MS / 1000);
+    const clientTimeout = clientOpts?.timeoutInSeconds;
     const passthroughTimeout =
-        clientOpts?.timeoutInSeconds !== undefined && timeoutInSeconds > clientOpts.timeoutInSeconds
-            ? Math.min(timeoutInSeconds, Math.floor(MAX_SET_TIMEOUT_MS / 1000))
+        clientTimeout !== undefined && (timeoutInSeconds > clientTimeout || clientTimeout > maxTimeout)
+            ? Math.min(timeoutInSeconds > 0 ? timeoutInSeconds : maxTimeout, maxTimeout)
             : undefined;
     try {
         response = await raceWithAbortSignal(
