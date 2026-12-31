@@ -88,10 +88,6 @@ function checkCommand(value: unknown): string {
     if (hasControlOrLineBreak(value)) {
         throw new Error("command cannot contain control or newline characters");
     }
-    if (/(^|[^\\])\\[ \t]*$/.test(value)) {
-        // The Dockerfile parser would join the next instruction to this one.
-        throw new Error("command cannot end with a line continuation ('\\')");
-    }
     const stripped = value.trimStart();
     if (stripped.startsWith("-") || RUN_FLAG_RE.test(stripped)) {
         throw new Error("command cannot start with a Dockerfile RUN flag ('-')");
@@ -1109,6 +1105,11 @@ export class Image {
                 }
                 case "run_commands":
                     for (const command of step.commands) {
+                        const end = command.trimEnd();
+                        if (end.endsWith(esc) && !end.endsWith(esc + esc)) {
+                            // The Dockerfile parser would join the next instruction to this one.
+                            throw new Error(`command cannot end with a line continuation ('${esc}')`);
+                        }
                         lines.push(`RUN ${command}`);
                     }
                     break;

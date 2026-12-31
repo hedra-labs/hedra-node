@@ -23,7 +23,14 @@ export function normalizeInputBytes(data: Uint8Array | string): Uint8Array {
  * (`Buffer.prototype.slice` returns a view, not a copy.)
  */
 export function copyInputBytes(data: Uint8Array | string): Uint8Array {
-    return typeof data === "string" ? textEncoder.encode(data) : new Uint8Array(data);
+    if (typeof data === "string") {
+        return textEncoder.encode(data);
+    }
+    // Not `instanceof`, which refuses a Uint8Array of another realm.
+    if (!ArrayBuffer.isView(data)) {
+        throw new TypeError(`expected a Uint8Array or a string, not ${typeof data}`);
+    }
+    return new Uint8Array(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
 }
 
 export function writeGrpcFrame<T>(

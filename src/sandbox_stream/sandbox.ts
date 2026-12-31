@@ -728,6 +728,8 @@ async function localPathSize(src: string, stopAt: number): Promise<number> {
     return total;
 }
 
+const MIN_POLL_REQUEST_SECONDS = 2;
+
 function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     if (ms <= 0) {
         return Promise.resolve();
@@ -749,10 +751,18 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
-/** Seconds one status request may take: the client's timeout, but not past `deadlineMs`. */
+/**
+ * Seconds one status request may take: the client's timeout, but not far past `deadlineMs`. The
+ * request made at the deadline still gets time to answer.
+ */
 function pollRequestTimeout(client: SandboxHttpClient, deadlineMs: number): number {
-    const remaining = Math.max(0.001, (deadlineMs - Date.now()) / 1000);
+    const remaining = Math.max(MIN_POLL_REQUEST_SECONDS, (deadlineMs - Date.now()) / 1000);
     return Math.min(getClientTimeoutSeconds(client, DEFAULT_API_TIMEOUT_SECONDS), remaining);
+}
+
+/** A 404 that says sandboxes are off for this account or server, not that this one is gone. */
+function isSandboxesDisabledError(err: SandboxStreamError): boolean {
+    return err.code === "not_found" && /not (available|enabled)|unavailable|disabled/i.test(err.message);
 }
 
 /** A failure of one status request that says nothing about what it asked for. */
@@ -2009,8 +2019,8 @@ export class Sandbox {
             } catch (err) {
                 if (err instanceof SandboxStreamError) {
                     if (err.code === "not_found" || err.details.http_status === 404) {
-                        if (isRouteUnavailableError(err, ["sandbox"])) {
-                            // The route is missing or disabled: nothing was stopped.
+                        if (isSandboxesDisabledError(err)) {
+                            // Nothing was stopped.
                             mapFeatureUnavailableError(err, "sandbox stops", ["sandbox"]);
                         }
                         return;

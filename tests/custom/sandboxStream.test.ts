@@ -11293,7 +11293,10 @@ void check;
         it("refuses a binary file write that is not bytes", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
             const file = await sb.fs.open("/workspace/n.bin", "wb");
-            await expect(file.write(5 as unknown as Uint8Array)).rejects.toThrow(/requires Uint8Array, not number/);
+            await expect(file.write(5 as unknown as Uint8Array)).rejects.toThrow(/Uint8Array.*not number/);
+            const proc = await sb.spawn(["cat"]);
+            await expect(proc.writeStdin(5 as unknown as Uint8Array)).rejects.toThrow(/Uint8Array.*not number/);
+            await proc.kill();
             await expect(file.write("a")).rejects.toThrow(/requires Uint8Array, not string/);
             await file.close();
         });
@@ -11335,6 +11338,13 @@ void check;
             await sb.terminate({ wait: true, pollInterval: 0.01 });
             expect(sb.status).toBe("stopped");
 
+            // The only poll falls on the deadline and still gets time to answer.
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                setTimeout(() => json(res, 200, { id: sb.id, status: "stopped" }), 50);
+                return true;
+            });
+            await sb.terminate({ wait: true, timeout: 0.1, pollInterval: 0.1 });
+
             // A status request that never answers does not outlast the caller's timeout.
             api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, () => true);
             const started = Date.now();
@@ -11353,8 +11363,9 @@ void check;
                 return true;
             });
             await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            message = "sandbox not found";
-            await expect(sb.terminate()).resolves.toBeUndefined();
+            for (message of ["sandbox not found", "not found", "no such sandbox"]) {
+                await expect(sb.terminate()).resolves.toBeUndefined();
+            }
         });
 
         it("stops the sandbox when create() is aborted while it opens a tunnel", async () => {
@@ -11381,7 +11392,7 @@ void check;
                 const pem = "-----BEGIN PRIVATE KEY-----\nMIIabc==\n-----END PRIVATE KEY-----";
                 await fs.writeFile(
                     file,
-                    `KEY="${pem}" # note\nONE='a\nb=1'\r\nEMPTY= # comment\nBLANK=\nSTRAY="open\nNEXT="shut"\nLAST=1\n`,
+                    `KEY="${pem}" # note\nONE='a\nb=1'\r\nEMPTY= # comment\nBLANK=\nSTRAY="open\nNEXT="shut"\nDRAFT="open\nCOLOR="#fff"\nLAST=1\n`,
                 );
                 const secret = await Secret.fromDotenv(file);
                 expect(secret.resolveInlineEntries()).toEqual({
@@ -11391,6 +11402,8 @@ void check;
                     BLANK: "",
                     STRAY: '"open',
                     NEXT: "shut",
+                    DRAFT: '"open',
+                    COLOR: "#fff",
                     LAST: "1",
                 });
                 expect(util.inspect(secret)).not.toContain("MIIabc");
@@ -11448,9 +11461,15 @@ void check;
             await new Promise((r) => setTimeout(r, 50));
             controller.abort();
             await expect(aborted).rejects.toMatchObject({ code: "cancelled" });
+            await new Promise((r) => setTimeout(r, 50));
+            const commits = () =>
+                api.requests.filter((r) => r.path === "/v3/sandboxes/volumes/parallel-vol/commit").length;
+            expect(commits()).toBe(11); // ten above, and the held one: `last` still waits
             release();
             await Promise.all([first, last]);
             expect(seen.slice(10)).toEqual(["held", "last"]);
+            expect(commits()).toBe(12);
+            expect(Object.values(vol).some((value) => value instanceof Promise)).toBe(false);
         });
 
         it("keeps an unreadable mode on extraction and refuses a command that continues its line", async () => {
@@ -11469,9 +11488,12 @@ void check;
 
             const image = Image.fromRegistry("alpine:3.20");
             for (const command of ["echo a \\", "echo a\\  "]) {
-                expect(() => image.runCommands(command, "echo b")).toThrow(/line continuation/);
+                expect(() => image.runCommands(command, "echo b").toDockerfile()).toThrow(/line continuation/);
             }
-            expect(() => image.runCommands("echo a\\\\", "echo \\a")).not.toThrow();
+            expect(() => image.runCommands("echo a\\\\", "echo \\a").toDockerfile()).not.toThrow();
+            const backtick = Image.fromDockerfileText("# escape=`\nFROM alpine:3.20\n");
+            expect(() => backtick.runCommands("echo a `").toDockerfile()).toThrow(/line continuation/);
+            expect(() => backtick.runCommands("dir C:\\").toDockerfile()).not.toThrow();
         });
     });
 });

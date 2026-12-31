@@ -101,8 +101,8 @@ function parseDotenvContent(content: string): Record<string, string> {
                 joined += `\n${lines[end]}`;
                 const closeIdx = findClosingQuote(joined, quote);
                 if (closeIdx >= 0) {
-                    const trailing = joined.slice(closeIdx + 1).trim();
-                    if (trailing === "" || trailing.startsWith("#")) {
+                    // The space before a comment tells it from a later `"#fff"` that a stray quote ran into.
+                    if (/^\s*$|^\s+#/.test(joined.slice(closeIdx + 1))) {
                         val = joined.trim();
                         lineIdx = end;
                     }

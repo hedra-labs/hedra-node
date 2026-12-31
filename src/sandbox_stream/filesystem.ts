@@ -1,5 +1,5 @@
 import { fromGrpcError, isGrpcAuthError, isGrpcUnimplementedError, SandboxStreamError } from "./errors.js";
-import { writeGrpcFrame } from "./process.js";
+import { copyInputBytes, writeGrpcFrame } from "./process.js";
 import {
     type FsFileInfoProto,
     FsFileType,
@@ -312,12 +312,12 @@ export class SandboxFile {
             throw new Error(`file ${JSON.stringify(this._path)} is not open for writing (mode=${this._mode})`);
         }
         if (this.binary) {
-            // Not `instanceof`, which refuses a Uint8Array of another realm.
-            if (!ArrayBuffer.isView(data)) {
-                throw new TypeError(`binary file write() requires Uint8Array, not ${typeof data}`);
+            if (typeof data === "string") {
+                throw new TypeError("binary file write() requires Uint8Array, not string");
             }
-            this.writeChunks.push(new Uint8Array(data));
-            return data.length;
+            const bytes = copyInputBytes(data);
+            this.writeChunks.push(bytes);
+            return bytes.length;
         }
         if (typeof data !== "string") {
             throw new TypeError("text file write() requires string");

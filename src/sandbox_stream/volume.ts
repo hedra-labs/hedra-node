@@ -18,6 +18,9 @@ import {
 } from "./http.js";
 import { assertWithinBufferedCopyLimit, MAX_BUFFERED_COPY_BYTES } from "./tar.js";
 
+/** Settles when the last commit queued on a handle is done; never rejects. */
+const commitTails = new WeakMap<Volume, Promise<void>>();
+
 const VOLUME_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 function hasControlChar(value: string): boolean {
     for (let i = 0; i < value.length; i++) {
@@ -276,8 +279,6 @@ export class Volume {
     private _info: VolumeInfo | undefined;
     private _id: string | undefined;
     private _generation: number | undefined;
-    /** Settles when the last commit queued on this handle is done; never rejects. */
-    private commitTail: Promise<void> = Promise.resolve();
     private _fileCount: number | undefined;
     private _totalBytes: number | undefined;
     private _storageClass: string | undefined;
@@ -547,11 +548,14 @@ export class Volume {
     ): Promise<VolumeCommit> {
         // The generation check covers the whole volume, so parallel writes through one handle
         // would refuse each other. Their commits take turns; the uploads still run in parallel.
-        const previous = this.commitTail;
+        const previous = commitTails.get(this) ?? Promise.resolve();
         let release!: () => void;
-        this.commitTail = new Promise<void>((resolve) => {
-            release = resolve;
-        });
+        commitTails.set(
+            this,
+            new Promise<void>((resolve) => {
+                release = resolve;
+            }),
+        );
         try {
             await (signal ? raceWithAbortSignal(previous, signal) : previous);
         } catch {
