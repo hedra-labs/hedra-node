@@ -764,11 +764,17 @@ function pollRequestTimeout(client: SandboxHttpClient, deadlineMs: number): numb
 
 /** A 404 that says the route is missing or sandboxes are off, not that this sandbox is gone. */
 function isSandboxesDisabledError(err: SandboxStreamError): boolean {
-    if (err.code === "unimplemented" || /(^|_)(route|unavailable|disabled)(_|$)/i.test(err.code)) {
+    // Whole words only, so a sandbox called "route-planner" does not match.
+    if (
+        /(^|_)(route|unhandled|unimplemented|unavailable|disabled|not_(available|enabled|implemented))(_|$)/i.test(
+            err.code,
+        )
+    ) {
         return true;
     }
-    // Whole words only, so a sandbox called "route-planner" does not match.
-    return /(^|[^\w"'-])(route|unhandled|not (available|enabled)|unavailable|disabled)(?![\w"'-])/i.test(err.message);
+    return /(^|[^\w"'-])(route|unhandled|not (available|enabled|implemented)|unavailable|disabled)(?![\w"'-])/i.test(
+        err.message,
+    );
 }
 
 /** A failure of one status request that says nothing about what it asked for. */
@@ -2067,7 +2073,7 @@ export class Sandbox {
                 ) {
                     if (isSandboxesDisabledError(err)) {
                         // The stop was accepted, but nothing says that it has finished.
-                        mapFeatureUnavailableError(err, "sandbox status", ["sandbox"]);
+                        mapFeatureUnavailableError(err, "sandbox status checks", ["sandbox"]);
                     }
                     return;
                 }

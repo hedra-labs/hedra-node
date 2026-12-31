@@ -11379,10 +11379,14 @@ void check;
             for ([code, message] of [
                 ["not_found", "Route not found"],
                 ["feature_disabled", "HTTP 404"],
-                ["unimplemented", "stop is not implemented"],
+                ["feature_not_enabled", "HTTP 404"],
+                ["unimplemented", "HTTP 404"],
+                ["not_found", "stop is not implemented"],
             ] as const) {
                 await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
             }
+            [code, message] = ["sandbox_not_found", "HTTP 404"];
+            await expect(sb.terminate()).resolves.toBeUndefined();
             code = "not_found";
             for (message of [
                 "sandbox not found",
