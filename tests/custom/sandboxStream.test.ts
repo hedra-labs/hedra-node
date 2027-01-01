@@ -11366,54 +11366,91 @@ void check;
 
         it("reports a missing stop route instead of a stopped sandbox", async () => {
             const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
-            let message = "Sandboxes are not available.";
-            let code = "not_found";
-            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) => {
-                res.writeHead(404, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ error: { code, message } }));
-                return true;
+            let responseBody = JSON.stringify({
+                error: { code: "not_found", message: "Sandboxes are not available." },
             });
-            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            [code, message] = ["feature_disabled", "Sandboxes are disabled"];
-            await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
-            for ([code, message] of [
-                ["not_found", "Route not found"],
-                ["feature_disabled", "HTTP 404"],
-                ["feature_not_enabled", "HTTP 404"],
-                ["unimplemented", "HTTP 404"],
-                ["not_found", "stop is not implemented"],
+            let contentType = "application/json";
+            const respond404 = (_req: HttpRequestRecord, res: http.ServerResponse): boolean => {
+                res.writeHead(404, { "Content-Type": contentType });
+                res.end(responseBody);
+                return true;
+            };
+            const setJsonError = (code: string, message: string): void => {
+                contentType = "application/json";
+                responseBody = JSON.stringify({ error: { code, message } });
+            };
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, respond404);
+            for (const [ct, body] of [
+                ["application/json", JSON.stringify({ error: { code: "NOT_FOUND", message: "Not Found" } })],
+                ["application/json", JSON.stringify({ detail: "Not Found" })],
+                ["text/plain", "404 page not found"],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandboxes are not available." } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "feature_disabled", message: "Sandboxes are disabled" } }),
+                ],
+                ["application/json", JSON.stringify({ error: { code: "not_found", message: "Route not found" } })],
+                ["application/json", JSON.stringify({ error: { code: "feature_disabled", message: "HTTP 404" } })],
+                ["application/json", JSON.stringify({ error: { code: "feature_not_enabled", message: "HTTP 404" } })],
+                ["application/json", JSON.stringify({ error: { code: "unimplemented", message: "HTTP 404" } })],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "stop is not implemented" } }),
+                ],
+                ["application/json", JSON.stringify({ error: { code: "not_found", message: "not found" } })],
             ] as const) {
+                contentType = ct;
+                responseBody = body;
                 await expect(sb.terminate()).rejects.toMatchObject({ code: "unimplemented" });
             }
-            [code, message] = ["sandbox_not_found", "HTTP 404"];
+
+            setJsonError("sandbox_not_found", "HTTP 404");
             await expect(sb.terminate()).resolves.toBeUndefined();
-            code = "not_found";
-            for (message of [
+            for (const message of [
+                "Sandbox not found.",
                 "sandbox not found",
-                "not found",
+                "sandbox not found or unavailable",
                 "no such sandbox",
                 'sandbox "route-planner" not found',
                 "sandbox disabled-route not found",
             ]) {
+                setJsonError("not_found", message);
                 await expect(sb.terminate()).resolves.toBeUndefined();
             }
 
-            // Nor is a stop confirmed by a status route that is off.
+            // Nor is a stop confirmed by a generic 404 or disabled status route during wait polling.
             api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) => {
                 res.writeHead(200, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ id: sb.id, status: "stopping" }));
                 return true;
             });
-            message = "Sandboxes are not available.";
-            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
-                res.writeHead(404, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ error: { code, message } }));
-                return true;
-            });
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, respond404);
             const wait = { wait: true, pollInterval: 0.01 };
-            await expect(sb.terminate(wait)).rejects.toMatchObject({ code: "unimplemented" });
-            message = "sandbox not found";
-            await expect(sb.terminate(wait)).resolves.toBeUndefined();
+            for (const [ct, body] of [
+                ["application/json", JSON.stringify({ error: { code: "NOT_FOUND", message: "Not Found" } })],
+                ["application/json", JSON.stringify({ detail: "Not Found" })],
+                ["text/plain", "404 page not found"],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandboxes are not available." } }),
+                ],
+            ] as const) {
+                contentType = ct;
+                responseBody = body;
+                await expect(sb.terminate(wait)).rejects.toMatchObject({ code: "unimplemented" });
+            }
+            for (const [code, message] of [
+                ["sandbox_not_found", "HTTP 404"],
+                ["not_found", "Sandbox not found."],
+                ["not_found", "sandbox not found or unavailable"],
+            ] as const) {
+                setJsonError(code, message);
+                await expect(sb.terminate(wait)).resolves.toBeUndefined();
+            }
         });
 
         it("stops the sandbox when create() is aborted while it opens a tunnel", async () => {
@@ -11431,23 +11468,80 @@ void check;
                 }),
             ).rejects.toMatchObject({ code: "cancelled" });
             expect(api.requests.some((r) => r.path === "/v3/sandboxes/sandbox_1/stop")).toBe(true);
+
+            // An abort while the tunnel POST is already in flight cancels immediately instead of waiting for it.
+            const inFlightController = new AbortController();
+            let delayedTimer: ReturnType<typeof setTimeout> | undefined;
+            api.customHandlers.set("POST /v3/sandboxes/sandbox_2/tunnels", (_req, res) => {
+                delayedTimer = setTimeout(() => {
+                    if (!res.writableEnded) {
+                        res.writeHead(500, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ error: { code: "internal", message: "slow failure" } }));
+                    }
+                }, 1000);
+                return true;
+            });
+            const startedAt = Date.now();
+            const abortTimer = setTimeout(() => inFlightController.abort(), 30);
+            try {
+                await expect(
+                    Sandbox.create(client, {
+                        image: "ubuntu:24.04",
+                        wait: false,
+                        encryptedPorts: [8080],
+                        signal: inFlightController.signal,
+                    }),
+                ).rejects.toMatchObject({ code: "cancelled" });
+                expect(Date.now() - startedAt).toBeLessThan(800);
+                expect(api.requests.some((r) => r.path === "/v3/sandboxes/sandbox_2/stop")).toBe(true);
+            } finally {
+                clearTimeout(abortTimer);
+                if (delayedTimer) {
+                    clearTimeout(delayedTimer);
+                }
+            }
         });
 
-        it("reads multi-line quoted dotenv values and an empty value before a comment", async () => {
+        it("reads multi-line quoted dotenv values, escaped quotes, #values after space, and scans stray quotes in O(n)", async () => {
             const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hedra-env-ml-"));
             try {
                 const file = path.join(dir, ".env");
                 const pem = "-----BEGIN PRIVATE KEY-----\nMIIabc==\n-----END PRIVATE KEY-----";
                 await fs.writeFile(
                     file,
-                    `KEY="${pem}" # note\nONE='a\nb=1'\r\nEMPTY= # comment\nBLANK=\nSTRAY="open\nNEXT="shut"\nDRAFT="open\nCOLOR="#fff"\nLAST=1\n`,
+                    [
+                        `KEY="${pem}" # note`,
+                        "ONE='a",
+                        "b=1'\r",
+                        "EMPTY= # comment",
+                        "EMPTY_HASH= #",
+                        "BLANK=",
+                        "COLOR_HEX= #fff",
+                        "COLOR_HEX_NOTE= #fff # hex comment",
+                        'ML_ESC="line1 \\"quoted\\"',
+                        'line2 \\"still inside\\"',
+                        'line3" # comment',
+                        'ML_BS="a',
+                        'b\\\\"',
+                        'STRAY="open',
+                        'NEXT="shut"',
+                        'DRAFT="open',
+                        'COLOR="#fff"',
+                        "LAST=1",
+                        "",
+                    ].join("\n"),
                 );
                 const secret = await Secret.fromDotenv(file);
                 expect(secret.resolveInlineEntries()).toEqual({
                     KEY: pem,
                     ONE: "a\nb=1",
                     EMPTY: "",
+                    EMPTY_HASH: "",
                     BLANK: "",
+                    COLOR_HEX: "#fff",
+                    COLOR_HEX_NOTE: "#fff",
+                    ML_ESC: 'line1 "quoted"\nline2 "still inside"\nline3',
+                    ML_BS: "a\nb\\",
                     STRAY: '"open',
                     NEXT: "shut",
                     DRAFT: '"open',
@@ -11455,9 +11549,333 @@ void check;
                     LAST: "1",
                 });
                 expect(util.inspect(secret)).not.toContain("MIIabc");
+
+                // One stray quote before 20,000 lines must stay linear, not O(n^2).
+                const bigFile = path.join(dir, ".env.big");
+                const bigLines = ['STRAY="unclosed'];
+                for (let i = 0; i < 20_000; i++) {
+                    bigLines.push(`K_${i}=v_${i}`);
+                }
+                await fs.writeFile(bigFile, bigLines.join("\n"));
+                const t0 = Date.now();
+                const bigSecret = await Secret.fromDotenv(bigFile);
+                expect(Date.now() - t0).toBeLessThan(1000);
+                const entries = bigSecret.resolveInlineEntries();
+                expect(entries.STRAY).toBe('"unclosed');
+                expect(entries.K_19999).toBe("v_19999");
             } finally {
                 await fs.rm(dir, { recursive: true, force: true });
             }
+        });
+
+        it("copies caller buffers on entry in putBytes, fs.write, and exec({ stdin })", async () => {
+            // 1. Volume.putBytes: mutate buffer while upload-url POST is in flight.
+            const vol = await Volume.create(client, "copy-on-entry-vol");
+            let releaseUploadUrl!: () => void;
+            const uploadUrlGate = new Promise<void>((resolve) => {
+                releaseUploadUrl = resolve;
+            });
+            let uploadUrlHit!: () => void;
+            const uploadUrlReached = new Promise<void>((resolve) => {
+                uploadUrlHit = resolve;
+            });
+            const origHandler = api.customHandlers.get("POST /v3/sandboxes/volumes/copy-on-entry-vol/files/upload-url");
+            api.customHandlers.set("POST /v3/sandboxes/volumes/copy-on-entry-vol/files/upload-url", (req, res) => {
+                uploadUrlHit();
+                void uploadUrlGate.then(() => {
+                    const body = req.body as { sha256: string; size_bytes: number };
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(
+                        JSON.stringify({
+                            exists: false,
+                            upload: {
+                                url: `${api.baseUrl}/blobs/volblob_${body.sha256}`,
+                                headers: { "Content-Type": "application/octet-stream" },
+                            },
+                        }),
+                    );
+                });
+                return true;
+            });
+            try {
+                const volBuf = Buffer.from("original-volume-payload");
+                const putPromise = vol.putBytes("data.bin", volBuf, { client });
+                await uploadUrlReached;
+                volBuf.fill("Z");
+                releaseUploadUrl();
+                await putPromise;
+                const readBack = await vol.readFile("data.bin", { client });
+                expect(textDecoder.decode(readBack)).toBe("original-volume-payload");
+            } finally {
+                if (origHandler) {
+                    api.customHandlers.set(
+                        "POST /v3/sandboxes/volumes/copy-on-entry-vol/files/upload-url",
+                        origHandler,
+                    );
+                } else {
+                    api.customHandlers.delete("POST /v3/sandboxes/volumes/copy-on-entry-vol/files/upload-url");
+                }
+            }
+
+            // 2. fs.write & exec({ stdin }): mutate buffer while session mint is in flight.
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            closeSandboxStreams(client);
+            let releaseMint!: () => void;
+            let mintGate = new Promise<void>((resolve) => {
+                releaseMint = resolve;
+            });
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/session`, (_req, res) => {
+                void mintGate.then(() => {
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(
+                        JSON.stringify({
+                            token: "tok-valid",
+                            broker_url: api.brokerUrl,
+                            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+                        }),
+                    );
+                });
+                return true;
+            });
+            try {
+                const fsBuf = Buffer.from("original-fs-payload");
+                const writePromise = sb.fs.write("/workspace/copied.bin", fsBuf);
+                fsBuf.fill("X");
+                releaseMint();
+                await writePromise;
+                expect(await sb.fs.readText("/workspace/copied.bin")).toBe("original-fs-payload");
+
+                closeSandboxStreams(client);
+                mintGate = new Promise<void>((resolve) => {
+                    releaseMint = resolve;
+                });
+                const execBuf = Buffer.from("original-exec-stdin");
+                const execPromise = sb.exec(["cat"], { stdin: execBuf });
+                execBuf.fill("Y");
+                releaseMint();
+                const res = await execPromise;
+                expect(res.stdout).toBe("original-exec-stdin");
+            } finally {
+                api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/session`);
+            }
+        });
+
+        it("B2: includes the last transient poll error code and HTTP status when snapshot or stop polling times out", async () => {
+            const noRetryClient = new HedraClient({
+                apiKey: "k",
+                baseUrl: api.baseUrl,
+                maxRetries: 0,
+            });
+            const sb = await Sandbox.create(noRetryClient, { image: "ubuntu:24.04", wait: false });
+            const json = (res: http.ServerResponse, status: number, body: unknown): boolean => {
+                res.writeHead(status, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(body));
+                return true;
+            };
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/snapshots`, (_req, res) =>
+                json(res, 200, { id: "snap_503", status: "creating" }),
+            );
+            api.customHandlers.set("GET /v3/sandboxes/snapshots/snap_503", (_req, res) =>
+                json(res, 503, { error: { code: "unavailable", message: "backend overloaded" } }),
+            );
+            await expect(sb.snapshotFilesystem({ timeout: 0.12, pollInterval: 0.02 })).rejects.toMatchObject({
+                code: "timeout",
+                message: expect.stringMatching(/unavailable.*503/),
+                details: {
+                    snapshot_id: "snap_503",
+                    last_error_code: "unavailable",
+                    last_http_status: 503,
+                },
+            });
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) =>
+                json(res, 200, { id: sb.id, status: "stopping" }),
+            );
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) =>
+                json(res, 503, { error: { code: "internal", message: "busy" } }),
+            );
+            await expect(sb.terminate({ wait: true, timeout: 0.12, pollInterval: 0.02 })).rejects.toMatchObject({
+                code: "timeout",
+                message: expect.stringMatching(/internal.*503/),
+                details: {
+                    sandbox_id: sb.id,
+                    last_error_code: "internal",
+                    last_http_status: 503,
+                },
+            });
+        });
+
+        it("B3(a): closes spawn and execTty calls that were reopened after an auth retry", async () => {
+            const server = new grpc.Server();
+            const open: Array<grpc.ServerDuplexStream<unknown, unknown>> = [];
+            server.addService(createSessionServiceDefinition() as unknown as grpc.ServiceDefinition, {
+                Exec: (call: grpc.ServerDuplexStream<unknown, unknown>) => {
+                    const auth = String(call.metadata.get("authorization")[0] ?? "");
+                    if (auth === "Bearer tok-stale") {
+                        api.nextSessionToken = "tok-valid";
+                        call.emit("error", {
+                            code: grpc.status.UNAUTHENTICATED,
+                            details: "expired token",
+                        });
+                        return;
+                    }
+                    open.push(call);
+                    call.on("cancelled", () => {
+                        const idx = open.indexOf(call);
+                        if (idx >= 0) {
+                            open.splice(idx, 1);
+                        }
+                    });
+                    call.on("error", () => {});
+                    call.resume?.();
+                },
+            });
+            const port = await new Promise<number>((resolve, reject) => {
+                server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, bound) =>
+                    err ? reject(err) : resolve(bound),
+                );
+            });
+            const prevBrokerUrl = api.brokerUrl;
+            api.brokerUrl = `http://127.0.0.1:${port}`;
+            try {
+                const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+                const mgr = (
+                    sb.stream as unknown as {
+                        manager: SandboxSessionManager & { activeCalls: Set<unknown> };
+                    }
+                ).manager;
+
+                api.nextSessionToken = "tok-stale";
+                const proc = await sb.spawn(["sleep"]);
+                await vi.waitFor(() => expect(open.length).toBe(1));
+
+                mgr.invalidate(sb.id, 0);
+                api.nextSessionToken = "tok-stale";
+                const tty = await sb.stream.execTty(["sh"]);
+                await vi.waitFor(() => expect(open.length).toBe(2));
+                expect(mgr.activeCalls.size).toBe(2);
+
+                const ended = Promise.allSettled([
+                    proc.wait(),
+                    (async () => {
+                        for await (const _ of tty.readOutput()) {
+                            // drain
+                        }
+                    })(),
+                ]);
+
+                closeSandboxStreams(client);
+                for (const result of await ended) {
+                    expect(result).toMatchObject({ status: "rejected", reason: { code: "cancelled" } });
+                }
+                await vi.waitFor(() => expect(open.length).toBe(0));
+            } finally {
+                api.brokerUrl = prevBrokerUrl;
+                api.nextSessionToken = "tok-valid";
+                server.forceShutdown();
+            }
+        });
+
+        it("B3(b): polls through 429 and hung status requests, and fails fast on 501", async () => {
+            const fastClient = new HedraClient({
+                apiKey: "k",
+                baseUrl: api.baseUrl,
+                maxRetries: 0,
+                timeoutInSeconds: 0.15,
+            });
+            const sb = await Sandbox.create(fastClient, { image: "ubuntu:24.04", wait: false });
+            const json = (res: http.ServerResponse, status: number, body: unknown): boolean => {
+                res.writeHead(status, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(body));
+                return true;
+            };
+
+            let snapPolls = 0;
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/snapshots`, (_req, res) =>
+                json(res, 200, { id: "snap_b3b", status: "creating" }),
+            );
+            api.customHandlers.set("GET /v3/sandboxes/snapshots/snap_b3b", (_req, res) => {
+                snapPolls++;
+                if (snapPolls === 1) {
+                    return json(res, 429, { error: { code: "rate_limited", message: "slow down" } });
+                }
+                if (snapPolls === 2) {
+                    return true; // hang until per-request timeout fires
+                }
+                return json(res, 200, { id: "snap_b3b", status: "ready" });
+            });
+            await expect(sb.snapshotFilesystem({ timeout: 5, pollInterval: 0.01 })).resolves.toMatchObject({
+                id: "snap_b3b",
+                status: "ready",
+            });
+            expect(snapPolls).toBe(3);
+
+            let stopPolls = 0;
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) =>
+                json(res, 200, { id: sb.id, status: "stopping" }),
+            );
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                stopPolls++;
+                if (stopPolls === 1) {
+                    return json(res, 429, { error: { code: "rate_limited", message: "slow down" } });
+                }
+                if (stopPolls === 2) {
+                    return true; // hang until per-request timeout fires
+                }
+                return json(res, 200, { id: sb.id, status: "stopped" });
+            });
+            await sb.terminate({ wait: true, timeout: 5, pollInterval: 0.01 });
+            expect(sb.status).toBe("stopped");
+            expect(stopPolls).toBe(3);
+
+            // Fail fast on 501 (1 poll, no retry loop until timeout).
+            let snap501Polls = 0;
+            api.customHandlers.set("GET /v3/sandboxes/snapshots/snap_b3b", (_req, res) => {
+                snap501Polls++;
+                return json(res, 501, { error: { code: "internal", message: "not implemented" } });
+            });
+            await expect(sb.snapshotFilesystem({ timeout: 1, pollInterval: 0.01 })).rejects.toMatchObject({
+                code: "unimplemented",
+            });
+            expect(snap501Polls).toBe(1);
+
+            let stop501Polls = 0;
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                stop501Polls++;
+                return json(res, 501, { error: { code: "internal", message: "not implemented" } });
+            });
+            await expect(sb.terminate({ wait: true, timeout: 1, pollInterval: 0.01 })).rejects.toMatchObject({
+                details: { http_status: 501 },
+            });
+            expect(stop501Polls).toBe(1);
+        });
+
+        it("B3(c): honors a per-request timeout longer than the client timeout", async () => {
+            const shortClient = new HedraClient({
+                apiKey: "k",
+                baseUrl: api.baseUrl,
+                maxRetries: 0,
+                timeoutInSeconds: 0.08,
+            });
+            const sb = await Sandbox.create(client, { image: "ubuntu:24.04", wait: false });
+            api.customHandlers.set(`GET /v3/sandboxes/${sb.id}`, (_req, res) => {
+                setTimeout(() => {
+                    if (!res.writableEnded) {
+                        res.writeHead(200, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ id: sb.id, status: "active" }));
+                    }
+                }, 220);
+                return true;
+            });
+            // Baseline: default client timeout (0.08s) cuts the 220ms response.
+            await expect(apiRequest(shortClient, "GET", `sandboxes/${sb.id}`)).rejects.toMatchObject({
+                code: "timeout",
+            });
+            // Override: per-request timeout (2s > 0.08s) allows the 220ms response to succeed.
+            const res = await apiRequest(shortClient, "GET", `sandboxes/${sb.id}`, { timeoutInSeconds: 2 });
+            expect(res.status).toBe(200);
+            expect((res.data as Record<string, unknown>).id).toBe(sb.id);
         });
 
         it("commits parallel writes of one volume in turn, and an aborted one gives up its turn", async () => {

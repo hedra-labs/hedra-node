@@ -12,7 +12,6 @@ import { MAX_SET_TIMEOUT_MS, type SandboxHttpClient } from "./http.js";
 import {
     computeClientExecDeadlineMs,
     copyInputBytes,
-    normalizeInputBytes,
     resolveExecSecretsAndEnv,
     resolveExecWorkdirAndTimeout,
     type SandboxProcess,
@@ -1410,8 +1409,8 @@ export class SandboxStream {
         let stdinBytes: Uint8Array | undefined;
         let stdinStream: AsyncIterable<Uint8Array> | undefined;
         if (options?.stdin !== undefined) {
-            if (typeof options.stdin === "string" || options.stdin instanceof Uint8Array) {
-                stdinBytes = normalizeInputBytes(options.stdin);
+            if (typeof options.stdin === "string" || ArrayBuffer.isView(options.stdin)) {
+                stdinBytes = copyInputBytes(options.stdin as Uint8Array | string);
             } else if (isAsyncIterable(options.stdin)) {
                 stdinStream = options.stdin;
             } else {

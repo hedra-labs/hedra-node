@@ -16,6 +16,7 @@ import {
     raceWithAbortSignal,
     type SandboxHttpClient,
 } from "./http.js";
+import { copyInputBytes, normalizeInputBytes } from "./process.js";
 import { assertWithinBufferedCopyLimit, MAX_BUFFERED_COPY_BYTES } from "./tar.js";
 
 /** Settles when the last commit queued on a handle is done; never rejects. */
@@ -33,7 +34,6 @@ function hasControlChar(value: string): boolean {
 }
 const VERIFY_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const MAX_COMMIT_RETRIES = 3;
-const textEncoder = new TextEncoder();
 
 export interface SandboxVolumeMount {
     readonly name: string;
@@ -686,10 +686,11 @@ export class Volume {
         options?: VolumePutOptions,
     ): Promise<VolumeCommit> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
-        const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
-        const sizeBytes = bytes.length;
+        const rawBytes = normalizeInputBytes(data);
+        const sizeBytes = rawBytes.length;
         const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
         assertWithinBufferedCopyLimit(sizeBytes, `volume upload ${JSON.stringify(cleanPath)}`, maxBytes);
+        const bytes = typeof data === "string" ? rawBytes : copyInputBytes(rawBytes);
         const sha256 = await computeSha256Hex(bytes);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);

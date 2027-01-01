@@ -1,5 +1,5 @@
 import { fromGrpcError, isGrpcAuthError, isGrpcUnimplementedError, SandboxStreamError } from "./errors.js";
-import { copyInputBytes, normalizeInputBytes, writeGrpcFrame } from "./process.js";
+import { copyInputBytes, writeGrpcFrame } from "./process.js";
 import {
     type FsFileInfoProto,
     FsFileType,
@@ -676,7 +676,7 @@ export class SandboxFilesystem {
         const clean = checkAbsPath(path);
         const signal = options?.signal;
         const deadlineMs = resolveFsDeadlineMs(options);
-        const raw = normalizeInputBytes(data);
+        const raw = copyInputBytes(data);
         const header: FsWriteHeader = {
             path: clean,
             createParents: options?.createParents ?? true,
@@ -786,7 +786,7 @@ export class SandboxFilesystem {
     }
 
     public async writeText(path: string, text: string, options?: FsWriteOptions): Promise<FileInfo> {
-        return this.write(path, textEncoder.encode(text), options);
+        return this.write(path, text, options);
     }
 
     public async mkdir(path: string, options?: FsMkdirOptions): Promise<FileInfo> {

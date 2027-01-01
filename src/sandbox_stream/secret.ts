@@ -56,9 +56,9 @@ function validateSecretValue(value: unknown, keyName: string): string {
     return value;
 }
 
-/** Index of the quote that closes `text`, which starts with `quote`, or -1. Only `"` has escapes. */
-function findClosingQuote(text: string, quote: string): number {
-    for (let i = 1; i < text.length; i++) {
+/** Index of the quote that closes `text`, scanning from `start`, or -1. Only `"` has escapes. */
+function findClosingQuote(text: string, quote: string, start = 1): number {
+    for (let i = start; i < text.length; i++) {
         if (quote === '"' && text[i] === "\\") {
             i++;
         } else if (text[i] === quote) {
@@ -96,14 +96,17 @@ function parseDotenvContent(content: string): Record<string, string> {
         // holds the closing quote. Without one, the line is kept raw on its own.
         const quote = val[0];
         if ((quote === '"' || quote === "'") && findClosingQuote(val, quote) < 0) {
-            let joined = `${afterEq.trimStart()}${trailingSpace(lines[lineIdx])}`;
+            const parts = [`${afterEq.trimStart()}${trailingSpace(lines[lineIdx])}`];
             for (let end = lineIdx + 1; end < lines.length; end++) {
-                joined += `\n${lines[end]}`;
-                const closeIdx = findClosingQuote(joined, quote);
+                const nextLine = lines[end];
+                parts.push(nextLine);
+                // Any trailing `\` on the previous line escapes the `\n` we join with, so
+                // index 0 of `nextLine` is never escaped and scanning each new line once is O(n).
+                const closeIdx = findClosingQuote(nextLine, quote, 0);
                 if (closeIdx >= 0) {
                     // The space before a comment tells it from a later `"#fff"` that a stray quote ran into.
-                    if (/^\s*$|^\s+#/.test(joined.slice(closeIdx + 1))) {
-                        val = joined.trim();
+                    if (/^\s*$|^\s+#/.test(nextLine.slice(closeIdx + 1))) {
+                        val = parts.join("\n").trim();
                         lineIdx = end;
                     }
                     break;
@@ -157,8 +160,9 @@ function parseDotenvContent(content: string): Record<string, string> {
                 }
             }
         } else {
-            // Strip inline comments preceded by whitespace on unquoted lines, also after an empty value.
-            const commentIdx = afterEq.search(/\s+#/);
+            // Strip inline comments preceded by whitespace on unquoted lines, also after an empty value,
+            // only when `#` is followed by whitespace or end-of-line so values like `COLOR= #fff` stay intact.
+            const commentIdx = afterEq.search(/\s+#(?:\s|$)/);
             if (commentIdx >= 0) {
                 val = afterEq.slice(0, commentIdx).trim();
             }

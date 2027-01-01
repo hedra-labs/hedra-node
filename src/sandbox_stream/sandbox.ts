@@ -329,6 +329,7 @@ export interface OpenTunnelOptions {
     authMode?: string;
     inboundCidrAllowlist?: readonly string[];
     customDomain?: string;
+    signal?: AbortSignal;
 }
 
 export interface ListTunnelsOptions {
@@ -762,23 +763,25 @@ function pollRequestTimeout(client: SandboxHttpClient, deadlineMs: number): numb
     return Math.min(getClientTimeoutSeconds(client, DEFAULT_API_TIMEOUT_SECONDS), remaining);
 }
 
-/** A 404 that says the route is missing or sandboxes are off, not that this sandbox is gone. */
-function isSandboxesDisabledError(err: SandboxStreamError): boolean {
-    // Whole words only, so a sandbox called "route-planner" does not match.
-    if (
-        /(^|_)(route|unhandled|unimplemented|unavailable|disabled|not_(available|enabled|implemented))(_|$)/i.test(
-            err.code,
-        )
-    ) {
+/** A 404 that specifically says this sandbox is gone, not a missing route or disabled feature. */
+function isSandboxGoneError(err: SandboxStreamError): boolean {
+    if (err.code === "sandbox_not_found") {
         return true;
     }
-    return /(^|[^\w"'-])(route|unhandled|not (available|enabled|implemented)|unavailable|disabled)(?![\w"'-])/i.test(
-        err.message,
-    );
+    if (err.code !== "not_found") {
+        return false;
+    }
+    const msgLower = err.message.toLowerCase().trim();
+    const rawMsg = msgLower.startsWith("not_found:") ? msgLower.slice("not_found:".length).trim() : msgLower;
+    if (!/\bsandbox\b/.test(rawMsg)) {
+        return false;
+    }
+    // Whole words only, so a sandbox called "route-planner" or "disabled-route" does not match.
+    return !/(^|[^\w"'-])(route|unhandled|not (available|enabled|implemented)|disabled)(?![\w"'-])/.test(rawMsg);
 }
 
 /** A failure of one status request that says nothing about what it asked for. */
-function isTransientPollError(err: unknown): boolean {
+function isTransientPollError(err: unknown): err is SandboxStreamError {
     if (!(err instanceof SandboxStreamError) || err.code === "unimplemented") {
         return false;
     }
@@ -791,6 +794,29 @@ function isTransientPollError(err: unknown): boolean {
         status === 429 ||
         (typeof status === "number" && status >= 500 && status !== 501)
     );
+}
+
+function pollTimeoutError(
+    message: string,
+    baseDetails: Record<string, unknown>,
+    lastError?: SandboxStreamError,
+): SandboxStreamError {
+    if (!lastError) {
+        return new SandboxStreamError("timeout", message, baseDetails);
+    }
+    const details: Record<string, unknown> = {
+        ...baseDetails,
+        last_error_code: lastError.code,
+    };
+    const status = lastError.details.http_status;
+    if (typeof status === "number") {
+        details.last_http_status = status;
+    }
+    const suffix =
+        typeof status === "number"
+            ? `; last poll error: ${lastError.code} (HTTP ${status})`
+            : `; last poll error: ${lastError.code}`;
+    return new SandboxStreamError("timeout", `${message}${suffix}`, details);
 }
 
 // ------------------------------------------------------------------ Sandbox Class
@@ -1115,9 +1141,13 @@ export class Sandbox {
                     });
                 }
                 for (const spec of tunnelSpecs) {
+                    if (options.signal?.aborted) {
+                        throw new SandboxStreamError("cancelled", "sandbox create aborted", { sandbox_id: sandbox.id });
+                    }
                     await sandbox.openTunnel(spec.port, {
                         protocol: spec.protocol,
                         inboundCidrAllowlist: options.inboundCidrAllowlist,
+                        signal: options.signal,
                     });
                     if (options.signal?.aborted) {
                         throw new SandboxStreamError("cancelled", "sandbox create aborted", { sandbox_id: sandbox.id });
@@ -1686,8 +1716,9 @@ export class Sandbox {
         const maxWaitSeconds = Math.min(MAX_WAIT_SECONDS, options?.waitSeconds ?? 25);
         const deadlineMs = Date.now() + timeout * 1000;
         let refreshedOnce = false;
+        let lastPollError: SandboxStreamError | undefined;
 
-        const isTransientRefreshError = (err: unknown): boolean =>
+        const isTransientRefreshError = (err: unknown): err is SandboxStreamError =>
             !options?.signal?.aborted && isTransientPollError(err);
 
         while (true) {
@@ -1715,11 +1746,13 @@ export class Sandbox {
                     try {
                         await this.refresh({ waitSeconds: ws, signal: options?.signal });
                         refreshedOnce = true;
+                        lastPollError = undefined;
                         continue;
                     } catch (err) {
                         if (!isTransientRefreshError(err)) {
                             throw err;
                         }
+                        lastPollError = err;
                     }
                 }
                 if (instances == null && refreshedOnce) {
@@ -1764,10 +1797,10 @@ export class Sandbox {
 
             const remainingMs = deadlineMs - Date.now();
             if (remainingMs <= 0) {
-                throw new SandboxStreamError(
-                    "timeout",
+                throw pollTimeoutError(
                     `sandbox ${this.id} did not become ready within ${timeout}s (status=${JSON.stringify(st)})`,
                     { sandbox_id: this.id, status: st },
+                    lastPollError,
                 );
             }
 
@@ -1777,10 +1810,12 @@ export class Sandbox {
             try {
                 await this.refresh({ waitSeconds: ws, signal: options?.signal });
                 refreshedOnce = true;
+                lastPollError = undefined;
             } catch (err) {
                 if (!isTransientRefreshError(err)) {
                     throw err;
                 }
+                lastPollError = err;
             }
 
             // If server returned immediately (e.g. doesn't long-poll), throttle by pollInterval.
@@ -2030,12 +2065,16 @@ export class Sandbox {
                 break;
             } catch (err) {
                 if (err instanceof SandboxStreamError) {
-                    if (err.code === "not_found" || err.details.http_status === 404) {
-                        if (isSandboxesDisabledError(err)) {
-                            // Nothing was stopped.
-                            mapFeatureUnavailableError(err, "sandbox stops", ["sandbox"]);
+                    if (
+                        err.code === "sandbox_not_found" ||
+                        err.code === "not_found" ||
+                        err.details.http_status === 404
+                    ) {
+                        if (isSandboxGoneError(err)) {
+                            return;
                         }
-                        return;
+                        // Nothing was stopped.
+                        mapFeatureUnavailableError(err, "sandbox stops");
                     }
                     if (
                         wait &&
@@ -2054,32 +2093,35 @@ export class Sandbox {
             return;
         }
 
+        let lastPollError: SandboxStreamError | undefined;
         while (!FINAL_STOPPED_STATUSES.has(this.status)) {
             const remainingMs = deadlineMs - Date.now();
             if (remainingMs <= 0) {
-                throw new SandboxStreamError(
-                    "timeout",
+                throw pollTimeoutError(
                     `sandbox ${this.id} did not terminate within ${timeout}s (status=${JSON.stringify(this.status)})`,
                     { sandbox_id: this.id, status: this.status },
+                    lastPollError,
                 );
             }
             await sleepMs(Math.min(pollInterval * 1000, remainingMs));
             try {
                 await this.refresh({ timeoutSeconds: pollRequestTimeout(this._client, deadlineMs) });
+                lastPollError = undefined;
             } catch (err) {
                 if (
                     err instanceof SandboxStreamError &&
-                    (err.code === "not_found" || err.details.http_status === 404)
+                    (err.code === "sandbox_not_found" || err.code === "not_found" || err.details.http_status === 404)
                 ) {
-                    if (isSandboxesDisabledError(err)) {
-                        // The stop was accepted, but nothing says that it has finished.
-                        mapFeatureUnavailableError(err, "sandbox status checks", ["sandbox"]);
+                    if (isSandboxGoneError(err)) {
+                        return;
                     }
-                    return;
+                    // The stop was accepted, but nothing says that it has finished.
+                    mapFeatureUnavailableError(err, "sandbox status checks");
                 }
                 if (!isTransientPollError(err)) {
                     throw err;
                 }
+                lastPollError = err;
             }
         }
     }
@@ -2207,10 +2249,13 @@ export class Sandbox {
                 this._client,
                 "POST",
                 `sandboxes/${encodeURIComponent(this.id)}/tunnels`,
-                { json: payload },
+                { json: payload, abortSignal: options?.signal },
             );
             return tunnelFromRecord(asRecord(data), port);
         } catch (err) {
+            if (options?.signal?.aborted) {
+                throw new SandboxStreamError("cancelled", "sandbox tunnel request aborted", { sandbox_id: this.id });
+            }
             mapFeatureUnavailableError(err, "sandbox tunnels", ["sandbox", "tunnel"]);
         }
     }
@@ -2308,6 +2353,7 @@ export class Sandbox {
         const timeout = options?.timeout ?? 600.0;
         const pollInterval = options?.pollInterval ?? 1.0;
         const deadlineMs = Date.now() + timeout * 1000;
+        let lastPollError: SandboxStreamError | undefined;
 
         while (true) {
             if (snap.status === "ready" || snap.status === "succeeded") {
@@ -2324,10 +2370,10 @@ export class Sandbox {
             }
             const remainingMs = deadlineMs - Date.now();
             if (remainingMs <= 0) {
-                throw new SandboxStreamError(
-                    "timeout",
+                throw pollTimeoutError(
                     `snapshot ${snap.id} did not complete within ${timeout}s (status=${JSON.stringify(snap.status)})`,
                     { snapshot_id: snap.id, status: snap.status },
+                    lastPollError,
                 );
             }
             await sleepMs(Math.min(pollInterval * 1000, remainingMs));
@@ -2339,8 +2385,10 @@ export class Sandbox {
                     { timeoutInSeconds: pollRequestTimeout(this._client, deadlineMs) },
                 );
                 snap = snapshotFromRecord(asRecord(nextRaw));
+                lastPollError = undefined;
             } catch (err) {
                 if (isTransientPollError(err)) {
+                    lastPollError = err;
                     continue;
                 }
                 mapFeatureUnavailableError(err, "sandbox snapshots", ["snapshot"]);
