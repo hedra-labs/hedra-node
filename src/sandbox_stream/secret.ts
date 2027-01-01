@@ -162,10 +162,7 @@ function parseDotenvContent(content: string): Record<string, string> {
         } else {
             // Strip inline comments preceded by whitespace on unquoted lines; after an empty value,
             // only strip `#` when followed by whitespace or end-of-line so `COLOR= #fff` stays intact.
-            const commentIdx = afterEq.search(/(?<=\S)\s+#|^\s+#(?:\s|$)/);
-            if (commentIdx >= 0) {
-                val = afterEq.slice(0, commentIdx).trim();
-            }
+            val = afterEq.replace(/(\S)\s+#[\s\S]*$|^\s+#(?:\s[\s\S]*)?$/, "$1").trim();
         }
 
         result[key] = val;
