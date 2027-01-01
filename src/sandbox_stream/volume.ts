@@ -687,10 +687,18 @@ export class Volume {
     ): Promise<VolumeCommit> {
         const cleanPath = normalizeVolumeFilePath(remotePath);
         const rawBytes = normalizeInputBytes(data);
-        const sizeBytes = rawBytes.length;
         const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
-        assertWithinBufferedCopyLimit(sizeBytes, `volume upload ${JSON.stringify(cleanPath)}`, maxBytes);
+        assertWithinBufferedCopyLimit(rawBytes.length, `volume upload ${JSON.stringify(cleanPath)}`, maxBytes);
         const bytes = typeof data === "string" ? rawBytes : copyInputBytes(rawBytes);
+        return this.putOwnedBytes(cleanPath, bytes, options);
+    }
+
+    private async putOwnedBytes(
+        cleanPath: string,
+        bytes: Uint8Array,
+        options?: VolumePutOptions,
+    ): Promise<VolumeCommit> {
+        const sizeBytes = bytes.length;
         const sha256 = await computeSha256Hex(bytes);
         const client = options?.client ?? getDefaultSandboxClient();
         const quoted = encodeURIComponent(this.name);
@@ -773,9 +781,11 @@ export class Volume {
         const maxBytes = options?.maxBytes ?? MAX_BUFFERED_COPY_BYTES;
         assertWithinBufferedCopyLimit(st.size, `local file ${JSON.stringify(localPath)}`, maxBytes);
         const content = await fs.readFile(localPath);
+        const cleanPath = normalizeVolumeFilePath(remotePath);
+        assertWithinBufferedCopyLimit(content.byteLength, `volume upload ${JSON.stringify(cleanPath)}`, maxBytes);
         const mode = options?.mode !== undefined ? options.mode : st.mode & 0o777;
         const bytes = new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
-        return this.putBytes(remotePath, bytes, {
+        return this.putOwnedBytes(cleanPath, bytes, {
             mode,
             client: options?.client,
             timeoutSeconds: options?.timeoutSeconds,

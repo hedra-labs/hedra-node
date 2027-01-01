@@ -773,11 +773,13 @@ function isSandboxGoneError(err: SandboxStreamError): boolean {
     }
     const msgLower = err.message.toLowerCase().trim();
     const rawMsg = msgLower.startsWith("not_found:") ? msgLower.slice("not_found:".length).trim() : msgLower;
-    if (!/\bsandbox\b/.test(rawMsg)) {
+    if (!/\bsandbox\b/.test(rawMsg) || !/\b(?:not found|no such|does not exist)\b/.test(rawMsg)) {
         return false;
     }
     // Whole words only, so a sandbox called "route-planner" or "disabled-route" does not match.
-    return !/(^|[^\w"'-])(route|unhandled|not (available|enabled|implemented)|disabled)(?![\w"'-])/.test(rawMsg);
+    return !/(^|[^\w"'-])(route|endpoint|unhandled|not (available|enabled|implemented)|disabled)(?![\w"'-])/.test(
+        rawMsg,
+    );
 }
 
 /** A failure of one status request that says nothing about what it asked for. */
@@ -2449,11 +2451,21 @@ export class Sandbox {
             timeout: options?.timeout,
             pollInterval: options?.pollInterval,
         });
-        await this.terminate({
-            wait: options?.wait ?? true,
-            timeout: options?.timeout,
-            pollInterval: options?.pollInterval,
-        });
+        try {
+            await this.terminate({
+                wait: options?.wait ?? true,
+                timeout: options?.timeout,
+                pollInterval: options?.pollInterval,
+            });
+        } catch (err) {
+            if (err instanceof SandboxStreamError) {
+                Object.assign(err.details, {
+                    snapshot_id: snap.id,
+                    sandbox_id: this.id,
+                });
+            }
+            throw err;
+        }
         return new SandboxSnapshot({
             id: snap.id,
             status: snap.status,

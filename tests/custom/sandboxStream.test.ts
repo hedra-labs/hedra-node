@@ -11402,6 +11402,18 @@ void check;
                     JSON.stringify({ error: { code: "not_found", message: "stop is not implemented" } }),
                 ],
                 ["application/json", JSON.stringify({ error: { code: "not_found", message: "not found" } })],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandbox service unavailable" } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandbox stop is not supported" } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "sandbox endpoint not found" } }),
+                ],
             ] as const) {
                 contentType = ct;
                 responseBody = body;
@@ -11415,6 +11427,7 @@ void check;
                 "sandbox not found",
                 "sandbox not found or unavailable",
                 "no such sandbox",
+                "sandbox does not exist",
                 'sandbox "route-planner" not found',
                 "sandbox disabled-route not found",
             ]) {
@@ -11437,6 +11450,18 @@ void check;
                 [
                     "application/json",
                     JSON.stringify({ error: { code: "not_found", message: "Sandboxes are not available." } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandbox service unavailable" } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "Sandbox stop is not supported" } }),
+                ],
+                [
+                    "application/json",
+                    JSON.stringify({ error: { code: "not_found", message: "sandbox endpoint not found" } }),
                 ],
             ] as const) {
                 contentType = ct;
@@ -11516,6 +11541,7 @@ void check;
                         "EMPTY= # comment",
                         "EMPTY_HASH= #",
                         "BLANK=",
+                        "TOKEN=abc #prod",
                         "COLOR_HEX= #fff",
                         "COLOR_HEX_NOTE= #fff # hex comment",
                         'ML_ESC="line1 \\"quoted\\"',
@@ -11538,6 +11564,7 @@ void check;
                     EMPTY: "",
                     EMPTY_HASH: "",
                     BLANK: "",
+                    TOKEN: "abc",
                     COLOR_HEX: "#fff",
                     COLOR_HEX_NOTE: "#fff",
                     ML_ESC: 'line1 "quoted"\nline2 "still inside"\nline3',
@@ -11658,6 +11685,57 @@ void check;
             } finally {
                 api.customHandlers.delete(`POST /v3/sandboxes/${sb.id}/session`);
             }
+        });
+
+        it("attaches snapshot_id and sandbox_id to the error when pause() fails to terminate after snapshotting", async () => {
+            const noRetryClient = new HedraClient({
+                apiKey: "k",
+                baseUrl: api.baseUrl,
+                maxRetries: 0,
+            });
+            const sb = await Sandbox.create(noRetryClient, { image: "ubuntu:24.04", wait: false });
+            const json = (res: http.ServerResponse, status: number, body: unknown): boolean => {
+                res.writeHead(status, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(body));
+                return true;
+            };
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/pause`, (_req, res) =>
+                json(res, 404, { error: { code: "not_found", message: "Route not found" } }),
+            );
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/snapshots`, (_req, res) =>
+                json(res, 200, { id: "snap_pause_stop_err", status: "ready" }),
+            );
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) =>
+                json(res, 404, { error: { code: "not_found", message: "Route not found" } }),
+            );
+            await expect(sb.pause({ pollInterval: 0.01 })).rejects.toMatchObject({
+                code: "unimplemented",
+                details: {
+                    http_status: 404,
+                    snapshot_id: "snap_pause_stop_err",
+                    sandbox_id: sb.id,
+                },
+            });
+
+            api.customHandlers.set(`POST /v3/sandboxes/${sb.id}/stop`, (_req, res) =>
+                json(res, 500, {
+                    error: {
+                        code: "internal",
+                        message: "stop failed",
+                        details: { reason: "backend_busy" },
+                    },
+                }),
+            );
+            await expect(sb.pause({ pollInterval: 0.01 })).rejects.toMatchObject({
+                code: "internal",
+                details: {
+                    http_status: 500,
+                    reason: "backend_busy",
+                    snapshot_id: "snap_pause_stop_err",
+                    sandbox_id: sb.id,
+                },
+            });
         });
 
         it("B2: includes the last transient poll error code and HTTP status when snapshot or stop polling times out", async () => {
