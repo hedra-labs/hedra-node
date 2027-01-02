@@ -17,8 +17,9 @@ name: Autoland regeneration PRs
 # below): the opener ID alone says nothing about who pushed since. That check
 # runs per workflow run, not per push, so it relies on repo settings to close
 # the gap between a push and the next run: a `fern-bot/*` ruleset letting only
-# Fern and this App push, and, on main, dismiss-stale-reviews-on-push plus
-# require-last-push-approval.
+# Fern and this App push, and dismiss-stale-reviews-on-push on main. Not
+# require-last-push-approval: this App pushes merges of main and then approves
+# them itself, which that setting would refuse to count.
 #
 # Deliberately absent: any comparison of the PR's version against main's. Since
 # fern-config#44 a regeneration stamps a computed X.Y.Z-dev that differs from
