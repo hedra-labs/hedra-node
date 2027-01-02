@@ -36,14 +36,16 @@ permissions:
   contents: write
   pull-requests: write
 
-concurrency:
-  group: autoland-regen
-  cancel-in-progress: false
-
 jobs:
   autoland:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Job-level, so runs skipped by the `if` below never join the group: a
+    # pending run (e.g. the synchronize run that arms a freshly merged head)
+    # is replaced only by another run that processes the queue.
+    concurrency:
+      group: autoland-regen
+      cancel-in-progress: false
     # Always run on push to main and manual dispatch; on PR events only for
     # fern-api[bot] regeneration branches targeting main.
     if: >-
