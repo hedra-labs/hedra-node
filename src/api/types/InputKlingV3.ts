@@ -34,7 +34,7 @@ export interface InputKlingV3 {
     duration_ms: number;
     /** Start frame. At most 10.4 MB. */
     start_image?: Hedra.InputKlingV3StartImage | undefined;
-    /** How closely the model follows the prompt. From 0 to 1. */
+    /** Accepted for compatibility. This setting has no effect on Kling V3 Standard or Pro. From 0 to 1. */
     cfg_scale?: number | undefined;
     /** End frame. At most 10.4 MB. */
     end_image?: Hedra.InputKlingV3EndImage | undefined;

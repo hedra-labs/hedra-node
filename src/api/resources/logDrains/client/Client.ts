@@ -31,13 +31,13 @@ export declare namespace LogDrainsClient {
  * | `PERMISSION_DENIED` | Your destination answered `403`. |
  * | `NOT_FOUND` | Your destination answered `404`. |
  * | `INVALID_ARGUMENT` | Your destination answered some other `4xx`. |
- * | `FAILED_PRECONDITION` | The URL is not a permitted log drain target — it resolves to a blocked address range. Fix the URL; retrying will not help. |
- * | `INTERNAL` | Hedra could not prepare the batch. |
+ * | `FAILED_PRECONDITION` | The URL is not a permitted or valid log drain target — for example, it is malformed or resolves to a blocked address range. Fix the URL; retrying will not help. |
+ * | `INTERNAL` | Hedra could not prepare the batch (for example, an unavailable or mismatched secret cipher). This is a problem on Hedra's side, does not count toward the five consecutive failures, and retries until the rows expire. |
  * | `UNKNOWN` | No classification is available, including for drains that last failed before this field became structured. |
  *
- * `retryable` describes the condition, not what Hedra did: every failed batch is requeued until the drain auto-disables, so it answers whether fixing the destination and re-enabling is likely to help. The `message` is a fixed summary — your destination's URL, headers, credentials, and response body are never echoed back, so treat your own logs, not this field, as the record of what your destination returned.
+ * `retryable` describes the condition, not what Hedra did: destination failures are requeued until the drain auto-disables after five consecutive failures, while Hedra-side `INTERNAL` preparation failures retry without disabling the drain until the rows expire, so it answers whether fixing the destination and re-enabling is likely to help. The `message` is a fixed summary — your destination's URL, headers, credentials, and response body are never echoed back, so treat your own logs, not this field, as the record of what your destination returned.
  *
- * `disabled_reason` answers a different question and stays its own small vocabulary: `consecutive_failures` when five batches in a row failed, `disabled_by_user` when you turned the drain off.
+ * `disabled_reason` answers a different question and stays its own small vocabulary: `consecutive_failures` when five batches in a row failed, `disabled_by_user` when you turned the drain off, `api_key_revoked` when you revoked or deleted the API key that last changed the drain.
  */
 export class LogDrainsClient {
     protected readonly _options: NormalizedClientOptionsWithAuth<LogDrainsClient.Options>;
@@ -74,7 +74,7 @@ export class LogDrainsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -167,7 +167,7 @@ export class LogDrainsClient {
             _authRequest.headers,
             this._options?.headers,
             getIdempotencyHeaders(),
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -262,7 +262,7 @@ export class LogDrainsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -354,7 +354,7 @@ export class LogDrainsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -446,7 +446,7 @@ export class LogDrainsClient {
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             _authRequest.headers,
             this._options?.headers,
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({
@@ -542,7 +542,7 @@ export class LogDrainsClient {
             _authRequest.headers,
             this._options?.headers,
             getIdempotencyHeaders(),
-            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.26.9" }),
+            mergeOnlyDefinedHeaders({ "X-Hedra-Spec-Version": requestOptions?.specVersion ?? "3.29.3" }),
             requestOptions?.headers,
         );
         const _response = await core.fetcher({

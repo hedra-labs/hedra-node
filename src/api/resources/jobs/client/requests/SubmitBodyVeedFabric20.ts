@@ -6,7 +6,6 @@ import type * as Hedra from "../../../../index.js";
  * @example
  *     {
  *         input: {
- *             resolution: "480p",
  *             start_image: {
  *                 source: "url",
  *                 url: "url"
@@ -14,12 +13,13 @@ import type * as Hedra from "../../../../index.js";
  *             audio: {
  *                 source: "url",
  *                 url: "url"
- *             }
+ *             },
+ *             resolution: "720p"
  *         }
  *     }
  */
-export interface SubmitBodyCreatifyAurora {
-    input: Hedra.InputCreatifyAurora;
+export interface SubmitBodyVeedFabric20 {
+    input: Hedra.InputVeedFabric20;
     /** URL to receive a signed completion webhook. */
     webhook?: string | null;
 }

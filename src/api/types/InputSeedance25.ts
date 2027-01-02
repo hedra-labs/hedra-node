@@ -12,8 +12,6 @@ export interface InputSeedance25 {
     prompt: string;
     /** Output aspect ratio. */
     aspect_ratio: InputSeedance25.AspectRatio;
-    /** Output resolution. */
-    resolution: InputSeedance25.Resolution;
     /** Duration in ms. */
     duration_ms: number;
     /** Whether to generate native audio for the video. */
@@ -28,6 +26,8 @@ export interface InputSeedance25 {
     videos?: Hedra.InputSeedance25VideosItem[] | undefined;
     /** Reference audios. 1 to 10 audio files, each at most 104.8 MB, at most 30.15s in total. */
     audios?: Hedra.InputSeedance25AudiosItem[] | undefined;
+    /** Output resolution. */
+    resolution: InputSeedance25.Resolution;
 }
 
 export namespace InputSeedance25 {

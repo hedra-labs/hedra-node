@@ -5,6 +5,6 @@
  *     {}
  */
 export interface KeysListRequest {
-    /** List keys of this workspace; omitted means the authenticating key's workspace. */
+    /** List keys of this workspace; omitted means the authenticating credential's workspace. Workspace-bound API keys may only list keys in their own workspace (other workspace IDs return 403). */
     workspace_id?: string | null;
 }

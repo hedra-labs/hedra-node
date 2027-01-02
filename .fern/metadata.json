@@ -8,16 +8,16 @@
         "guardProcessEnvAccess": true,
         "user-agent": "hedra-node/{version}",
         "packageJson": {
-            "description": "The official TypeScript library for the Hedra API — API spec 3.26.9",
+            "description": "The official TypeScript library for the Hedra API — API spec 3.29.3",
             "author": "Hedra <support@hedra.com>",
             "sideEffects": false,
             "packageManager": "pnpm@10.34.5"
         }
     },
-    "originGitCommit": "14ff4687a82e6940b6b7ed808902162b0e4fd571",
+    "originGitCommit": "0c3ef64433c1a9b1cd18a44414acadc934e06b56",
     "originGitCommitIsDirty": false,
     "invokedBy": "ci",
-    "requestedVersion": "11.0.0-dev",
+    "requestedVersion": "11.0.0",
     "ciProvider": "github",
-    "sdkVersion": "11.0.0-dev"
+    "sdkVersion": "11.0.0"
 }
