@@ -3,7 +3,7 @@
 export interface WebhookDefaultConfig {
     /** The stored default endpoint; null when none is configured. */
     url?: (string | null) | undefined;
-    /** Whether the default endpoint is active. */
+    /** Whether the default endpoint is active. Revoking or deleting the key in `updated_by_key_id` sets it to false. Enable it again with a PUT whose `url` you choose: the stored `url` may be the one that key set. */
     enabled?: boolean | undefined;
     /** ISO-8601 instant the config last changed. */
     updated_at?: (string | null) | undefined;

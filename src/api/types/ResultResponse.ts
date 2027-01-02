@@ -7,7 +7,7 @@ export interface ResultResponse {
     job_id: string;
     /** The resolved model id this job ran on. */
     model: string;
-    /** The quality level this job ran at; present only for models that offer quality levels. */
+    /** The level this job ran at, present only for models that offer levels. To replay flux-3.1-image, pass this value as input.mode. For other models use input.quality. */
     quality?: (string | null) | undefined;
     status: Hedra.JobStatus;
     /** The prompt this job ran with. When `enhance_prompt` was set, this is the rewritten prompt the model received rather than the one submitted. Absent on models that take no prompt. */

@@ -4,7 +4,7 @@
  * Model-specific inputs for `elevenlabs-sound-effects`.
  */
 export interface InputElevenlabsSoundEffects {
-    /** Generation prompt. */
+    /** Generation prompt. At most 450 characters. */
     text: string;
     /** Length of the generated sound, in milliseconds. Billed as whole seconds, rounded up. From 500 to 30000. */
     duration_ms: number;

@@ -3,26 +3,25 @@
 import type * as Hedra from "../index.js";
 
 /**
- * Model-specific inputs for `creatify-aurora`.
+ * Model-specific inputs for `veed-fabric-20`.
  */
-export interface InputCreatifyAurora {
+export interface InputVeedFabric20 {
     /** Number of outputs generated per job. Only 1 is supported. */
     num_outputs?: number | undefined;
-    /** Generation prompt. */
-    prompt?: string | undefined;
-    /** Output resolution. */
-    resolution: InputCreatifyAurora.Resolution;
     /** Start frame. At most 10.4 MB. */
-    start_image: Hedra.InputCreatifyAuroraStartImage;
-    /** Driving audio. At most 60s and at most 104.8 MB. */
-    audio: Hedra.InputCreatifyAuroraAudio;
+    start_image: Hedra.InputVeedFabric20StartImage;
+    /** Driving audio. At most 300s and at most 104.8 MB. */
+    audio: Hedra.InputVeedFabric20Audio;
+    /** Output resolution. */
+    resolution: InputVeedFabric20.Resolution;
 }
 
-export namespace InputCreatifyAurora {
+export namespace InputVeedFabric20 {
     /** Output resolution. */
     export const Resolution = {
-        FourHundredEightyP: "480p",
         SevenHundredTwentyP: "720p",
+        OneThousandEightyP: "1080p",
+        TwoK: "2K",
     } as const;
     export type Resolution = (typeof Resolution)[keyof typeof Resolution];
 }

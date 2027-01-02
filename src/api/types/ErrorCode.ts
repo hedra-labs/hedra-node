@@ -27,6 +27,7 @@ export const ErrorCode = {
     DeadlineExceeded: "DEADLINE_EXCEEDED",
     ResourceExhausted: "RESOURCE_EXHAUSTED",
     Unavailable: "UNAVAILABLE",
+    SandboxStartUnknown: "SANDBOX_START_UNKNOWN",
     Internal: "INTERNAL",
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

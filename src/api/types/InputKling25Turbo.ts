@@ -24,7 +24,7 @@ export interface InputKling25Turbo {
     start_image?: Hedra.InputKling25TurboStartImage | undefined;
     /** What to avoid in the generated video. At most 2500 characters. */
     negative_prompt?: string | undefined;
-    /** How closely the model follows the prompt. From 0 to 1. */
+    /** How closely the model follows the prompt. This value may be ignored in favor of the model's default guidance. From 0 to 1. */
     cfg_scale?: number | undefined;
 }
 

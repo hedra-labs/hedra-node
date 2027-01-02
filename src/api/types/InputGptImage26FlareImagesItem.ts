@@ -2,18 +2,15 @@
 
 import type * as Hedra from "../index.js";
 
-/**
- * Driving audio. At most 60s and at most 104.8 MB.
- */
-export type InputCreatifyAuroraAudio =
+export type InputGptImage26FlareImagesItem =
     /**
      * A file uploaded via POST /v3/files, referenced by the returned url. */
-    | Hedra.InputCreatifyAuroraAudio.Url
+    | Hedra.InputGptImage26FlareImagesItem.Url
     /**
      * An existing asset you own, referenced by its id. */
-    | Hedra.InputCreatifyAuroraAudio.Asset;
+    | Hedra.InputGptImage26FlareImagesItem.Asset;
 
-export namespace InputCreatifyAuroraAudio {
+export namespace InputGptImage26FlareImagesItem {
     export interface Url {
         source: "url";
         /** A URL returned by POST /v3/files. */

@@ -5,15 +5,15 @@ import type * as Hedra from "../index.js";
 /**
  * Start frame. At most 10.4 MB.
  */
-export type InputKling16StartImage =
+export type InputVeedFabric20StartImage =
     /**
      * A file uploaded via POST /v3/files, referenced by the returned url. */
-    | Hedra.InputKling16StartImage.Url
+    | Hedra.InputVeedFabric20StartImage.Url
     /**
      * An existing asset you own, referenced by its id. */
-    | Hedra.InputKling16StartImage.Asset;
+    | Hedra.InputVeedFabric20StartImage.Asset;
 
-export namespace InputKling16StartImage {
+export namespace InputVeedFabric20StartImage {
     export interface Url {
         source: "url";
         /** A URL returned by POST /v3/files. */

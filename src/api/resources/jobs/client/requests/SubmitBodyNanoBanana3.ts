@@ -7,13 +7,13 @@ import type * as Hedra from "../../../../index.js";
  *     {
  *         input: {
  *             prompt: "prompt",
- *             aspect_ratio: "16:9",
- *             duration_ms: 1
+ *             aspect_ratio: "adaptive",
+ *             resolution: "1K"
  *         }
  *     }
  */
-export interface SubmitBodyKling21Master {
-    input: Hedra.InputKling21Master;
+export interface SubmitBodyNanoBanana3 {
+    input: Hedra.InputNanoBanana3;
     /** URL to receive a signed completion webhook. */
     webhook?: string | null;
 }
