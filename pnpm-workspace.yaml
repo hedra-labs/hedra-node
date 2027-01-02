@@ -1,3 +1,1 @@
 packages: ['.']
-overrides:
-  vite@8: 8.3.7
