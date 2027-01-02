@@ -60,8 +60,12 @@ jobs:
     # rather than failing. If you rename this, configure the new environment first.
     environment: npm-publish
     steps:
+      # No persisted token: nothing here pushes, and the Build and Test steps
+      # run generated code that could otherwise read it from .git/config.
       - name: Checkout repo
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # Resolves from the release tag on a `release` run, or from the input on a
       # manual one. Fails loudly rather than falling back to package.json, so a
@@ -94,11 +98,13 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v6
 
+      # --ignore-scripts: skip the root package's preinstall/postinstall/prepare.
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       # No commit: the working copy is discarded when the job ends. --allow-same-version
       # keeps this a no-op rather than an error when package.json already matches the tag.
+      # --ignore-scripts: skip the preversion/version/postversion hooks.
       - name: Write the resolved version into package.json
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
@@ -131,6 +137,7 @@ jobs:
       # npm publishes straight from the working tree, so unlike the Python job
       # there is no dist/ full of artifacts to attach -- the tarball has to be
       # made. `npm pack --silent` prints the filename it wrote.
+      # --ignore-scripts: skip the prepack/prepare/postpack hooks.
       - name: Pack the tarball
         id: pack
         run: |
@@ -173,9 +180,10 @@ jobs:
           gh release upload "$tag" "$TARBALL" --repo "${{ github.repository }}" --clobber
           echo "::notice::Attached ${TARBALL} to ${tag}."
 
-      # --ignore-scripts on every npm call that holds or precedes the token:
-      # package.json lifecycle hooks (prepack, prepublishOnly, ...) would
-      # otherwise run with NODE_AUTH_TOKEN in the environment.
+      # Publishes the tarball packed and attached above, so npm uploads exactly
+      # the bytes on the GitHub Release instead of repacking the working tree.
+      # --ignore-scripts: skip the prepublishOnly/publish/postpublish hooks,
+      # which would otherwise run with NODE_AUTH_TOKEN in the environment.
       #
       # `npm publish --dry-run` runs the full pack-and-validate path and reports
       # exactly what would be uploaded, without uploading. A `release: published`
@@ -185,12 +193,13 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.HEDRA_NPM_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           set -euo pipefail
           if [ "${DRY_RUN}" = "true" ]; then
             echo "::notice::Dry run - packing only; nothing is uploaded to npm."
-            npm publish --access public --ignore-scripts --dry-run
+            npm publish "$TARBALL" --access public --ignore-scripts --dry-run
           else
             echo "::notice::Publishing to npm for real."
-            npm publish --access public --ignore-scripts
+            npm publish "$TARBALL" --access public --ignore-scripts
           fi

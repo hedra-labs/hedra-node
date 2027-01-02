@@ -41,7 +41,11 @@ updates:
   #                             `exclude:`, so a hand patch to it is detected
   #                             and then deliberately NOT re-applied. Both
   #                             mechanisms point the same way: an edit here is
-  #                             reverted on the next regeneration.
+  #                             reverted on the next regeneration -- and, since
+  #                             regen-shape freezes package.json outside
+  #                             version/description/exports, that regeneration
+  #                             then fails until fern-config's packageJson
+  #                             setting carries the same change.
   #   pnpm-lock.yaml   hand     `.fernignore`d for exactly this reason. Before
   #                             it was ignored, regeneration ate a merged
   #                             fast-uri security bump within a day (1dfc681 on

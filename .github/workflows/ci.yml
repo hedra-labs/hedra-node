@@ -72,13 +72,20 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Validate regeneration diff shape
+      # On every run, not only fern-bot/ ones, so a matcher edit that fails
+      # open goes red on the PR that makes it.
+      - name: Test the regen-shape checks
+        run: |
+          shellcheck .github/scripts/regen-shape.sh .github/scripts/test-regen-shape.sh
+          bash .github/scripts/test-regen-shape.sh
+
+      - name: Resolve the regeneration base
+        id: scope
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
-
           if [[ "$EVENT" != "pull_request" ]]; then
             echo "Not a pull_request event — nothing to check."
             exit 0
@@ -87,59 +94,27 @@ jobs:
             echo "Branch '$HEAD_REF' is not under fern-bot/ — shape check skipped."
             exit 0
           fi
-
           git fetch --no-tags origin main
           base="$(git merge-base origin/main HEAD)"
-          # --no-renames so a rename reports its source path too.
-          mapfile -t changed < <(git diff --name-only --no-renames "$base" HEAD)
-          echo "Changed files (${#changed[@]}):"
-          printf '  %s\n' "${changed[@]}"
+          echo "Regeneration base: $base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
-          # Hand-owned paths: everything .fernignore protects, read from the
-          # base so the PR cannot narrow it, plus build and publish inputs
-          # Fern never writes. Matched like Fern's protection matcher (exact
-          # path or directory prefix); a glob entry is matched as a glob.
-          mapfile -t protected < <(
-            git show "$base:.fernignore" \
-              | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*#/d' -e '/^!/d' -e '/^[[:space:]]*$/d'
-          )
-          protected+=(.fernignore .github/ scripts/ pnpm-lock.yaml pnpm-workspace.yaml .npmrc .pnpmfile.cjs)
+      - name: Reject changes to hand-owned paths
+        if: steps.scope.outputs.base != ''
+        env:
+          BASE: ${{ steps.scope.outputs.base }}
+        run: bash .github/scripts/regen-shape.sh paths "$BASE"
 
-          fail=0
-          for f in "${changed[@]}"; do
-            # Fern Replay rewrites its ledger on every regeneration despite the
-            # .fernignore entry. Nothing in build or publish reads it.
-            if [[ "$f" == .fern/replay.lock ]]; then continue; fi
-            for p in "${protected[@]}"; do
-              p="${p#/}"; p="${p%/}"
-              if [[ "$p" == *[*?[]* ]]; then
-                # shellcheck disable=SC2053
-                [[ "$f" == $p || "$f" == $p/* ]] || continue
-              else
-                [[ "$f" == "$p" || "$f" == "$p"/* ]] || continue
-              fi
-              echo "FAIL: regeneration must not touch hand-owned path $f (protected by '$p')"
-              fail=1
-              break
-            done
-          done
-          [[ "$fail" -eq 0 ]]
+      - name: Reject package.json changes outside version/description/exports
+        if: steps.scope.outputs.base != ''
+        env:
+          BASE: ${{ steps.scope.outputs.base }}
+        run: bash .github/scripts/regen-shape.sh package-json "$BASE"
 
-          # package.json is generated, but its scripts (including npm lifecycle
-          # hooks), files, dependencies and entry points feed build and publish.
-          # A regeneration may only move the version, the spec-version
-          # description and the generated subpath exports.
-          generated='del(.version, .description, .exports)'
-          if ! base_rest="$(git show "$base:package.json" | jq -S "$generated")" \
-            || ! head_rest="$(jq -S "$generated" package.json)"; then
-            echo "FAIL: could not parse package.json at the base or the head"; exit 1
-          fi
-          if [[ "$base_rest" != "$head_rest" ]]; then
-            echo "FAIL: regeneration changed package.json outside version/description/exports:"
-            diff <(printf '%s\n' "$base_rest") <(printf '%s\n' "$head_rest") || true
-            exit 1
-          fi
-
+      - name: Check version-bearing files agree
+        if: steps.scope.outputs.base != ''
+        run: |
+          set -euo pipefail
           manifest="$(jq -r .version package.json)"
           constant="$(sed -n 's/.*SDK_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' src/version.ts | head -1)"
           if [[ -z "$constant" ]]; then
@@ -150,8 +125,6 @@ jobs:
             exit 1
           fi
           echo "OK: every version-bearing file agrees on '$manifest'"
-
-          echo "OK: regeneration shape check passed."
 
   # Nothing else in this workflow reads .github/ -- compile, test and
   # regen-shape all stop at the TypeScript. So a workflow with broken YAML, or
