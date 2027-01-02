@@ -14,28 +14,23 @@ export function encodePathParam(param: unknown): string {
             param = String(param);
             break;
     }
-    assertNotDotSegment(String(param));
+    if (isUnsafeSegment(String(param))) {
+        throw new Error(`Invalid path parameter ${JSON.stringify(param)}: "", "." and ".." are not allowed`);
+    }
     return encodeURIComponent(param as string | number | boolean);
 }
 
-// The WHATWG URL parser collapses "." and ".." path segments (including
-// percent-encoded forms such as "%2e%2e"), so such a value would redirect the
-// request to a different endpoint instead of being sent as a literal ID.
-function assertNotDotSegment(value: string): void {
-    if (isDotSegment(value)) {
-        throw new Error(`Invalid path parameter ${JSON.stringify(value)}: "." and ".." are not allowed`);
-    }
-}
+// new URL() collapses "." and ".." segments and keeps "" as an empty segment, so each could send the request to
+// another endpoint. Values that percent-decode to one are rejected too, in case a proxy or server decodes twice.
+const UNSAFE_SEGMENTS: ReadonlySet<string> = new Set(["", ".", ".."]);
 
-function isDotSegment(value: string): boolean {
-    if (value === "." || value === "..") {
+function isUnsafeSegment(value: string): boolean {
+    if (UNSAFE_SEGMENTS.has(value)) {
         return true;
     }
-    let decoded: string;
     try {
-        decoded = decodeURIComponent(value);
+        return UNSAFE_SEGMENTS.has(decodeURIComponent(value));
     } catch {
         return false;
     }
-    return decoded === "." || decoded === "..";
 }

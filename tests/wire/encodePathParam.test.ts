@@ -1,4 +1,4 @@
-import { encodePathParam } from "../../../src/core/url/index";
+import { encodePathParam } from "../../src/core/url/index";
 
 describe("encodePathParam", () => {
     it("encodes ordinary values", () => {
@@ -13,7 +13,7 @@ describe("encodePathParam", () => {
         expect(encodePathParam(undefined)).toBe("undefined");
     });
 
-    it.each([".", "..", "%2e", "%2E", "%2e%2e", "%2E%2e", ".%2e", "%2e."])("rejects dot segment %s", (value) => {
+    it.each(["", ".", "..", "%2e", "%2E", "%2e%2e", "%2E%2e", ".%2e", "%2e."])("rejects unsafe segment %j", (value) => {
         expect(() => encodePathParam(value)).toThrow(/not allowed/);
     });
 

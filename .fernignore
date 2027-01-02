@@ -56,14 +56,17 @@ biome.json
 # regeneration -- a guard against removal, not against overwriting.
 justfile
 
-# Hand-patched generated file: rejects "." / ".." path parameters (and their
-# percent-encoded forms), which the URL parser would otherwise collapse,
-# redirecting e.g. models.listModelJobs("..") to GET /jobs. Fern's template
-# lacks this check, so a regeneration would silently revert the fix. Re-diff
-# against the generator's copy when bumping generatorVersion.
+# Hand-patched generated file: rejects "", "." and ".." path parameters, which
+# join() would turn into an empty or collapsed segment, redirecting e.g.
+# models.listModelJobs("..") to GET /jobs. Values that percent-decode to one of
+# those are rejected too, as a guard against a proxy or server that decodes
+# twice (encodeURIComponent already sends "%2e" as a literal "%252e"). Fern's
+# template lacks this check, so a regeneration would silently revert the fix.
+# Re-diff against the generator's copy when bumping generatorVersion.
 src/core/url/encodePathParam.ts
 
 # Hand-written regression tests for the check above. Unlisted files are
-# deleted on regeneration.
-tests/unit/url/encodePathParam.test.ts
+# deleted on regeneration. Both live under tests/wire/ because biome.json
+# force-ignores tests/unit/, and these are hand-owned so should be linted.
+tests/wire/encodePathParam.test.ts
 tests/wire/pathParamDotSegments.test.ts
